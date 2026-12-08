@@ -36,18 +36,26 @@ pub fn icon(icon: &str) -> egui::RichText {
 /// Иконка + текст одной строкой с разными шрифтами.
 pub fn icon_job(icon: &str, text: &str, size: f32, icon_color: Color32, text_color: Color32) -> egui::text::LayoutJob {
     let mut j = egui::text::LayoutJob::default();
-    j.append(icon, 0.0, egui::TextFormat {
-        font_id: egui::FontId::new(size + 1.5, icons()),
-        color: icon_color,
-        valign: egui::Align::Center,
-        ..Default::default()
-    });
-    j.append(text, 8.0, egui::TextFormat {
-        font_id: egui::FontId::proportional(size),
-        color: text_color,
-        valign: egui::Align::Center,
-        ..Default::default()
-    });
+    j.append(
+        icon,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(size + 1.5, icons()),
+            color: icon_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    j.append(
+        text,
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(size),
+            color: text_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
     j
 }
 
@@ -115,10 +123,9 @@ pub fn setup_fonts(ctx: &egui::Context) {
     semi_list.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
     fonts.families.insert(semibold(), semi_list);
 
-    fonts.font_data.insert(
-        "phosphor".into(),
-        Arc::new(egui_phosphor::Variant::Regular.font_data()),
-    );
+    fonts
+        .font_data
+        .insert("phosphor".into(), Arc::new(egui_phosphor::Variant::Regular.font_data()));
     fonts.font_data.insert(
         "phosphor-fill".into(),
         Arc::new(egui_phosphor::Variant::Fill.font_data()),
@@ -215,8 +222,8 @@ pub fn apply(ctx: &egui::Context) {
 pub fn file_icon(ext: &str) -> (&'static str, Color32) {
     use egui_phosphor::regular as i;
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
-        | "heic" | "avif" | "raw" | "psd" => (i::FILE_IMAGE, Color32::from_rgb(0x5B, 0xC0, 0xEB)),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff" | "heic" | "avif" | "raw"
+        | "psd" => (i::FILE_IMAGE, Color32::from_rgb(0x5B, 0xC0, 0xEB)),
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" => {
             (i::FILE_VIDEO, Color32::from_rgb(0xC7, 0x7D, 0xFF))
         }
@@ -226,9 +233,10 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
         "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "iso" => {
             (i::FILE_ZIP, Color32::from_rgb(0xF4, 0xA2, 0x61))
         }
-        "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "c" | "cpp" | "h" | "hpp" | "cs" | "go"
-        | "java" | "kt" | "swift" | "rb" | "php" | "lua" | "sh" | "ps1" | "bat" | "cmd"
-        | "html" | "css" | "scss" | "vue" | "sql" => (i::FILE_CODE, Color32::from_rgb(0x7B, 0xD8, 0x8F)),
+        "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "c" | "cpp" | "h" | "hpp" | "cs" | "go" | "java" | "kt"
+        | "swift" | "rb" | "php" | "lua" | "sh" | "ps1" | "bat" | "cmd" | "html" | "css" | "scss" | "vue" | "sql" => {
+            (i::FILE_CODE, Color32::from_rgb(0x7B, 0xD8, 0x8F))
+        }
         "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "cfg" | "conf" | "lock" | "env" => {
             (i::FILE_CODE, Color32::from_rgb(0xA0, 0xC4, 0x7E))
         }
@@ -237,9 +245,7 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
         "xls" | "xlsx" | "ods" | "csv" => (i::FILE_XLS, Color32::from_rgb(0x3D, 0xBE, 0x7A)),
         "ppt" | "pptx" | "odp" => (i::FILE_PPT, Color32::from_rgb(0xFF, 0x8C, 0x5A)),
         "txt" | "md" | "log" | "nfo" => (i::FILE_TEXT, Color32::from_rgb(0xB8, 0xBC, 0xC6)),
-        "exe" | "msi" | "dll" | "sys" | "appx" | "msix" => {
-            (i::APP_WINDOW, Color32::from_rgb(0x9A, 0xA5, 0xB1))
-        }
+        "exe" | "msi" | "dll" | "sys" | "appx" | "msix" => (i::APP_WINDOW, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
         "lnk" | "url" => (i::ARROW_SQUARE_OUT, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
         _ => (i::FILE, TEXT_DIM),
     }

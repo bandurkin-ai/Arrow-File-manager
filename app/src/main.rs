@@ -3,6 +3,8 @@
 mod app;
 mod commands;
 mod panel;
+#[cfg(windows)]
+mod shell_menu;
 mod theme;
 
 use std::path::{Path, PathBuf};
@@ -17,7 +19,11 @@ fn icon() -> egui::IconData {
 
 pub fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.resolution()[0] as u32, img.resolution()[1] as u32);
+    let mut enc = png::Encoder::new(
+        std::io::BufWriter::new(file),
+        img.resolution()[0] as u32,
+        img.resolution()[1] as u32,
+    );
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header()?;
@@ -48,7 +54,42 @@ fn parse_args() -> app::Options {
     opts
 }
 
+/// `--shell-menu-test <путь> <out.txt>`: записать пункты системного меню в файл (для CI).
+#[cfg(windows)]
+fn shell_menu_test() -> Option<()> {
+    let mut a = std::env::args().skip(1);
+    if a.next()? != "--shell-menu-test" {
+        return None;
+    }
+    let path = PathBuf::from(a.next()?);
+    let out = PathBuf::from(a.next()?);
+    let own = [Some((1, "Копировать в другую панель\tF5".to_string())), None];
+    let mut text = String::new();
+    let items = [path.clone()];
+    let targets = [
+        ("ITEM", shell_menu::Target::Items(&items), false),
+        ("ITEM+SHIFT", shell_menu::Target::Items(&items), true),
+        (
+            "BACKGROUND",
+            shell_menu::Target::Background(path.parent().unwrap_or(&path)),
+            true,
+        ),
+    ];
+    for (name, t, ext) in targets {
+        text.push_str(&format!("== {name}\n"));
+        match shell_menu::dump(t, &own, ext) {
+            Ok(s) => text.push_str(&s),
+            Err(e) => text.push_str(&format!("ОШИБКА: {e}\n")),
+        }
+    }
+    std::fs::write(out, text).ok()
+}
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if shell_menu_test().is_some() {
+        return Ok(());
+    }
     let opts = parse_args();
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

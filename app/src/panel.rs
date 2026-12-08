@@ -38,12 +38,18 @@ pub struct Panel {
     pub show_hidden: bool,
     focus_filter: bool,
     focus_path: bool,
+    /// Текущая папка в избранном (выставляет приложение перед отрисовкой).
+    pub is_favorite: bool,
 }
 
 /// Что панель просит сделать приложение.
 pub enum PanelAction {
     Activate,
     Cmd(Cmd),
+    /// Системное меню Проводника: для выделения или для фона папки.
+    ShellMenu {
+        background: bool,
+    },
 }
 
 fn parent_entry(parent: &Path) -> Entry {
@@ -83,6 +89,7 @@ impl Panel {
             show_hidden,
             focus_filter: false,
             focus_path: false,
+            is_favorite: false,
         };
         p.reload(ctx);
         p
@@ -135,11 +142,7 @@ impl Panel {
             }
             Err(e) => {
                 self.error = Some(e.to_string());
-                self.entries = self
-                    .path
-                    .parent()
-                    .map(|p| vec![parent_entry(p)])
-                    .unwrap_or_default();
+                self.entries = self.path.parent().map(|p| vec![parent_entry(p)]).unwrap_or_default();
                 self.marked.clear();
             }
         }
@@ -286,10 +289,7 @@ impl Panel {
 
     pub fn up(&mut self, ctx: &egui::Context) {
         if let Some(parent) = self.path.parent().map(Path::to_path_buf) {
-            let name = self
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
+            let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned());
             self.navigate(ctx, parent, name);
         }
     }
@@ -485,7 +485,12 @@ impl Panel {
     fn path_bar(&mut self, ui: &mut Ui, id: &str, actions: &mut Vec<PanelAction>) {
         use egui_phosphor::regular as ic;
         egui::Frame::new()
-            .inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 })
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 8,
+                bottom: 6,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -546,9 +551,7 @@ impl Panel {
                     let font = FontId::proportional(13.5);
                     for p in &crumbs {
                         let label = crumb_label(p);
-                        let w = ui.fonts_mut(|f| {
-                            f.layout_no_wrap(label, font.clone(), Color32::WHITE).size().x
-                        }) + 22.0;
+                        let w = ui.fonts_mut(|f| f.layout_no_wrap(label, font.clone(), Color32::WHITE).size().x) + 22.0;
                         if width + w > avail && !shown.is_empty() {
                             break;
                         }
@@ -581,14 +584,29 @@ impl Panel {
                         }
                     }
                     // Пустое место справа — клик открывает ввод пути.
-                    let rest = ui.allocate_response(
-                        egui::vec2(ui.available_width(), 26.0),
-                        Sense::click(),
-                    );
+                    let rest =
+                        ui.allocate_response(egui::vec2((ui.available_width() - 28.0).max(0.0), 26.0), Sense::click());
                     if rest.clicked() {
                         self.open_path_edit();
                     }
                     rest.on_hover_text("Ввести путь (Ctrl+L)");
+                    let (star, color, tip) = if self.is_favorite {
+                        (ic::STAR, theme::MARK, "Убрать из избранного (Ctrl+B)")
+                    } else {
+                        (ic::STAR, theme::TEXT_FAINT, "Добавить в избранное (Ctrl+B)")
+                    };
+                    let text = if self.is_favorite {
+                        egui::RichText::new(star)
+                            .family(theme::fill_family())
+                            .size(15.0)
+                            .color(color)
+                    } else {
+                        theme::icon(star).size(15.0).color(color)
+                    };
+                    let b = egui::Button::new(text).frame(false).min_size(egui::vec2(26.0, 26.0));
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        actions.push(PanelAction::Cmd(Cmd::Favorite));
+                    }
                 });
             });
     }
@@ -603,11 +621,22 @@ impl Panel {
         );
         let font = FontId::proportional(12.0);
         let mut header = |r: Rect, label: &str, key: SortKey, align: Align2| {
+            if r.width() < 1.0 {
+                return;
+            }
             let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
             let active = self.sort == key;
-            let color = if active || resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+            let color = if active || resp.hovered() {
+                theme::TEXT
+            } else {
+                theme::TEXT_DIM
+            };
             let arrow = if active {
-                if self.desc { " ↓" } else { " ↑" }
+                if self.desc {
+                    " ↓"
+                } else {
+                    " ↑"
+                }
             } else {
                 ""
             };
@@ -615,7 +644,8 @@ impl Panel {
                 Align2::RIGHT_CENTER => r.right_center() - egui::vec2(10.0, 0.0),
                 _ => r.left_center() + egui::vec2(10.0, 0.0),
             };
-            ui.painter().text(pos, align, format!("{label}{arrow}"), font.clone(), color);
+            ui.painter()
+                .text(pos, align, format!("{label}{arrow}"), font.clone(), color);
             if resp.clicked() {
                 self.resort(key);
             }
@@ -632,12 +662,20 @@ impl Panel {
         let height = (ui.available_height() - footer_h).max(40.0);
         let total = self.view.len();
         let mut clicked: Option<(usize, Modifiers, bool, bool)> = None;
+        let mut background_menu = false;
+        let native_menu = cfg!(windows);
 
         if let Some(err) = &self.error {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(theme::icon_job(egui_phosphor::regular::WARNING, err, 13.5, theme::DANGER, theme::DANGER));
+                ui.label(theme::icon_job(
+                    egui_phosphor::regular::WARNING,
+                    err,
+                    13.5,
+                    theme::DANGER,
+                    theme::DANGER,
+                ));
             });
         }
 
@@ -649,23 +687,23 @@ impl Panel {
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 ui.set_height(ROW_H * total as f32);
+                // Фон списка (под строками): правый щелчок — меню папки.
+                let bg = ui.interact(ui.clip_rect(), ui.scope_id().with("bg"), Sense::click());
+                if bg.secondary_clicked() {
+                    background_menu = true;
+                }
                 let top = ui.min_rect().top();
                 let left = ui.min_rect().left();
                 let width = ui.available_width().max(ui.min_rect().width());
                 if let Some(c) = scroll_to {
-                    let r = Rect::from_min_size(
-                        egui::pos2(left, top + c as f32 * ROW_H),
-                        egui::vec2(width, ROW_H),
-                    );
+                    let r = Rect::from_min_size(egui::pos2(left, top + c as f32 * ROW_H), egui::vec2(width, ROW_H));
                     ui.scroll_to_rect(r, None);
                 }
                 let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
                 let last = ((viewport.max.y / ROW_H).ceil() as usize + 1).min(total);
                 for row in first..last {
-                    let rect = Rect::from_min_size(
-                        egui::pos2(left, top + row as f32 * ROW_H),
-                        egui::vec2(width, ROW_H),
-                    );
+                    let rect =
+                        Rect::from_min_size(egui::pos2(left, top + row as f32 * ROW_H), egui::vec2(width, ROW_H));
                     let resp = ui.interact(rect, ui.scope_id().with(row), Sense::click());
                     let e = &self.entries[self.view[row]];
                     let is_cursor = row == self.cursor;
@@ -678,6 +716,9 @@ impl Panel {
                         clicked = Some((row, Modifiers::NONE, true, false));
                     }
                     let is_parent = e.name == "..";
+                    if native_menu {
+                        continue;
+                    }
                     resp.context_menu(|ui| {
                         if is_parent {
                             if ui.button("Папка выше").clicked() {
@@ -700,7 +741,11 @@ impl Panel {
                 self.cursor = row;
                 self.toggle_mark_cursor();
             } else if mods.shift {
-                let (a, b) = if row >= self.cursor { (self.cursor, row) } else { (row, self.cursor) };
+                let (a, b) = if row >= self.cursor {
+                    (self.cursor, row)
+                } else {
+                    (row, self.cursor)
+                };
                 for idx in a..=b {
                     let e = &self.entries[self.view[idx]];
                     if e.name != ".." {
@@ -709,23 +754,37 @@ impl Panel {
                 }
                 self.cursor = row;
             } else {
-                // Левый щелчок снимает отметки, правый — сохраняет (для контекстного меню).
-                if !secondary {
+                // Как в Проводнике: правый щелчок по отмеченному сохраняет выделение,
+                // по неотмеченному — работает только с ним.
+                let path = &self.entries[self.view[row]].path;
+                if !secondary || !self.marked.contains(path) {
                     self.marked.clear();
                 }
                 self.cursor = row;
+            }
+            if secondary && native_menu {
+                let parent = self.entries[self.view[row]].name == "..";
+                actions.push(PanelAction::ShellMenu { background: parent });
+            }
+        } else if background_menu {
+            actions.push(PanelAction::Activate);
+            if native_menu {
+                actions.push(PanelAction::ShellMenu { background: true });
             }
         }
     }
 
     fn footer(&mut self, ui: &mut Ui, id: &str, _actions: &mut Vec<PanelAction>) {
         let rect = ui.available_rect_before_wrap();
-        ui.painter().line_segment(
-            [rect.left_top(), rect.right_top()],
-            Stroke::new(1.0, theme::BORDER),
-        );
+        ui.painter()
+            .line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, theme::BORDER));
         egui::Frame::new()
-            .inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 })
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 6,
+                bottom: 6,
+            })
             .show(ui, |ui| {
                 if self.filter_open {
                     ui.horizontal(|ui| {
@@ -816,8 +875,7 @@ fn context_items(ui: &mut Ui, actions: &mut Vec<PanelAction>) {
         }
         let i = info(cmd);
         let color = if cmd == Cmd::Delete { theme::DANGER } else { theme::TEXT };
-        let b = egui::Button::new(theme::icon_job(i.icon, i.title, 13.5, theme::TEXT_DIM, color))
-            .shortcut_text(i.keys);
+        let b = egui::Button::new(theme::icon_job(i.icon, i.title, 13.5, theme::TEXT_DIM, color)).shortcut_text(i.keys);
         if ui.add(b).clicked() {
             actions.push(PanelAction::Cmd(cmd));
             ui.close();
@@ -831,7 +889,11 @@ fn crumb_label(p: &Path) -> String {
         None => {
             let s = p.display().to_string();
             let s = s.trim_end_matches(['\\', '/']).to_string();
-            if s.is_empty() { "/".into() } else { s }
+            if s.is_empty() {
+                "/".into()
+            } else {
+                s
+            }
         }
     }
 }
@@ -844,10 +906,19 @@ struct Columns {
 }
 
 impl Columns {
+    /// Узкая панель: сначала прячется «Тип», затем «Изменён», затем «Размер».
     fn new(r: Rect) -> Self {
-        let date_w = 132.0;
-        let size_w = 92.0;
-        let ext_w = 62.0;
+        let name_min = 170.0;
+        let avail = r.width() - name_min;
+        let mut date_w = 132.0;
+        let size_w = if avail >= 92.0 { 92.0 } else { 0.0 };
+        let mut ext_w = 62.0;
+        if size_w + date_w + ext_w > avail {
+            ext_w = 0.0;
+        }
+        if size_w + date_w + ext_w > avail {
+            date_w = 0.0;
+        }
         let date = Rect::from_min_max(egui::pos2(r.right() - date_w, r.top()), r.max);
         let size = Rect::from_min_max(
             egui::pos2(date.left() - size_w, r.top()),
@@ -879,7 +950,12 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
             theme::ACCENT,
         );
     } else if cursor {
-        painter.rect_stroke(inner, 6.0, Stroke::new(1.0, Color32::from_rgb(0x3C, 0x45, 0x58)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            inner,
+            6.0,
+            Stroke::new(1.0, Color32::from_rgb(0x3C, 0x45, 0x58)),
+            egui::StrokeKind::Inside,
+        );
     } else if marked {
         painter.rect_filled(inner, 6.0, Color32::from_rgba_unmultiplied(0xF5, 0xB8, 0x41, 22));
     } else if hovered {
@@ -900,30 +976,66 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
     // Иконка.
     let icon_pos = egui::pos2(cols.name.left() + 22.0, y);
     if e.name == ".." {
-        painter.text(icon_pos, Align2::CENTER_CENTER, egui_phosphor::regular::ARROW_BEND_LEFT_UP, FontId::new(16.0, theme::icons()), theme::TEXT_DIM);
+        painter.text(
+            icon_pos,
+            Align2::CENTER_CENTER,
+            egui_phosphor::regular::ARROW_BEND_LEFT_UP,
+            FontId::new(16.0, theme::icons()),
+            theme::TEXT_DIM,
+        );
     } else if e.is_dir {
-        let c = if e.hidden { theme::FOLDER.gamma_multiply(0.55) } else { theme::FOLDER };
-        painter.text(icon_pos, Align2::CENTER_CENTER, egui_phosphor::fill::FOLDER, FontId::new(17.0, theme::fill_family()), c);
+        let c = if e.hidden {
+            theme::FOLDER.gamma_multiply(0.55)
+        } else {
+            theme::FOLDER
+        };
+        painter.text(
+            icon_pos,
+            Align2::CENTER_CENTER,
+            egui_phosphor::fill::FOLDER,
+            FontId::new(17.0, theme::fill_family()),
+            c,
+        );
     } else {
         let (icon, c) = theme::file_icon(&e.ext);
         let c = if e.hidden { c.gamma_multiply(0.55) } else { c };
-        painter.text(icon_pos, Align2::CENTER_CENTER, icon, FontId::new(16.0, theme::icons()), c);
+        painter.text(
+            icon_pos,
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::new(16.0, theme::icons()),
+            c,
+        );
     }
 
     // Имя: у файлов без расширения в колонке «Тип».
     let name_x = cols.name.left() + 38.0;
-    let shown_name = if e.is_dir || e.ext.is_empty() {
+    let shown_name = if e.is_dir || e.ext.is_empty() || cols.ext.width() < 1.0 {
         e.name.as_str()
     } else {
         e.name.strip_suffix(&format!(".{}", e.ext)).unwrap_or(&e.name)
     };
-    let shown_name = if shown_name.is_empty() { e.name.as_str() } else { shown_name };
-    let g = truncated(ui, shown_name, font.clone(), text_color, cols.name.right() - name_x - 8.0);
+    let shown_name = if shown_name.is_empty() {
+        e.name.as_str()
+    } else {
+        shown_name
+    };
+    let g = truncated(
+        ui,
+        shown_name,
+        font.clone(),
+        text_color,
+        cols.name.right() - name_x - 8.0,
+    );
     painter.galley(egui::pos2(name_x, y - g.size().y / 2.0), g, text_color);
 
-    let dim = if marked { theme::MARK.gamma_multiply(0.8) } else { theme::TEXT_DIM };
+    let dim = if marked {
+        theme::MARK.gamma_multiply(0.8)
+    } else {
+        theme::TEXT_DIM
+    };
     let small = FontId::proportional(12.5);
-    if !e.is_dir && !e.ext.is_empty() {
+    if !e.is_dir && !e.ext.is_empty() && cols.ext.width() >= 1.0 {
         let g = truncated(ui, &e.ext, small.clone(), dim, cols.ext.width() - 14.0);
         painter.galley(egui::pos2(cols.ext.left() + 10.0, y - g.size().y / 2.0), g, dim);
     }
@@ -935,18 +1047,22 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
         format_size(e.size)
     };
     let size_color = if e.is_dir { theme::TEXT_FAINT } else { dim };
-    painter.text(
-        egui::pos2(cols.size.right() - 10.0, y),
-        Align2::RIGHT_CENTER,
-        size_text,
-        small.clone(),
-        size_color,
-    );
-    painter.text(
-        egui::pos2(cols.date.left() + 10.0, y),
-        Align2::LEFT_CENTER,
-        format_time(e.modified),
-        small,
-        dim,
-    );
+    if cols.size.width() >= 1.0 {
+        painter.text(
+            egui::pos2(cols.size.right() - 10.0, y),
+            Align2::RIGHT_CENTER,
+            size_text,
+            small.clone(),
+            size_color,
+        );
+    }
+    if cols.date.width() >= 1.0 {
+        painter.text(
+            egui::pos2(cols.date.left() + 10.0, y),
+            Align2::LEFT_CENTER,
+            format_time(e.modified),
+            small,
+            dim,
+        );
+    }
 }

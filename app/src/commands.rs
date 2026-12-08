@@ -34,6 +34,10 @@ pub enum Cmd {
     Terminal,
     Palette,
     Shortcuts,
+    Favorite,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 pub struct CmdInfo {
@@ -60,33 +64,157 @@ macro_rules! cmd {
 
 pub const COMMANDS: &[CmdInfo] = &[
     cmd!(Copy, "Копировать в другую панель", COPY, "F5", "copy cp дублировать"),
-    cmd!(Move, "Переместить в другую панель", ARROWS_LEFT_RIGHT, "F6", "move mv перенести"),
+    cmd!(
+        Move,
+        "Переместить в другую панель",
+        ARROWS_LEFT_RIGHT,
+        "F6",
+        "move mv перенести"
+    ),
     cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
-    cmd!(MkDir, "Новая папка", FOLDER_PLUS, "F7", "mkdir new folder создать каталог"),
+    cmd!(
+        MkDir,
+        "Новая папка",
+        FOLDER_PLUS,
+        "F7",
+        "mkdir new folder создать каталог"
+    ),
     cmd!(Trash, "Удалить в корзину", TRASH, "F8 / Del", "delete trash recycle rm"),
-    cmd!(Delete, "Удалить навсегда", WARNING, "Shift+Del", "delete permanent rm -rf стереть"),
+    cmd!(
+        Delete,
+        "Удалить навсегда",
+        WARNING,
+        "Shift+Del",
+        "delete permanent rm -rf стереть"
+    ),
     cmd!(Open, "Открыть", ARROW_SQUARE_IN, "Enter", "open run запустить"),
     cmd!(Up, "Папка выше", ARROW_UP, "Backspace", "up parent родитель вверх"),
     cmd!(Back, "Назад", ARROW_LEFT, "Alt+←", "back history история"),
     cmd!(Forward, "Вперёд", ARROW_RIGHT, "Alt+→", "forward history история"),
     cmd!(Home, "Домашняя папка", HOUSE, "Ctrl+Home", "home профиль пользователь"),
-    cmd!(Refresh, "Обновить", ARROWS_CLOCKWISE, "Ctrl+R", "refresh reload перечитать"),
-    cmd!(ToggleHidden, "Показать/скрыть скрытые файлы", EYE, "Ctrl+H", "hidden system скрытые"),
-    cmd!(SwitchPanel, "Другая панель", SQUARE_SPLIT_HORIZONTAL, "Tab", "switch panel переключить"),
+    cmd!(
+        Refresh,
+        "Обновить",
+        ARROWS_CLOCKWISE,
+        "Ctrl+R",
+        "refresh reload перечитать"
+    ),
+    cmd!(
+        ToggleHidden,
+        "Показать/скрыть скрытые файлы",
+        EYE,
+        "Ctrl+H",
+        "hidden system скрытые"
+    ),
+    cmd!(
+        SwitchPanel,
+        "Другая панель",
+        SQUARE_SPLIT_HORIZONTAL,
+        "Tab",
+        "switch panel переключить"
+    ),
     cmd!(SwapPanels, "Поменять панели местами", SWAP, "Ctrl+U", "swap обмен"),
-    cmd!(SamePath, "Та же папка в другой панели", COPY_SIMPLE, "Ctrl+E", "same path sync синхронизировать"),
+    cmd!(
+        SamePath,
+        "Та же папка в другой панели",
+        COPY_SIMPLE,
+        "Ctrl+E",
+        "same path sync синхронизировать"
+    ),
     cmd!(Filter, "Фильтр по имени", FUNNEL, "Ctrl+F", "filter find search поиск"),
-    cmd!(EditPath, "Ввести путь", TEXT_T, "Ctrl+L", "path address адрес goto перейти"),
+    cmd!(
+        EditPath,
+        "Ввести путь",
+        TEXT_T,
+        "Ctrl+L",
+        "path address адрес goto перейти"
+    ),
     cmd!(SelectAll, "Выделить всё", CHECK_SQUARE, "Ctrl+A", "select all"),
-    cmd!(InvertSelection, "Инвертировать выделение", SELECTION_INVERSE, "Ctrl+I", "invert"),
-    cmd!(ClearSelection, "Снять выделение", SELECTION_SLASH, "Ctrl+D", "deselect clear"),
+    cmd!(
+        InvertSelection,
+        "Инвертировать выделение",
+        SELECTION_INVERSE,
+        "Ctrl+I",
+        "invert"
+    ),
+    cmd!(
+        ClearSelection,
+        "Снять выделение",
+        SELECTION_SLASH,
+        "Ctrl+D",
+        "deselect clear"
+    ),
     cmd!(SortName, "Сортировать по имени", SORT_ASCENDING, "Ctrl+F3", "sort name"),
-    cmd!(SortExt, "Сортировать по типу", SORT_ASCENDING, "Ctrl+F4", "sort ext type расширение"),
-    cmd!(SortTime, "Сортировать по дате", SORT_ASCENDING, "Ctrl+F5", "sort date time время"),
-    cmd!(SortSize, "Сортировать по размеру", SORT_ASCENDING, "Ctrl+F6", "sort size"),
-    cmd!(CopyPath, "Копировать путь", CLIPBOARD_TEXT, "Ctrl+Shift+C", "copy path clipboard буфер"),
-    cmd!(Explorer, "Открыть в Проводнике", FOLDER_OPEN, "Ctrl+Shift+E", "explorer проводник"),
-    cmd!(Terminal, "Терминал здесь", TERMINAL_WINDOW, "Ctrl+`", "terminal cmd powershell консоль shell"),
+    cmd!(
+        SortExt,
+        "Сортировать по типу",
+        SORT_ASCENDING,
+        "Ctrl+F4",
+        "sort ext type расширение"
+    ),
+    cmd!(
+        SortTime,
+        "Сортировать по дате",
+        SORT_ASCENDING,
+        "Ctrl+F5",
+        "sort date time время"
+    ),
+    cmd!(
+        SortSize,
+        "Сортировать по размеру",
+        SORT_ASCENDING,
+        "Ctrl+F6",
+        "sort size"
+    ),
+    cmd!(
+        CopyPath,
+        "Копировать путь",
+        CLIPBOARD_TEXT,
+        "Ctrl+Shift+C",
+        "copy path clipboard буфер"
+    ),
+    cmd!(
+        Explorer,
+        "Открыть в Проводнике",
+        FOLDER_OPEN,
+        "Ctrl+Shift+E",
+        "explorer проводник"
+    ),
+    cmd!(
+        Terminal,
+        "Терминал здесь",
+        TERMINAL_WINDOW,
+        "Ctrl+`",
+        "terminal cmd powershell консоль shell"
+    ),
+    cmd!(
+        Favorite,
+        "Добавить/убрать папку из избранного",
+        STAR,
+        "Ctrl+B",
+        "favorite bookmark закладка избранное"
+    ),
+    cmd!(
+        ZoomIn,
+        "Увеличить масштаб",
+        MAGNIFYING_GLASS_PLUS,
+        "Ctrl+= / Ctrl+колесо",
+        "zoom in масштаб крупнее шрифт"
+    ),
+    cmd!(
+        ZoomOut,
+        "Уменьшить масштаб",
+        MAGNIFYING_GLASS_MINUS,
+        "Ctrl+−",
+        "zoom out масштаб мельче шрифт"
+    ),
+    cmd!(
+        ZoomReset,
+        "Масштаб 100%",
+        MAGNIFYING_GLASS,
+        "Ctrl+0",
+        "zoom reset масштаб сброс шрифт"
+    ),
     cmd!(Shortcuts, "Горячие клавиши", KEYBOARD, "F1", "help keys справка помощь"),
     cmd!(Palette, "Палитра команд", COMMAND, "Ctrl+P", "palette commands команды"),
 ];
@@ -124,6 +252,11 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Cmd::CopyPath),
     (Modifiers::COMMAND, Key::Backtick, Cmd::Terminal),
     (Modifiers::COMMAND, Key::Home, Cmd::Home),
+    (Modifiers::COMMAND, Key::B, Cmd::Favorite),
+    (Modifiers::COMMAND, Key::Equals, Cmd::ZoomIn),
+    (Modifiers::COMMAND, Key::Plus, Cmd::ZoomIn),
+    (Modifiers::COMMAND, Key::Minus, Cmd::ZoomOut),
+    (Modifiers::COMMAND, Key::Num0, Cmd::ZoomReset),
     (Modifiers::ALT, Key::ArrowLeft, Cmd::Back),
     (Modifiers::ALT, Key::ArrowRight, Cmd::Forward),
     (Modifiers::ALT, Key::ArrowUp, Cmd::Up),

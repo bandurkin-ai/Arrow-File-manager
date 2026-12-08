@@ -95,6 +95,19 @@ jobs:
           Shot @('--palette') 'screenshot-slint-palette' './StrelaSlint.exe'
           Get-ChildItem *.png
 
+      - name: Меню Проводника (проверка)
+        continue-on-error: true
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'demo'
+          foreach ($t in @('C:\Windows\notepad.exe', (Join-Path $d 'Проекты'))) {
+            $out = Join-Path $PWD 'shell-menu.txt'
+            Remove-Item $out -ErrorAction SilentlyContinue
+            $proc = Start-Process ./Strela.exe -ArgumentList '--shell-menu-test', "`"$t`"", "`"$out`"" -PassThru
+            if (-not $proc.WaitForExit(60000)) { Stop-Process -Id $proc.Id -Force }
+            Write-Output "### $t"
+            if (Test-Path $out) { Get-Content $out -Encoding UTF8 } else { Write-Output "::warning::меню не получено для $t" }
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: Strela
@@ -117,6 +130,7 @@ jobs:
             Две версии интерфейса на одном ядре, установка не нужна (Windows 10/11 x64):
             - **Strela.exe** — egui
             - **StrelaSlint.exe** — Slint
+            Правая кнопка — меню Проводника (с **Shift** — расширенное: PowerShell и др.). Избранное: **Ctrl+B**, переход **Ctrl+1…9**. Масштаб: **Ctrl+колесо**, **Ctrl+= / Ctrl+− / Ctrl+0**. Разделитель панелей тянется мышью.
             Главное: **F5** копировать, **F6** переместить, **F7** папка, **F8/Del** в корзину, **Ctrl+P** все команды, **F1** все клавиши.
           files: |
             Strela.exe

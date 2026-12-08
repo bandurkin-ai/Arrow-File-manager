@@ -4673,8 +4673,10 @@ dependencies = [
  "fuzzy-matcher",
  "open",
  "png",
+ "raw-window-handle",
  "serde",
  "strela-core",
+ "windows",
  "winresource",
 ]
 
