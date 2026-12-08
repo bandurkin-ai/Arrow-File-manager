@@ -154,14 +154,15 @@ impl Panel {
         match result {
             Ok(mut list) => {
                 self.error = None;
-                sort_entries(&mut list, self.sort, self.desc);
-                if let Some(parent) = self.path.parent() {
-                    list.insert(0, parent_entry(parent));
-                }
+                // Посчитанные размеры папок переживают перечитывание — и участвуют в сортировке.
                 for e in list.iter_mut().filter(|e| e.is_dir) {
                     if let Some((s, _)) = self.sizes.get(&e.path) {
                         e.size = s.bytes;
                     }
+                }
+                sort_entries(&mut list, self.sort, self.desc);
+                if let Some(parent) = self.path.parent() {
+                    list.insert(0, parent_entry(parent));
                 }
                 self.entries = list;
                 let alive: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();

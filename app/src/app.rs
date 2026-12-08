@@ -103,6 +103,10 @@ pub struct Options {
     /// Для скриншотов: светлая тема и быстрый просмотр сразу после запуска.
     pub light: bool,
     pub quick_view: bool,
+    /// Поставить курсор левой панели на файл с этим именем.
+    pub select: Option<String>,
+    /// Сразу посчитать размеры папок и отсортировать по размеру.
+    pub measure: bool,
 }
 
 enum Dialog {
@@ -232,6 +236,8 @@ pub struct StrelaApp {
     preview: Preview,
     drag: Option<Drag>,
     volumes: Volumes,
+    /// `--measure`: посчитать размеры папок, как только левая панель загрузится.
+    measure_on_start: bool,
 }
 
 fn home_dir() -> PathBuf {
@@ -302,14 +308,21 @@ impl StrelaApp {
                 cur,
             }
         };
+        let mut sides = [
+            side(left, saved.left_tabs, args_given.0),
+            side(right, saved.right_tabs, args_given.1),
+        ];
+        if let Some(name) = &opts.select {
+            sides[0].tabs[sides[0].cur].select_name(name);
+        }
         Self {
-            panels: Panels {
-                sides: [
-                    side(left, saved.left_tabs, args_given.0),
-                    side(right, saved.right_tabs, args_given.1),
-                ],
+            panels: Panels { sides },
+            measure_on_start: opts.measure,
+            active: if opts.select.is_some() || opts.measure {
+                0
+            } else {
+                saved.active.min(1)
             },
-            active: saved.active.min(1),
             jobs: JobManager::new(move || repaint.request_repaint()),
             last_gen: 0,
             dialog: None,
@@ -2200,6 +2213,13 @@ impl eframe::App for StrelaApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for p in self.panels.all_mut() {
             p.poll();
+        }
+        if self.measure_on_start && !self.panels[0].is_loading() {
+            self.measure_on_start = false;
+            self.panels[0].measure_all(ctx);
+            // Первый вызов включает сортировку по размеру, второй разворачивает: крупные сверху.
+            self.panels[0].resort(SortKey::Size);
+            self.panels[0].resort(SortKey::Size);
         }
         // Задача завершилась — перечитать панели.
         let gen = self.jobs.finished_generation();

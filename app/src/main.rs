@@ -41,6 +41,8 @@ fn parse_args() -> app::Options {
         palette: false,
         light: false,
         quick_view: false,
+        select: None,
+        measure: false,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -50,6 +52,8 @@ fn parse_args() -> app::Options {
             "--palette" => opts.palette = true,
             "--light" => opts.light = true,
             "--quick-view" => opts.quick_view = true,
+            "--measure" => opts.measure = true,
+            "--select" => opts.select = args.next(),
             _ => positional.push(PathBuf::from(a)),
         }
     }

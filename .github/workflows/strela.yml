@@ -39,10 +39,10 @@ jobs:
         with:
           workspaces: strela
 
-      - name: Тесты ядра
+      - name: Тесты (ядро и интерфейс)
         working-directory: strela
         run: |
-          cargo test -p strela-core 2>&1 | Tee-Object ../test.log
+          cargo test --workspace 2>&1 | Tee-Object ../test.log
           if ($LASTEXITCODE -ne 0) {
             Select-String -Path ../test.log -Pattern 'panicked|error|FAILED' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
             exit 1
@@ -51,7 +51,7 @@ jobs:
       - name: Сборка .exe
         working-directory: strela
         run: |
-          cargo build --release -p strela -p strela-slint 2>&1 | Tee-Object ../build.log
+          cargo build --release -p strela 2>&1 | Tee-Object ../build.log
           if ($LASTEXITCODE -ne 0) {
             Select-String -Path ../build.log -Pattern '^error' -Context 0,6 | Select-Object -First 15 | ForEach-Object {
               $t = ($_.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
@@ -60,9 +60,7 @@ jobs:
             exit 1
           }
           Copy-Item target/release/strela.exe ../Strela.exe
-          Copy-Item target/release/strela-slint.exe ../StrelaSlint.exe
-          "egui: {0:N1} МБ" -f ((Get-Item ../Strela.exe).Length / 1MB)
-          "Slint: {0:N1} МБ" -f ((Get-Item ../StrelaSlint.exe).Length / 1MB)
+          "Strela.exe: {0:N1} МБ" -f ((Get-Item ../Strela.exe).Length / 1MB)
 
       - name: Скриншоты
         continue-on-error: true
@@ -74,6 +72,8 @@ jobs:
           foreach ($f in 'Отчёт за ноябрь.docx','Бюджет 2027.xlsx','Презентация.pptx','README.md','main.rs','photo_001.jpg','photo_002.jpg','photo_010.jpg','видео с отпуска.mp4','архив.zip','setup.exe','notes.txt','data.json','song.flac','manual.pdf','Cargo.toml') {
             $b = New-Object byte[] ($rnd.Next(2000, 3000000)); [IO.File]::WriteAllBytes((Join-Path $p $f), $b)
           }
+          # Настоящие текст и картинка — для быстрого просмотра.
+          Copy-Item strela/README.md (Join-Path $p 'README.md') -Force
           foreach ($f in 'installer.msi','book.pdf','wallpaper.png','dataset.csv','film.mkv','backup.7z') {
             $b = New-Object byte[] ($rnd.Next(2000, 3000000)); [IO.File]::WriteAllBytes((Join-Path $l $f), $b)
           }
@@ -89,10 +89,13 @@ jobs:
           }
           Shot @() 'screenshot-main'
           Shot @('--palette') 'screenshot-palette'
-          # На раннере нет GPU — Slint рисуем программным рендером.
-          $env:SLINT_BACKEND = 'winit-software'
-          Shot @() 'screenshot-slint-main' './StrelaSlint.exe'
-          Shot @('--palette') 'screenshot-slint-palette' './StrelaSlint.exe'
+          Shot @('--light', '--measure') 'screenshot-light-sizes'
+          Shot @('--quick-view', '--select', 'README.md') 'screenshot-quick-view'
+          # Картинка для просмотра — только что снятый скриншот.
+          if (Test-Path screenshot-main.png) {
+            Copy-Item screenshot-main.png (Join-Path $p 'photo_001.png') -Force
+            Shot @('--quick-view', '--select', 'photo_001.png') 'screenshot-quick-view-image'
+          }
           Get-ChildItem *.png
 
       - name: Меню Проводника (проверка)
@@ -113,7 +116,6 @@ jobs:
           name: Strela
           path: |
             Strela.exe
-            StrelaSlint.exe
             screenshot-*.png
 
       - name: Публикация в Releases
@@ -127,12 +129,18 @@ jobs:
           body: |
             Сборка №${{ github.run_number }} · ветка `${{ github.ref_name }}` · коммит ${{ github.sha }}
 
-            Две версии интерфейса на одном ядре, установка не нужна (Windows 10/11 x64):
-            - **Strela.exe** — egui
-            - **StrelaSlint.exe** — Slint
-            Правая кнопка — меню Проводника (с **Shift** — расширенное: PowerShell и др.). Избранное: **Ctrl+B**, переход **Ctrl+1…9**. Масштаб: **Ctrl+колесо**, **Ctrl+= / Ctrl+− / Ctrl+0**. Разделитель панелей тянется мышью.
-            Главное: **F5** копировать, **F6** переместить, **F7** папка, **F8/Del** в корзину, **Ctrl+P** все команды, **F1** все клавиши.
+            Один файл `Strela.exe`, установка не нужна (Windows 10/11 x64).
+
+            | Что | Как |
+            |---|---|
+            | Размер папки | **Пробел** на папке (все папки — **Alt+Shift+Enter**) |
+            | Копировать / переместить | **F5** / **F6** или перетащить мышью (с **Shift** — переместить) |
+            | Быстрый просмотр | **Ctrl+Q** или **F3**: текст, картинки, папки |
+            | Поиск файлов | **Alt+F7**, маски `*.jpg` |
+            | Вкладки | **Ctrl+T**, **Ctrl+W**, **Ctrl+Tab**, средняя кнопка по папке |
+            | Тема | **F9**: тёмная, светлая, как в Windows |
+            | Меню Проводника | правая кнопка (с **Shift** — расширенное) |
+            | Все команды и клавиши | **Ctrl+P**, **F1** |
           files: |
             Strela.exe
-            StrelaSlint.exe
             screenshot-*.png
