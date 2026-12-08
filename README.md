@@ -23,14 +23,16 @@ Rust + egui. Один portable `.exe`, без установки. Тёмная �
 ## Устройство
 
 - `core/` — ядро без GUI: чтение каталогов, сортировка, задачи копирования/перемещения/удаления в фоновых потоках (прогресс, отмена, конфликты), диски.
-- `app/` — интерфейс на egui/eframe (wgpu → DirectX 12).
+- `app/` — интерфейс на egui/eframe (wgpu → DirectX 12) → `Strela.exe`.
+- `app-slint/` — тот же функционал на Slint (стиль Fluent, тёмная тема) → `StrelaSlint.exe`.
+  Иконки — шрифт Phosphor (MIT, `app-slint/assets`).
 
 ## Сборка
 
 ```
 cd strela
 cargo test -p strela-core
-cargo build --release -p strela
+cargo build --release -p strela -p strela-slint
 ```
 
 Готовый `Strela.exe` собирает GitHub Actions (`.github/workflows/strela.yml`) и выкладывает в Releases

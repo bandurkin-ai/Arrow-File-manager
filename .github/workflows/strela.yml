@@ -51,7 +51,7 @@ jobs:
       - name: Сборка .exe
         working-directory: strela
         run: |
-          cargo build --release -p strela 2>&1 | Tee-Object ../build.log
+          cargo build --release -p strela -p strela-slint 2>&1 | Tee-Object ../build.log
           if ($LASTEXITCODE -ne 0) {
             Select-String -Path ../build.log -Pattern '^error' -Context 0,6 | Select-Object -First 15 | ForEach-Object {
               $t = ($_.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
@@ -60,7 +60,9 @@ jobs:
             exit 1
           }
           Copy-Item target/release/strela.exe ../Strela.exe
-          "{0:N1} МБ" -f ((Get-Item ../Strela.exe).Length / 1MB)
+          Copy-Item target/release/strela-slint.exe ../StrelaSlint.exe
+          "egui: {0:N1} МБ" -f ((Get-Item ../Strela.exe).Length / 1MB)
+          "Slint: {0:N1} МБ" -f ((Get-Item ../StrelaSlint.exe).Length / 1MB)
 
       - name: Скриншоты
         continue-on-error: true
@@ -75,9 +77,9 @@ jobs:
           foreach ($f in 'installer.msi','book.pdf','wallpaper.png','dataset.csv','film.mkv','backup.7z') {
             $b = New-Object byte[] ($rnd.Next(2000, 3000000)); [IO.File]::WriteAllBytes((Join-Path $l $f), $b)
           }
-          function Shot($extra, $name) {
+          function Shot($extra, $name, $exe = './Strela.exe') {
             $a = @($p, $l) + $extra + @('--screenshot', (Join-Path $PWD "$name.png"))
-            $proc = Start-Process ./Strela.exe -ArgumentList ($a | ForEach-Object { "`"$_`"" }) -PassThru
+            $proc = Start-Process $exe -ArgumentList ($a | ForEach-Object { "`"$_`"" }) -PassThru
             if (-not $proc.WaitForExit(60000)) {
               Write-Output "::warning::${name}: не завершился за 60 с"
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -87,6 +89,10 @@ jobs:
           }
           Shot @() 'screenshot-main'
           Shot @('--palette') 'screenshot-palette'
+          # На раннере нет GPU — Slint рисуем программным рендером.
+          $env:SLINT_BACKEND = 'winit-software'
+          Shot @() 'screenshot-slint-main' './StrelaSlint.exe'
+          Shot @('--palette') 'screenshot-slint-palette' './StrelaSlint.exe'
           Get-ChildItem *.png
 
       - uses: actions/upload-artifact@v4
@@ -94,6 +100,7 @@ jobs:
           name: Strela
           path: |
             Strela.exe
+            StrelaSlint.exe
             screenshot-*.png
 
       - name: Публикация в Releases
@@ -107,8 +114,11 @@ jobs:
           body: |
             Сборка №${{ github.run_number }} · ветка `${{ github.ref_name }}` · коммит ${{ github.sha }}
 
-            Скачайте **Strela.exe** ниже и запустите. Установка не нужна. Windows 10/11 x64.
+            Две версии интерфейса на одном ядре, установка не нужна (Windows 10/11 x64):
+            - **Strela.exe** — egui
+            - **StrelaSlint.exe** — Slint
             Главное: **F5** копировать, **F6** переместить, **F7** папка, **F8/Del** в корзину, **Ctrl+P** все команды, **F1** все клавиши.
           files: |
             Strela.exe
+            StrelaSlint.exe
             screenshot-*.png

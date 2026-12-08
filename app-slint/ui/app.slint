@@ -1,0 +1,1254 @@
+// «Стрела» на Slint: двухпанельный файловый менеджер в стиле Windows 11.
+
+import { LineEdit, Button, ScrollView, ListView } from "std-widgets.slint";
+import "../assets/Phosphor.ttf";
+import "../assets/Phosphor-Fill.ttf";
+
+export struct Row {
+    name: string,
+    ext: string,
+    size: string,
+    date: string,
+    icon: string,
+    icon-color: color,
+    folder: bool,
+    parent: bool,
+    marked: bool,
+    hidden: bool,
+}
+
+export struct Crumb {
+    label: string,
+    index: int,
+}
+
+export struct PanelInfo {
+    crumbs: [Crumb],
+    truncated: bool,
+    status: string,
+    status-marked: bool,
+    space: string,
+    error: string,
+    loading: bool,
+    sort: int,
+    desc: bool,
+    filter: string,
+    filter-open: bool,
+    path-edit: bool,
+    path-text: string,
+}
+
+export struct DriveItem {
+    label: string,
+    current: bool,
+    tip: string,
+}
+
+export struct JobItem {
+    id: int,
+    title: string,
+    status: string,
+    current: string,
+    progress: float,
+    // 0 — идёт, 1 — готово, 2 — ошибка, 3 — отменено
+    state: int,
+    icon: string,
+    errors: string,
+}
+
+export struct PaletteItem {
+    icon: string,
+    title: string,
+    keys: string,
+    is-cmd: bool,
+}
+
+export struct KeyRow {
+    icon: string,
+    keys: string,
+    title: string,
+}
+
+export struct ToastItem {
+    text: string,
+    error: bool,
+}
+
+export global Theme {
+    out property <color> bg: #17181c;
+    out property <color> surface: #1f2025;
+    out property <color> surface2: #27292f;
+    out property <color> surface3: #303239;
+    out property <color> border: #33353d;
+    out property <color> text: #e8e9ed;
+    out property <color> dim: #8e929c;
+    out property <color> faint: #626670;
+    out property <color> accent: #4c8dff;
+    out property <color> cursor: #243b66;
+    out property <color> mark: #f5b841;
+    out property <color> danger: #ff6b6b;
+    out property <color> success: #5fd08a;
+    out property <color> folder: #f2c14e;
+    out property <length> row-h: 26px;
+}
+
+component Icon inherits Text {
+    in property <bool> fill;
+    font-family: fill ? "Phosphor-Fill" : "Phosphor";
+    font-size: 16px;
+    color: Theme.dim;
+    vertical-alignment: center;
+    horizontal-alignment: center;
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    in property <length> size: 16px;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.surface2 : transparent;
+    Icon {
+        text: root.icon;
+        font-size: root.size;
+        color: ta.has-hover ? Theme.text : Theme.dim;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <string> keys;
+    in property <bool> current;
+    callback clicked();
+    height: 28px;
+    border-radius: 7px;
+    background: ta.has-hover ? Theme.surface3 : (current ? Theme.surface3 : Theme.surface);
+    border-width: 1px;
+    border-color: current ? #484b55 : Theme.border;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 7px;
+        if root.icon != "" : Icon {
+            text: root.icon;
+            font-size: 14px;
+        }
+        if root.keys != "" : Text {
+            text: root.keys;
+            color: Theme.accent;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.current ? Theme.text : Theme.dim;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component Kbd inherits Rectangle {
+    in property <string> text;
+    height: 20px;
+    width: t.preferred-width + 12px;
+    border-radius: 5px;
+    background: Theme.surface2;
+    border-width: 1px;
+    border-color: Theme.border;
+    t := Text {
+        text: root.text;
+        color: Theme.dim;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+component FileRow inherits Rectangle {
+    in property <Row> data;
+    in property <bool> is-cursor;
+    in property <bool> active;
+    in property <length> ext-w;
+    in property <length> size-w;
+    in property <length> date-w;
+    callback pointer(bool /* ctrl */, bool /* shift */, bool /* right */, length /* x */, length /* y */);
+    callback double();
+    height: Theme.row-h;
+
+    bg := Rectangle {
+        x: 4px;
+        y: 1px;
+        width: parent.width - 8px;
+        height: parent.height - 2px;
+        border-radius: 6px;
+        background: root.is-cursor && root.active ? Theme.cursor
+            : root.marked-bg ? #f5b84116
+            : ta.has-hover ? Theme.surface2 : transparent;
+        border-width: root.is-cursor && !root.active ? 1px : 0px;
+        border-color: #3c4558;
+        if root.is-cursor && root.active : Rectangle {
+            x: 0px;
+            y: 5px;
+            width: 3px;
+            height: parent.height - 10px;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+    property <bool> marked-bg: root.data.marked;
+    property <color> fg: root.data.marked ? Theme.mark : (root.data.hidden ? Theme.dim : Theme.text);
+    property <color> fg-dim: root.data.marked ? #f5b841cc : Theme.dim;
+
+    Icon {
+        x: 12px;
+        width: 22px;
+        text: root.data.icon;
+        fill: root.data.folder;
+        font-size: root.data.folder ? 17px : 16px;
+        color: root.data.hidden ? root.data.icon-color.with-alpha(0.55) : root.data.icon-color;
+    }
+    Text {
+        x: 38px;
+        width: parent.width - 38px - root.ext-w - root.size-w - root.date-w - 8px;
+        text: root.data.name;
+        color: root.fg;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    Text {
+        x: parent.width - root.ext-w - root.size-w - root.date-w + 10px;
+        width: root.ext-w - 14px;
+        text: root.data.ext;
+        color: root.fg-dim;
+        font-size: 12.5px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    Text {
+        x: parent.width - root.size-w - root.date-w;
+        width: root.size-w - 10px;
+        text: root.data.size;
+        color: root.data.folder ? Theme.faint : root.fg-dim;
+        font-size: 12.5px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    Text {
+        x: parent.width - root.date-w + 10px;
+        width: root.date-w - 10px;
+        text: root.data.date;
+        color: root.fg-dim;
+        font-size: 12.5px;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                if (e.button == PointerEventButton.left) {
+                    root.pointer(e.modifiers.control, e.modifiers.shift, false, self.mouse-x, self.mouse-y);
+                } else if (e.button == PointerEventButton.right) {
+                    root.pointer(false, false, true, self.mouse-x, self.mouse-y);
+                }
+            }
+        }
+        double-clicked => { root.double(); }
+    }
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    in property <bool> desc;
+    in property <bool> right;
+    callback clicked();
+    Text {
+        x: root.right ? 0px : 10px;
+        width: parent.width - 10px;
+        text: root.text + (root.current ? (root.desc ? "  ↓" : "  ↑") : "");
+        color: root.current || ta.has-hover ? Theme.text : Theme.dim;
+        font-size: 12px;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component FilePanel inherits Rectangle {
+    in property <[Row]> rows;
+    in property <PanelInfo> info;
+    in property <int> cursor;
+    in property <int> scroll-req;
+    in property <bool> active;
+    callback activate();
+    callback row-pointer(int, bool, bool, bool);
+    callback row-double(int);
+    callback crumb(int);
+    callback header(int);
+    callback nav(string);
+    callback command(string);
+    callback filter-edited(string);
+    callback filter-closed();
+    callback path-accepted(string);
+    callback path-closed();
+    callback path-edit();
+
+    property <length> ext-w: 62px;
+    property <length> size-w: 92px;
+    property <length> date-w: 132px;
+
+    background: Theme.surface;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.active ? #4c8dffa6 : Theme.border;
+    clip: true;
+
+    function keep-visible() {
+        if (root.cursor * Theme.row-h < -list.content-y) {
+            list.content-y = -(root.cursor * Theme.row-h);
+        } else if ((root.cursor + 1) * Theme.row-h > -list.content-y + list.visible-height) {
+            list.content-y = -((root.cursor + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    changed cursor => { root.keep-visible(); }
+    changed scroll-req => { root.keep-visible(); }
+
+    VerticalLayout {
+        // Строка пути.
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 8px;
+            padding-bottom: 6px;
+            spacing: 2px;
+            height: 42px;
+            IconButton {
+                icon: "\u{E058}";
+                tip: "Назад";
+                clicked => { root.nav("back"); }
+            }
+            IconButton {
+                icon: "\u{E08E}";
+                tip: "Выше";
+                clicked => { root.nav("up"); }
+            }
+            Rectangle { width: 4px; }
+            if root.info.path-edit : LineEdit {
+                text: root.info.path-text;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(t) => { root.path-accepted(t); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) {
+                        root.path-closed();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+            if !root.info.path-edit : HorizontalLayout {
+                spacing: 2px;
+                if root.info.truncated : Text {
+                    text: "…";
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                for c[i] in root.info.crumbs : HorizontalLayout {
+                    spacing: 2px;
+                    Rectangle {
+                        border-radius: 5px;
+                        background: cta.has-hover ? Theme.surface2 : transparent;
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            Text {
+                                text: c.label;
+                                color: i == root.info.crumbs.length - 1 ? Theme.text : Theme.dim;
+                                font-weight: i == root.info.crumbs.length - 1 ? 600 : 400;
+                                vertical-alignment: center;
+                            }
+                        }
+                        cta := TouchArea {
+                            clicked => {
+                                if (i == root.info.crumbs.length - 1) {
+                                    root.path-edit();
+                                } else {
+                                    root.crumb(c.index);
+                                }
+                            }
+                        }
+                    }
+                    if i < root.info.crumbs.length - 1 : Icon {
+                        text: "\u{E13A}";
+                        font-size: 11px;
+                        color: Theme.faint;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    TouchArea {
+                        clicked => { root.path-edit(); }
+                    }
+                }
+            }
+        }
+        // Заголовки колонок.
+        Rectangle {
+            height: 24px;
+            HeaderCell {
+                x: 0px;
+                width: parent.width - root.ext-w - root.size-w - root.date-w;
+                text: "Имя";
+                current: root.info.sort == 0;
+                desc: root.info.desc;
+                clicked => { root.header(0); }
+            }
+            HeaderCell {
+                x: parent.width - root.ext-w - root.size-w - root.date-w;
+                width: root.ext-w;
+                text: "Тип";
+                current: root.info.sort == 1;
+                desc: root.info.desc;
+                clicked => { root.header(1); }
+            }
+            HeaderCell {
+                x: parent.width - root.size-w - root.date-w;
+                width: root.size-w;
+                text: "Размер";
+                right: true;
+                current: root.info.sort == 2;
+                desc: root.info.desc;
+                clicked => { root.header(2); }
+            }
+            HeaderCell {
+                x: parent.width - root.date-w;
+                width: root.date-w;
+                text: "Изменён";
+                current: root.info.sort == 3;
+                desc: root.info.desc;
+                clicked => { root.header(3); }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+        if root.info.error != "" : HorizontalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Icon {
+                text: "\u{E4E0}";
+                color: Theme.danger;
+            }
+            Text {
+                text: root.info.error;
+                color: Theme.danger;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+        list := ListView {
+            vertical-stretch: 1;
+            for row[i] in root.rows : FileRow {
+                data: row;
+                is-cursor: i == root.cursor;
+                active: root.active;
+                ext-w: root.ext-w;
+                size-w: root.size-w;
+                date-w: root.date-w;
+                pointer(ctrl, shift, right, mx, my) => {
+                    root.activate();
+                    root.row-pointer(i, ctrl, shift, right);
+                    if (right) {
+                        menu.show({
+                            x: self.absolute-position.x - root.absolute-position.x + mx,
+                            y: self.absolute-position.y - root.absolute-position.y + my,
+                        });
+                    }
+                }
+                double => { root.row-double(i); }
+            }
+        }
+        // Низ: фильтр и статус.
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        if root.info.filter-open : HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 6px;
+            spacing: 8px;
+            Icon {
+                text: "\u{E266}";
+                color: Theme.accent;
+            }
+            LineEdit {
+                text: root.info.filter;
+                placeholder-text: "Фильтр по имени…  Esc — сбросить";
+                init => { self.focus(); }
+                edited(t) => { root.filter-edited(t); }
+                accepted => { root.filter-closed(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) {
+                        root.filter-edited("");
+                        root.filter-closed();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            height: 30px;
+            spacing: 8px;
+            Text {
+                text: root.info.status;
+                color: root.info.status-marked ? Theme.mark : Theme.dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            if root.info.loading : Text {
+                text: "загрузка…";
+                color: Theme.faint;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            if root.info.filter != "" && !root.info.filter-open : Text {
+                text: "· фильтр «" + root.info.filter + "»";
+                color: Theme.accent;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.info.space;
+                color: Theme.dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    menu := ContextMenuArea {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        Menu {
+            MenuItem {
+                title: "Открыть   (Enter)";
+                activated => { root.command("open"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Копировать в другую панель   (F5)";
+                activated => { root.command("copy"); }
+            }
+            MenuItem {
+                title: "Переместить в другую панель   (F6)";
+                activated => { root.command("move"); }
+            }
+            MenuItem {
+                title: "Переименовать   (F2)";
+                activated => { root.command("rename"); }
+            }
+            MenuItem {
+                title: "Копировать путь   (Ctrl+Shift+C)";
+                activated => { root.command("copy-path"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Удалить в корзину   (Del)";
+                activated => { root.command("trash"); }
+            }
+            MenuItem {
+                title: "Удалить навсегда   (Shift+Del)";
+                activated => { root.command("delete"); }
+            }
+        }
+    }
+}
+
+component Dialog inherits Rectangle {
+    in property <string> icon;
+    in property <color> icon-color: Theme.accent;
+    in property <string> title;
+    width: 480px;
+    height: self.preferred-height;
+    background: Theme.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 12px;
+    drop-shadow-color: #0000008c;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon {
+                text: root.icon;
+                color: root.icon-color;
+                font-size: 20px;
+                width: 24px;
+            }
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+        @children
+    }
+}
+
+component DialogButtons inherits HorizontalLayout {
+    in property <string> ok;
+    in property <bool> danger;
+    callback accept();
+    callback cancel();
+    spacing: 8px;
+    Text {
+        text: "Enter — подтвердить · Esc — отмена";
+        color: Theme.faint;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    Button {
+        text: "Отмена";
+        clicked => { root.cancel(); }
+    }
+    Rectangle {
+        width: max(110px, okt.preferred-width + 28px);
+        height: 32px;
+        border-radius: 7px;
+        background: root.danger ? (oka.has-hover ? #d84848 : #c93c3c) : (oka.has-hover ? #5c99ff : Theme.accent);
+        okt := Text {
+            text: root.ok;
+            color: white;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        oka := TouchArea {
+            clicked => { root.accept(); }
+        }
+    }
+}
+
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+    height: 30px;
+    width: t.preferred-width + 24px;
+    border-radius: 7px;
+    background: selected ? Theme.cursor : (ta.has-hover ? Theme.surface3 : Theme.surface2);
+    border-width: 1px;
+    border-color: selected ? Theme.accent : Theme.border;
+    t := Text {
+        text: root.text;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Стрела";
+    icon: @image-url("../assets/strela.png");
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 720px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-family: "Segoe UI";
+    default-font-size: 13.5px;
+    forward-focus: keys;
+
+    in property <[Row]> left-rows;
+    in property <[Row]> right-rows;
+    in property <PanelInfo> left-info;
+    in property <PanelInfo> right-info;
+    in property <int> left-cursor;
+    in property <int> right-cursor;
+    in property <int> left-scroll;
+    in property <int> right-scroll;
+    in property <int> active;
+    in property <[DriveItem]> drives;
+    in property <bool> show-hidden;
+    in property <[JobItem]> jobs;
+    in property <[ToastItem]> toasts;
+
+    in property <bool> palette-open;
+    in property <[PaletteItem]> palette-items;
+    in property <int> palette-sel;
+
+    // 0 — нет, 1 — копирование/перемещение, 2 — корзина, 3 — удалить навсегда,
+    // 4 — переименовать, 5 — новая папка, 6 — горячие клавиши
+    in property <int> dialog-kind;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in-out property <string> dialog-input;
+    in property <int> dialog-conflicts;
+    in-out property <int> dialog-conflict;
+    in property <int> dialog-sel-end;
+    in property <[KeyRow]> key-rows;
+
+    callback key(string, bool, bool, bool) -> bool;
+    callback panel-activate(int);
+    callback panel-row(int, int, bool, bool, bool);
+    callback panel-double(int, int);
+    callback panel-crumb(int, int);
+    callback panel-header(int, int);
+    callback panel-nav(int, string);
+    callback panel-command(int, string);
+    callback panel-filter(int, string);
+    callback panel-filter-closed(int);
+    callback panel-path(int, string);
+    callback panel-path-closed(int);
+    callback panel-path-edit(int);
+    callback command(string);
+    callback drive(int);
+    callback palette-query(string);
+    callback palette-key(string) -> bool;
+    callback palette-run(int);
+    callback palette-close();
+    callback dialog-ok();
+    callback dialog-cancel();
+    callback dialog-edited(string);
+    callback job-action(int);
+
+    public function focus-main() {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // ---------- верхняя панель ----------
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 8px;
+                padding-bottom: 4px;
+                spacing: 8px;
+                height: 46px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 7px;
+                        background: Theme.accent;
+                        Icon {
+                            text: "\u{E06C}";
+                            fill: true;
+                            color: white;
+                            font-size: 15px;
+                        }
+                    }
+                }
+                Text {
+                    text: "Стрела";
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 8px; }
+                for d[i] in root.drives : VerticalLayout {
+                    alignment: center;
+                    Chip {
+                        icon: "\u{E29E}";
+                        text: d.label;
+                        current: d.current;
+                        clicked => { root.drive(i); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                // Кнопка палитры в стиле VS Code.
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        min-width: 200px;
+                        preferred-width: 380px;
+                        max-width: 420px;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: pta.has-hover ? Theme.surface2 : Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+                            Icon {
+                                text: "\u{E30C}";
+                                font-size: 14px;
+                            }
+                            Text {
+                                text: "Команды и переходы…";
+                                color: Theme.dim;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Kbd { text: "Ctrl+P"; }
+                            }
+                        }
+                        pta := TouchArea {
+                            clicked => { root.command("palette"); }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: "\u{E2D8}";
+                        clicked => { root.command("shortcuts"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: root.show-hidden ? "\u{E220}" : "\u{E224}";
+                        clicked => { root.command("hidden"); }
+                    }
+                }
+            }
+
+            // ---------- панели ----------
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 10px;
+                vertical-stretch: 1;
+                FilePanel {
+                    rows: root.left-rows;
+                    info: root.left-info;
+                    cursor: root.left-cursor;
+                    scroll-req: root.left-scroll;
+                    active: root.active == 0 && !root.palette-open && root.dialog-kind == 0;
+                    activate => { root.panel-activate(0); }
+                    row-pointer(i, c, s, r) => { root.panel-row(0, i, c, s, r); }
+                    row-double(i) => { root.panel-double(0, i); }
+                    crumb(i) => { root.panel-crumb(0, i); }
+                    header(i) => { root.panel-header(0, i); }
+                    nav(n) => { root.panel-nav(0, n); }
+                    command(c) => { root.panel-command(0, c); }
+                    filter-edited(t) => { root.panel-filter(0, t); }
+                    filter-closed => { root.panel-filter-closed(0); }
+                    path-accepted(t) => { root.panel-path(0, t); }
+                    path-closed => { root.panel-path-closed(0); }
+                    path-edit => { root.panel-path-edit(0); }
+                }
+                FilePanel {
+                    rows: root.right-rows;
+                    info: root.right-info;
+                    cursor: root.right-cursor;
+                    scroll-req: root.right-scroll;
+                    active: root.active == 1 && !root.palette-open && root.dialog-kind == 0;
+                    activate => { root.panel-activate(1); }
+                    row-pointer(i, c, s, r) => { root.panel-row(1, i, c, s, r); }
+                    row-double(i) => { root.panel-double(1, i); }
+                    crumb(i) => { root.panel-crumb(1, i); }
+                    header(i) => { root.panel-header(1, i); }
+                    nav(n) => { root.panel-nav(1, n); }
+                    command(c) => { root.panel-command(1, c); }
+                    filter-edited(t) => { root.panel-filter(1, t); }
+                    filter-closed => { root.panel-filter-closed(1); }
+                    path-accepted(t) => { root.panel-path(1, t); }
+                    path-closed => { root.panel-path-closed(1); }
+                    path-edit => { root.panel-path-edit(1); }
+                }
+            }
+
+            // ---------- задачи ----------
+            for j in root.jobs : HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 6px;
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Icon {
+                                text: j.icon;
+                                width: 20px;
+                                color: j.state == 1 ? Theme.success : j.state == 2 ? Theme.danger : j.state == 3 ? Theme.dim : Theme.accent;
+                            }
+                            Text {
+                                text: j.title;
+                                color: Theme.text;
+                                font-weight: j.state == 0 ? 600 : 400;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: j.status;
+                                color: Theme.dim;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            IconButton {
+                                icon: j.state == 0 ? "\u{E46C}" : "\u{E4F6}";
+                                size: 14px;
+                                clicked => { root.job-action(j.id); }
+                            }
+                        }
+                        if j.state == 0 : Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: #2a2c33;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * clamp(j.progress, 0, 1);
+                                border-radius: 3px;
+                                background: Theme.accent;
+                                animate width { duration: 120ms; }
+                            }
+                        }
+                        if j.state == 0 && j.current != "" : Text {
+                            text: j.current;
+                            color: Theme.faint;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+                        if j.errors != "" : Text {
+                            text: j.errors;
+                            color: Theme.danger;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // ---------- F-клавиши ----------
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                height: 42px;
+                Chip { keys: "F2"; text: "Имя"; clicked => { root.command("rename"); } }
+                Chip { keys: "F5"; text: "Копировать"; clicked => { root.command("copy"); } }
+                Chip { keys: "F6"; text: "Переместить"; clicked => { root.command("move"); } }
+                Chip { keys: "F7"; text: "Папка"; clicked => { root.command("mkdir"); } }
+                Chip { keys: "F8"; text: "В корзину"; clicked => { root.command("trash"); } }
+                Chip { keys: "Ctrl+F"; text: "Фильтр"; clicked => { root.command("filter"); } }
+                Chip { keys: "Ctrl+P"; text: "Команды"; clicked => { root.command("palette"); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---------- палитра ----------
+        if root.palette-open : Rectangle {
+            background: #0000006e;
+            TouchArea {
+                clicked => { root.palette-close(); }
+            }
+            FocusScope {
+                capture-key-pressed(e) => {
+                    if (root.palette-key(e.text)) {
+                        return accept;
+                    }
+                    reject
+                }
+                pal := Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 64px;
+                    width: clamp(root.width * 0.5, 420px, 640px);
+                    height: pl.preferred-height;
+                    background: Theme.surface;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    drop-shadow-blur: 40px;
+                    drop-shadow-offset-y: 12px;
+                    drop-shadow-color: #0000008c;
+                    TouchArea { }
+                    pl := VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            spacing: 8px;
+                            Icon {
+                                text: "\u{E30C}";
+                                width: 18px;
+                            }
+                            LineEdit {
+                                placeholder-text: "Команда, диск или путь…";
+                                font-size: 15px;
+                                init => { self.focus(); }
+                                edited(t) => { root.palette-query(t); }
+                            }
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                        if root.palette-items.length == 0 : Text {
+                            text: "Ничего не найдено";
+                            color: Theme.dim;
+                            horizontal-alignment: center;
+                            height: 40px;
+                            vertical-alignment: center;
+                        }
+                        plist := ListView {
+                            height: min(380px, root.palette-items.length * 34px);
+                            for it[i] in root.palette-items : Rectangle {
+                                height: 34px;
+                                border-radius: 7px;
+                                background: i == root.palette-sel ? Theme.cursor : (ita.has-hover ? Theme.surface2 : transparent);
+                                Icon {
+                                    x: 6px;
+                                    width: 22px;
+                                    text: it.icon;
+                                    color: i == root.palette-sel ? Theme.accent : Theme.dim;
+                                }
+                                Text {
+                                    x: 36px;
+                                    width: parent.width - 150px;
+                                    text: it.title;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if it.keys != "" && it.is-cmd : Kbd {
+                                    x: parent.width - self.width - 10px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: it.keys;
+                                }
+                                if it.keys != "" && !it.is-cmd : Text {
+                                    x: parent.width - self.width - 12px;
+                                    text: it.keys;
+                                    color: Theme.faint;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                ita := TouchArea {
+                                    clicked => { root.palette-run(i); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- диалоги ----------
+        if root.dialog-kind != 0 : Rectangle {
+            background: #0000006e;
+            TouchArea { }
+            FocusScope {
+                capture-key-pressed(e) => {
+                    if (e.text == Key.Escape) {
+                        root.dialog-cancel();
+                        return accept;
+                    }
+                    if (e.text == Key.Return && root.dialog-kind != 6) {
+                        root.dialog-ok();
+                        return accept;
+                    }
+                    reject
+                }
+                init => { self.focus(); }
+                Dialog {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    icon: root.dialog-kind == 1 ? "\u{E1CA}" : root.dialog-kind == 2 ? "\u{E4A6}" : root.dialog-kind == 3 ? "\u{E4E0}" : root.dialog-kind == 4 ? "\u{E3B4}" : root.dialog-kind == 5 ? "\u{E258}" : "\u{E2D8}";
+                    icon-color: root.dialog-kind == 3 ? Theme.danger : root.dialog-kind == 5 ? Theme.folder : Theme.accent;
+                    title: root.dialog-title;
+
+                    if root.dialog-text != "" : Text {
+                        text: root.dialog-text;
+                        color: root.dialog-kind == 1 ? Theme.dim : Theme.text;
+                        wrap: word-wrap;
+                    }
+                    if root.dialog-kind == 1 : Text {
+                        text: "Куда";
+                        color: Theme.dim;
+                        font-size: 12px;
+                    }
+                    if root.dialog-kind == 1 || root.dialog-kind == 4 || root.dialog-kind == 5 : LineEdit {
+                        text: root.dialog-input;
+                        placeholder-text: root.dialog-kind == 5 ? "Имя папки (можно a\\b\\c)" : "";
+                        init => {
+                            self.focus();
+                            if (root.dialog-kind == 4) {
+                                self.set-selection-offsets(0, root.dialog-sel-end);
+                            }
+                        }
+                        edited(t) => {
+                            root.dialog-input = t;
+                            root.dialog-edited(t);
+                        }
+                    }
+                    if root.dialog-kind == 1 && root.dialog-conflicts > 0 : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Icon {
+                                text: "\u{E4E0}";
+                                color: Theme.mark;
+                                width: 18px;
+                            }
+                            Text {
+                                text: "Уже существует: " + root.dialog-conflicts + ". Что делать?";
+                                color: Theme.mark;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Segment { text: "Сохранить оба"; selected: root.dialog-conflict == 0; clicked => { root.dialog-conflict = 0; } }
+                            Segment { text: "Заменить"; selected: root.dialog-conflict == 1; clicked => { root.dialog-conflict = 1; } }
+                            Segment { text: "Пропустить"; selected: root.dialog-conflict == 2; clicked => { root.dialog-conflict = 2; } }
+                        }
+                    }
+                    if root.dialog-kind == 2 : Text {
+                        text: "Восстановить можно из Корзины Windows.";
+                        color: Theme.dim;
+                    }
+                    if root.dialog-kind == 3 : Text {
+                        text: "Файлы будут удалены без корзины. Это нельзя отменить.";
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                    if root.dialog-kind == 6 : ScrollView {
+                        height: min(440px, root.key-rows.length * 30px);
+                        VerticalLayout {
+                            for k in root.key-rows : HorizontalLayout {
+                                height: 30px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 190px;
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Kbd { text: k.keys; }
+                                        }
+                                    }
+                                }
+                                Icon {
+                                    text: k.icon;
+                                    width: 18px;
+                                    font-size: 14px;
+                                }
+                                Text {
+                                    text: k.title;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
+                    if root.dialog-kind != 6 : DialogButtons {
+                        ok: root.dialog-kind == 1 ? root.dialog-title == "Копирование" ? "Копировать" : "Переместить"
+                            : root.dialog-kind == 2 ? "В корзину"
+                            : root.dialog-kind == 3 ? "Удалить навсегда"
+                            : root.dialog-kind == 4 ? "Переименовать" : "Создать";
+                        danger: root.dialog-kind == 3;
+                        accept => { root.dialog-ok(); }
+                        cancel => { root.dialog-cancel(); }
+                    }
+                    if root.dialog-kind == 6 : HorizontalLayout {
+                        alignment: end;
+                        Button {
+                            text: "Закрыть";
+                            clicked => { root.dialog-cancel(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- уведомления ----------
+        VerticalLayout {
+            y: parent.height - self.preferred-height - 56px;
+            height: self.preferred-height;
+            alignment: end;
+            spacing: 6px;
+            for t in root.toasts : HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    background: Theme.surface3;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: t.error ? Theme.danger : Theme.border;
+                    drop-shadow-blur: 20px;
+                    drop-shadow-color: #00000078;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        Icon {
+                            text: t.error ? "\u{E4E0}" : "\u{E2CE}";
+                            color: t.error ? Theme.danger : Theme.accent;
+                        }
+                        Text {
+                            text: t.text;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
