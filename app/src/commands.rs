@@ -38,6 +38,15 @@ pub enum Cmd {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    MarkMeasure,
+    MeasureAll,
+    QuickView,
+    Search,
+    NewFile,
+    NewTab,
+    CloseTab,
+    NextTab,
+    Theme,
 }
 
 pub struct CmdInfo {
@@ -215,6 +224,51 @@ pub const COMMANDS: &[CmdInfo] = &[
         "Ctrl+0",
         "zoom reset масштаб сброс шрифт"
     ),
+    cmd!(
+        MarkMeasure,
+        "Отметить; у папки — посчитать размер",
+        CHECK,
+        "Space",
+        "mark size space пробел размер папки"
+    ),
+    cmd!(
+        MeasureAll,
+        "Посчитать размеры всех папок",
+        CHART_BAR,
+        "Alt+Shift+Enter",
+        "size folders du размер папок занято место"
+    ),
+    cmd!(
+        QuickView,
+        "Быстрый просмотр файла",
+        SIDEBAR_SIMPLE,
+        "Ctrl+Q / F3",
+        "quick view preview просмотр картинка текст"
+    ),
+    cmd!(
+        Search,
+        "Поиск файлов во вложенных папках",
+        BINOCULARS,
+        "Alt+F7",
+        "search find поиск найти файл"
+    ),
+    cmd!(
+        NewFile,
+        "Новый файл",
+        FILE_PLUS,
+        "Shift+F4",
+        "new file touch создать файл"
+    ),
+    cmd!(NewTab, "Новая вкладка", PLUS, "Ctrl+T", "tab new вкладка"),
+    cmd!(CloseTab, "Закрыть вкладку", X, "Ctrl+W", "tab close вкладка"),
+    cmd!(NextTab, "Следующая вкладка", TABS, "Ctrl+Tab", "tab next вкладка"),
+    cmd!(
+        Theme,
+        "Тема: тёмная → светлая → как в Windows",
+        CIRCLE_HALF,
+        "F9",
+        "theme dark light тема оформление светлая тёмная"
+    ),
     cmd!(Shortcuts, "Горячие клавиши", KEYBOARD, "F1", "help keys справка помощь"),
     cmd!(Palette, "Палитра команд", COMMAND, "Ctrl+P", "palette commands команды"),
 ];
@@ -225,6 +279,15 @@ pub fn info(cmd: Cmd) -> &'static CmdInfo {
 
 /// Сочетания клавиш. Более специфичные (с Shift) — раньше.
 pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
+    (Modifiers::ALT.plus(Modifiers::SHIFT), Key::Enter, Cmd::MeasureAll),
+    (Modifiers::ALT, Key::F7, Cmd::Search),
+    (Modifiers::SHIFT, Key::F4, Cmd::NewFile),
+    (Modifiers::NONE, Key::F3, Cmd::QuickView),
+    (Modifiers::COMMAND, Key::Q, Cmd::QuickView),
+    (Modifiers::COMMAND, Key::T, Cmd::NewTab),
+    (Modifiers::COMMAND, Key::W, Cmd::CloseTab),
+    (Modifiers::COMMAND, Key::Tab, Cmd::NextTab),
+    (Modifiers::NONE, Key::F9, Cmd::Theme),
     (Modifiers::SHIFT, Key::Delete, Cmd::Delete),
     (Modifiers::NONE, Key::Delete, Cmd::Trash),
     (Modifiers::NONE, Key::F8, Cmd::Trash),

@@ -1,13 +1,13 @@
 //! Одна файловая панель: состояние, навигация с клавиатуры, отрисовка.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Stroke, Ui};
 use strela_core::listing::sort_entries;
-use strela_core::{drives, format_size, format_time, list_dir, Entry, SortKey};
+use strela_core::{drives, format_size, format_time, list_dir, DirSize, Entry, SizeQueue, SortKey};
 
 use crate::commands::Cmd;
 use crate::theme::{self, ROW_H};
@@ -40,6 +40,17 @@ pub struct Panel {
     focus_path: bool,
     /// Текущая папка в избранном (выставляет приложение перед отрисовкой).
     pub is_favorite: bool,
+    /// Посчитанные размеры папок: (размер, подсчёт закончен).
+    sizes: HashMap<PathBuf, (DirSize, bool)>,
+    size_queue: Option<SizeQueue>,
+    /// Идёт перетаскивание файлов (выставляет приложение): панель подсвечивает цель.
+    pub dnd_active: bool,
+    /// Папка под указателем во время перетаскивания.
+    pub drop_hover: Option<PathBuf>,
+    /// Прямоугольник панели в последнем кадре.
+    pub rect: Rect,
+    /// Высота подвала в прошлом кадре: список занимает всё остальное.
+    footer_h: f32,
 }
 
 /// Что панель просит сделать приложение.
@@ -50,6 +61,10 @@ pub enum PanelAction {
     ShellMenu {
         background: bool,
     },
+    /// Начато перетаскивание выделенного (или строки под указателем).
+    DragStart,
+    /// Открыть папку в новой вкладке (средняя кнопка).
+    OpenInTab(PathBuf),
 }
 
 fn parent_entry(parent: &Path) -> Entry {
@@ -90,6 +105,12 @@ impl Panel {
             focus_filter: false,
             focus_path: false,
             is_favorite: false,
+            sizes: HashMap::new(),
+            size_queue: None,
+            dnd_active: false,
+            drop_hover: None,
+            rect: Rect::NOTHING,
+            footer_h: 30.0,
         };
         p.reload(ctx);
         p
@@ -118,8 +139,9 @@ impl Panel {
         self.loading = Some(rx);
     }
 
-    /// Забирает результат фонового чтения каталога.
+    /// Забирает результаты фоновой работы: чтение каталога и размеры папок.
     pub fn poll(&mut self) {
+        self.poll_sizes();
         let Some(rx) = &self.loading else { return };
         let Ok((path, result, space)) = rx.try_recv() else {
             return;
@@ -135,6 +157,11 @@ impl Panel {
                 sort_entries(&mut list, self.sort, self.desc);
                 if let Some(parent) = self.path.parent() {
                     list.insert(0, parent_entry(parent));
+                }
+                for e in list.iter_mut().filter(|e| e.is_dir) {
+                    if let Some((s, _)) = self.sizes.get(&e.path) {
+                        e.size = s.bytes;
+                    }
                 }
                 self.entries = list;
                 let alive: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
@@ -159,6 +186,96 @@ impl Panel {
         self.scroll_to_cursor = true;
     }
 
+    fn poll_sizes(&mut self) {
+        let Some(q) = &mut self.size_queue else { return };
+        let updates = q.poll();
+        if updates.is_empty() {
+            return;
+        }
+        let mut finished = false;
+        for u in updates {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.path == u.path) {
+                e.size = u.size.bytes;
+            }
+            finished |= u.done;
+            self.sizes.insert(u.path, (u.size, u.done));
+        }
+        // Размер папки изменился — порядок «по размеру» мог устареть.
+        if finished && self.sort == SortKey::Size {
+            self.sort_keeping_cursor();
+        }
+    }
+
+    /// Размер папки, если его считали: (размер, подсчёт закончен).
+    #[cfg(test)]
+    pub fn dir_size(&self, path: &Path) -> Option<(DirSize, bool)> {
+        self.sizes.get(path).copied()
+    }
+
+    /// Сколько папок ещё считается.
+    pub fn sizes_pending(&self) -> usize {
+        self.size_queue.as_ref().map_or(0, SizeQueue::pending)
+    }
+
+    fn request_size(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.sizes.contains_key(&path) {
+            return;
+        }
+        self.sizes.insert(path.clone(), (DirSize::default(), false));
+        let ctx = ctx.clone();
+        self.size_queue
+            .get_or_insert_with(|| SizeQueue::new(move || ctx.request_repaint()))
+            .request(path);
+    }
+
+    /// Пробел, как в Total Commander: отметить файл, а для папки ещё и посчитать размер.
+    pub fn mark_and_measure(&mut self, ctx: &egui::Context) {
+        self.toggle_mark_cursor();
+        if let Some(e) = self.cursor_entry().filter(|e| e.is_dir && e.name != "..") {
+            let path = e.path.clone();
+            self.request_size(ctx, path);
+        }
+    }
+
+    /// Посчитать размеры всех папок в панели.
+    pub fn measure_all(&mut self, ctx: &egui::Context) {
+        let dirs: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|e| e.is_dir && e.name != "..")
+            .map(|e| e.path.clone())
+            .collect();
+        for d in dirs {
+            self.request_size(ctx, d);
+        }
+    }
+
+    /// Забыть посчитанные размеры (при явном обновлении они пересчитываются заново).
+    pub fn forget_sizes(&mut self) {
+        self.sizes.clear();
+        self.size_queue = None;
+        for e in self.entries.iter_mut().filter(|e| e.is_dir) {
+            e.size = 0;
+        }
+    }
+
+    fn sort_keeping_cursor(&mut self) {
+        let name = self.cursor_entry().map(|e| e.name.clone());
+        let parent = if self.entries.first().is_some_and(|e| e.name == "..") {
+            Some(self.entries.remove(0))
+        } else {
+            None
+        };
+        sort_entries(&mut self.entries, self.sort, self.desc);
+        if let Some(p) = parent {
+            self.entries.insert(0, p);
+        }
+        self.rebuild_view();
+        if let Some(n) = name {
+            self.select_name(&n);
+        }
+    }
+
     fn rebuild_view(&mut self) {
         let f = self.filter.to_lowercase();
         self.view = self
@@ -178,20 +295,7 @@ impl Panel {
             self.sort = key;
             self.desc = false;
         }
-        let name = self.cursor_entry().map(|e| e.name.clone());
-        let parent = if self.entries.first().is_some_and(|e| e.name == "..") {
-            Some(self.entries.remove(0))
-        } else {
-            None
-        };
-        sort_entries(&mut self.entries, self.sort, self.desc);
-        if let Some(p) = parent {
-            self.entries.insert(0, p);
-        }
-        self.rebuild_view();
-        if let Some(n) = name {
-            self.select_name(&n);
-        }
+        self.sort_keeping_cursor();
     }
 
     pub fn set_filter(&mut self, f: String) {
@@ -260,6 +364,8 @@ impl Panel {
             self.hist_pos = self.history.len() - 1;
         }
         if path != self.path {
+            self.sizes.clear();
+            self.size_queue = None;
             self.marked.clear();
             self.filter.clear();
             self.filter_open = false;
@@ -402,8 +508,7 @@ impl Panel {
                 self.move_cursor(1, false);
             }
             if i.consume_key(Modifiers::NONE, Key::Space) {
-                self.toggle_mark_cursor();
-                self.move_cursor(1, false);
+                cmd = Some(Cmd::MarkMeasure);
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 if !self.filter.is_empty() || self.filter_open {
@@ -463,12 +568,12 @@ impl Panel {
     fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
         let mut actions = Vec::new();
         let stroke = if active {
-            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.65))
+            Stroke::new(1.0, theme::accent().gamma_multiply(0.65))
         } else {
-            Stroke::new(1.0, theme::BORDER)
+            Stroke::new(1.0, theme::border())
         };
         let frame = egui::Frame::new()
-            .fill(theme::SURFACE)
+            .fill(theme::surface())
             .stroke(stroke)
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(0));
@@ -482,8 +587,23 @@ impl Panel {
                 self.footer(ui, id, &mut actions);
             })
             .response;
-        if resp.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
-            actions.insert(0, PanelAction::Activate);
+        self.rect = resp.rect;
+        if resp.contains_pointer() {
+            use egui::PointerButton::{Extra1, Extra2};
+            let (any, back, forward) = ui.input(|i| {
+                let p = &i.pointer;
+                (p.any_pressed(), p.button_pressed(Extra1), p.button_pressed(Extra2))
+            });
+            if any {
+                actions.insert(0, PanelAction::Activate);
+            }
+            // Боковые кнопки мыши — назад и вперёд, как в Проводнике и браузере.
+            if back {
+                actions.push(PanelAction::Cmd(Cmd::Back));
+            }
+            if forward {
+                actions.push(PanelAction::Cmd(Cmd::Forward));
+            }
         }
         actions
     }
@@ -502,7 +622,7 @@ impl Panel {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let small = |ui: &mut Ui, icon: &str, tip: &str| {
                         ui.add(
-                            egui::Button::new(theme::icon(icon).size(15.0).color(theme::TEXT_DIM))
+                            egui::Button::new(theme::icon(icon).size(15.0).color(theme::text_dim()))
                                 .frame(false)
                                 .min_size(egui::vec2(26.0, 26.0)),
                         )
@@ -551,7 +671,7 @@ impl Panel {
 
                     // Хлебные крошки.
                     let crumbs: Vec<PathBuf> = self.path.ancestors().map(Path::to_path_buf).collect();
-                    let avail = ui.available_width() - 30.0;
+                    let avail = ui.available_width() - 58.0;
                     let mut shown: Vec<PathBuf> = Vec::new();
                     let mut width = 0.0;
                     let font = FontId::proportional(13.5);
@@ -566,16 +686,13 @@ impl Panel {
                     }
                     let truncated = shown.len() < crumbs.len();
                     if truncated {
-                        ui.label(egui::RichText::new("…").color(theme::TEXT_FAINT));
+                        ui.label(RichText::new("…").color(theme::text_faint()));
                     }
                     let n = shown.len();
                     for (k, p) in shown.into_iter().rev().enumerate() {
                         let last = k + 1 == n;
-                        let text = egui::RichText::new(crumb_label(&p)).color(if last {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_DIM
-                        });
+                        let text =
+                            RichText::new(crumb_label(&p)).color(if last { theme::text() } else { theme::text_dim() });
                         let text = if last { text.family(theme::semibold()) } else { text };
                         let r = ui.add(egui::Button::new(text).frame(false));
                         if r.clicked() {
@@ -586,32 +703,32 @@ impl Panel {
                             }
                         }
                         if !last {
-                            ui.label(theme::icon(ic::CARET_RIGHT).size(11.0).color(theme::TEXT_FAINT));
+                            ui.label(theme::icon(ic::CARET_RIGHT).size(11.0).color(theme::text_faint()));
                         }
                     }
                     // Пустое место справа — клик открывает ввод пути.
                     let rest =
-                        ui.allocate_response(egui::vec2((ui.available_width() - 28.0).max(0.0), 26.0), Sense::click());
+                        ui.allocate_response(egui::vec2((ui.available_width() - 56.0).max(0.0), 26.0), Sense::click());
                     if rest.clicked() {
                         self.open_path_edit();
                     }
                     rest.on_hover_text("Ввести путь (Ctrl+L)");
                     let (star, color, tip) = if self.is_favorite {
-                        (ic::STAR, theme::MARK, "Убрать из избранного (Ctrl+B)")
+                        (ic::STAR, theme::mark(), "Убрать из избранного (Ctrl+B)")
                     } else {
-                        (ic::STAR, theme::TEXT_FAINT, "Добавить в избранное (Ctrl+B)")
+                        (ic::STAR, theme::text_faint(), "Добавить в избранное (Ctrl+B)")
                     };
                     let text = if self.is_favorite {
-                        egui::RichText::new(star)
-                            .family(theme::fill_family())
-                            .size(15.0)
-                            .color(color)
+                        RichText::new(star).family(theme::fill_family()).size(15.0).color(color)
                     } else {
                         theme::icon(star).size(15.0).color(color)
                     };
                     let b = egui::Button::new(text).frame(false).min_size(egui::vec2(26.0, 26.0));
                     if ui.add(b).on_hover_text(tip).clicked() {
                         actions.push(PanelAction::Cmd(Cmd::Favorite));
+                    }
+                    if small(ui, ic::PLUS, "Новая вкладка (Ctrl+T)").clicked() {
+                        actions.push(PanelAction::Cmd(Cmd::NewTab));
                     }
                 });
             });
@@ -623,7 +740,7 @@ impl Panel {
         let painter = ui.painter();
         painter.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme::BORDER),
+            Stroke::new(1.0, theme::border()),
         );
         let font = FontId::proportional(12.0);
         let mut header = |r: Rect, label: &str, key: SortKey, align: Align2| {
@@ -633,9 +750,9 @@ impl Panel {
             let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
             let active = self.sort == key;
             let color = if active || resp.hovered() {
-                theme::TEXT
+                theme::text()
             } else {
-                theme::TEXT_DIM
+                theme::text_dim()
             };
             let arrow = if active {
                 if self.desc {
@@ -664,8 +781,7 @@ impl Panel {
     }
 
     fn rows(&mut self, ui: &mut Ui, active: bool, id: &str, actions: &mut Vec<PanelAction>) {
-        let footer_h = if self.filter_open { 64.0 } else { 30.0 };
-        let height = (ui.available_height() - footer_h).max(40.0);
+        let height = (ui.available_height() - self.footer_h).max(40.0);
         let total = self.view.len();
         let mut clicked: Option<(usize, Modifiers, bool, bool)> = None;
         let mut background_menu = false;
@@ -679,14 +795,24 @@ impl Panel {
                     egui_phosphor::regular::WARNING,
                     err,
                     13.5,
-                    theme::DANGER,
-                    theme::DANGER,
+                    theme::danger(),
+                    theme::danger(),
                 ));
             });
         }
 
         let scroll_to = std::mem::take(&mut self.scroll_to_cursor).then_some(self.cursor);
         let list_rect = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+        let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|p| list_rect.contains(*p));
+        // Полоски размера показываем при сортировке по размеру: видно, кто занимает место.
+        let max_size = if self.sort == SortKey::Size {
+            self.entries.iter().map(|e| e.size).max().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut drop_hover = None;
+        let mut drag_row = None;
+        let mut open_in_tab = None;
         egui::ScrollArea::vertical()
             .id_salt((id, "rows"))
             .max_height(height)
@@ -713,18 +839,39 @@ impl Panel {
                 for row in first..last {
                     let rect =
                         Rect::from_min_size(egui::pos2(left, top + row as f32 * ROW_H), egui::vec2(width, ROW_H));
-                    let resp = ui.interact(rect, ui.scope_id().with(row), Sense::click());
+                    let resp = ui.interact(rect, ui.scope_id().with(row), Sense::click_and_drag());
                     let e = &self.entries[self.view[row]];
-                    let is_cursor = row == self.cursor;
-                    let is_marked = self.marked.contains(&e.path);
-                    paint_row(ui, rect, e, is_cursor, active, is_marked, resp.hovered());
+                    let is_parent = e.name == "..";
+                    let drop_here = self.dnd_active && e.is_dir && pointer.is_some_and(|p| rect.contains(p));
+                    if drop_here {
+                        drop_hover = Some(e.path.clone());
+                    }
+                    let look = RowLook {
+                        cursor: row == self.cursor,
+                        active,
+                        marked: self.marked.contains(&e.path),
+                        hovered: resp.hovered() && !self.dnd_active,
+                        drop_target: drop_here,
+                        dir_size: if e.is_dir {
+                            self.sizes.get(&e.path).copied()
+                        } else {
+                            None
+                        },
+                        max_size,
+                    };
+                    paint_row(ui, rect, e, &look);
                     if resp.clicked() || resp.secondary_clicked() {
                         clicked = Some((row, ui.input(|i| i.modifiers), false, resp.secondary_clicked()));
                     }
                     if resp.double_clicked() {
                         clicked = Some((row, Modifiers::NONE, true, false));
                     }
-                    let is_parent = e.name == "..";
+                    if resp.drag_started_by(egui::PointerButton::Primary) && !is_parent {
+                        drag_row = Some(row);
+                    }
+                    if resp.middle_clicked() && e.is_dir {
+                        open_in_tab = Some(e.path.clone());
+                    }
                     if native_menu {
                         continue;
                     }
@@ -740,6 +887,19 @@ impl Panel {
                     });
                 }
             });
+        self.drop_hover = drop_hover;
+        if let Some(p) = open_in_tab {
+            actions.push(PanelAction::OpenInTab(p));
+        }
+        if let Some(row) = drag_row {
+            // Как в Проводнике: тянем всё отмеченное, а неотмеченную строку — только её.
+            if !self.marked.contains(&self.entries[self.view[row]].path) {
+                self.marked.clear();
+            }
+            self.cursor = row;
+            actions.push(PanelAction::Activate);
+            actions.push(PanelAction::DragStart);
+        }
 
         if let Some((row, mods, double, secondary)) = clicked {
             actions.push(PanelAction::Activate);
@@ -786,8 +946,8 @@ impl Panel {
     fn footer(&mut self, ui: &mut Ui, id: &str, _actions: &mut Vec<PanelAction>) {
         let rect = ui.available_rect_before_wrap();
         ui.painter()
-            .line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, theme::BORDER));
-        egui::Frame::new()
+            .line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, theme::border()));
+        let frame = egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
@@ -797,7 +957,7 @@ impl Panel {
             .show(ui, |ui| {
                 if self.filter_open {
                     ui.horizontal(|ui| {
-                        ui.label(theme::icon(egui_phosphor::regular::FUNNEL).color(theme::ACCENT));
+                        ui.label(theme::icon(egui_phosphor::regular::FUNNEL).color(theme::accent()));
                         let mut f = self.filter.clone();
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut f)
@@ -838,33 +998,42 @@ impl Panel {
                     } else {
                         format!("Папок: {dirs} · Файлов: {files}")
                     };
-                    let color = if marked > 0 { theme::MARK } else { theme::TEXT_DIM };
-                    ui.label(egui::RichText::new(t).size(12.0).color(color));
+                    let color = if marked > 0 { theme::mark() } else { theme::text_dim() };
+                    ui.label(RichText::new(t).size(12.0).color(color));
                     if self.is_loading() {
                         ui.add(egui::Spinner::new().size(12.0));
                     }
+                    if self.sizes_pending() > 0 {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new("считаю размер папок…").size(12.0).color(theme::accent()));
+                    }
                     if !self.filter.is_empty() && !self.filter_open {
                         ui.label(
-                            egui::RichText::new(format!("· фильтр «{}»", self.filter))
+                            RichText::new(format!("· фильтр «{}»", self.filter))
                                 .size(12.0)
-                                .color(theme::ACCENT),
+                                .color(theme::accent()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let (Some(free), Some(total)) = self.space {
+                            // Полоска заполненности диска.
+                            let (bar, _) = ui.allocate_exact_size(egui::vec2(56.0, 4.0), Sense::hover());
+                            let used = 1.0 - free as f32 / total.max(1) as f32;
+                            ui.painter().rect_filled(bar, 2.0, theme::surface_3());
+                            let fill = if used > 0.9 { theme::danger() } else { theme::accent() };
+                            let mut filled = bar;
+                            filled.set_width(bar.width() * used.clamp(0.0, 1.0));
+                            ui.painter().rect_filled(filled, 2.0, fill);
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Свободно {} из {}",
-                                    format_size(free),
-                                    format_size(total)
-                                ))
-                                .size(12.0)
-                                .color(theme::TEXT_DIM),
+                                RichText::new(format!("Свободно {} из {}", format_size(free), format_size(total)))
+                                    .size(12.0)
+                                    .color(theme::text_dim()),
                             );
                         }
                     });
                 });
             });
+        self.footer_h = frame.response.rect.height();
     }
 }
 
@@ -883,8 +1052,13 @@ fn context_items(ui: &mut Ui, actions: &mut Vec<PanelAction>) {
             ui.separator();
         }
         let i = info(cmd);
-        let color = if cmd == Cmd::Delete { theme::DANGER } else { theme::TEXT };
-        let b = egui::Button::new(theme::icon_job(i.icon, i.title, 13.5, theme::TEXT_DIM, color)).shortcut_text(i.keys);
+        let color = if cmd == Cmd::Delete {
+            theme::danger()
+        } else {
+            theme::text()
+        };
+        let b =
+            egui::Button::new(theme::icon_job(i.icon, i.title, 13.5, theme::text_dim(), color)).shortcut_text(i.keys);
         if ui.add(b).clicked() {
             actions.push(PanelAction::Cmd(cmd));
             ui.close();
@@ -942,42 +1116,65 @@ impl Columns {
     }
 }
 
-fn truncated(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub fn truncated(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
-fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked: bool, hovered: bool) {
+/// Как рисовать строку списка.
+struct RowLook {
+    cursor: bool,
+    active: bool,
+    marked: bool,
+    hovered: bool,
+    /// Папка под указателем при перетаскивании.
+    drop_target: bool,
+    dir_size: Option<(DirSize, bool)>,
+    /// Наибольший размер в панели (0 — полоски размера не нужны).
+    max_size: u64,
+}
+
+fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
+    let &RowLook {
+        cursor,
+        active,
+        marked,
+        hovered,
+        ..
+    } = look;
     let painter = ui.painter_at(rect);
     let inner = rect.shrink2(egui::vec2(4.0, 1.0));
     if cursor && active {
-        painter.rect_filled(inner, 6.0, Color32::from_rgb(0x24, 0x3B, 0x66));
+        painter.rect_filled(inner, 6.0, theme::cursor_bg());
         painter.rect_filled(
             Rect::from_min_size(inner.min + egui::vec2(0.0, 5.0), egui::vec2(3.0, inner.height() - 10.0)),
             2.0,
-            theme::ACCENT,
+            theme::accent(),
         );
     } else if cursor {
         painter.rect_stroke(
             inner,
             6.0,
-            Stroke::new(1.0, Color32::from_rgb(0x3C, 0x45, 0x58)),
+            Stroke::new(1.0, theme::cursor_idle()),
             egui::StrokeKind::Inside,
         );
     } else if marked {
-        painter.rect_filled(inner, 6.0, Color32::from_rgba_unmultiplied(0xF5, 0xB8, 0x41, 22));
+        painter.rect_filled(inner, 6.0, theme::mark_bg());
     } else if hovered {
-        painter.rect_filled(inner, 6.0, theme::SURFACE_2);
+        painter.rect_filled(inner, 6.0, theme::surface_2());
+    }
+    if look.drop_target {
+        painter.rect_stroke(inner, 6.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
     }
 
     let cols = Columns::new(rect);
     let text_color = if marked {
-        theme::MARK
+        theme::mark()
     } else if e.hidden {
-        theme::TEXT_DIM
+        theme::text_dim()
     } else {
-        theme::TEXT
+        theme::text()
     };
     let font = FontId::proportional(13.5);
     let y = rect.center().y;
@@ -990,13 +1187,13 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
             Align2::CENTER_CENTER,
             egui_phosphor::regular::ARROW_BEND_LEFT_UP,
             FontId::new(16.0, theme::icons()),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     } else if e.is_dir {
         let c = if e.hidden {
-            theme::FOLDER.gamma_multiply(0.55)
+            theme::folder().gamma_multiply(0.55)
         } else {
-            theme::FOLDER
+            theme::folder()
         };
         painter.text(
             icon_pos,
@@ -1039,23 +1236,36 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
     painter.galley(egui::pos2(name_x, y - g.size().y / 2.0), g, text_color);
 
     let dim = if marked {
-        theme::MARK.gamma_multiply(0.8)
+        theme::mark().gamma_multiply(0.8)
     } else {
-        theme::TEXT_DIM
+        theme::text_dim()
     };
     let small = FontId::proportional(12.5);
     if !e.is_dir && !e.ext.is_empty() && cols.ext.width() >= 1.0 {
         let g = truncated(ui, &e.ext, small.clone(), dim, cols.ext.width() - 14.0);
         painter.galley(egui::pos2(cols.ext.left() + 10.0, y - g.size().y / 2.0), g, dim);
     }
-    let size_text = if e.name == ".." {
-        String::new()
-    } else if e.is_dir {
-        "Папка".to_string()
+    let (size_text, size_color) = if e.name == ".." {
+        (String::new(), dim)
+    } else if !e.is_dir {
+        (format_size(e.size), dim)
     } else {
-        format_size(e.size)
+        match look.dir_size {
+            Some((s, true)) => (format_size(s.bytes), dim),
+            // Ещё считается: показываем растущий промежуточный итог.
+            Some((s, false)) => (format!("{}…", format_size(s.bytes)), theme::accent()),
+            None => ("Папка".to_string(), theme::text_faint()),
+        }
     };
-    let size_color = if e.is_dir { theme::TEXT_FAINT } else { dim };
+    if look.max_size > 0 && e.size > 0 && cols.size.width() >= 1.0 {
+        let full = cols.size.width() - 16.0;
+        let w = (full * (e.size as f64 / look.max_size as f64) as f32).max(2.0);
+        let bar = Rect::from_min_size(
+            egui::pos2(cols.size.right() - 10.0 - w, rect.bottom() - 4.0),
+            egui::vec2(w, 2.0),
+        );
+        painter.rect_filled(bar, 1.0, theme::accent().gamma_multiply(0.55));
+    }
     if cols.size.width() >= 1.0 {
         painter.text(
             egui::pos2(cols.size.right() - 10.0, y),
@@ -1105,7 +1315,8 @@ mod tests {
     fn setup() -> (tempfile::TempDir, egui::Context, [Panel; 2]) {
         let t = tempfile::tempdir().unwrap();
         for d in ["l", "r"] {
-            std::fs::create_dir(t.path().join(d)).unwrap();
+            std::fs::create_dir_all(t.path().join(d).join("sub")).unwrap();
+            std::fs::write(t.path().join(d).join("sub/data.bin"), vec![0u8; 1234]).unwrap();
             for i in 0..5 {
                 std::fs::write(t.path().join(d).join(format!("f{i}.txt")), b"x").unwrap();
             }
@@ -1162,5 +1373,67 @@ mod tests {
         click(&ctx, &mut panels, row_pos(1, 2));
         assert_eq!(panels[1].cursor, 2);
         assert_eq!(panels[0].cursor, 0, "щелчок справа не должен двигать курсор слева");
+    }
+    #[test]
+    fn space_marks_folder_and_measures_it() {
+        let (_t, ctx, mut panels) = setup();
+        let p = &mut panels[0];
+        p.cursor = 1;
+        let sub = p.cursor_entry().unwrap().path.clone();
+        assert!(sub.ends_with("sub"));
+        p.mark_and_measure(&ctx);
+        for _ in 0..500 {
+            p.poll();
+            if p.dir_size(&sub).is_some_and(|(_, done)| done) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(p.dir_size(&sub).map(|(s, done)| (s.bytes, done)), Some((1234, true)));
+        assert!(p.marked.contains(&sub));
+        assert_eq!(p.stats().3, 1234, "размер отмеченного учитывает посчитанную папку");
+    }
+
+    #[test]
+    fn dragging_a_row_starts_a_drag_of_that_row() {
+        let (_t, ctx, mut panels) = setup();
+        let from = row_pos(0, 3);
+        let press = Event::PointerButton {
+            pos: from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut panels, vec![Event::PointerMoved(from)]);
+        frame(&ctx, &mut panels, vec![press]);
+        let mut started = false;
+        for step in 1..=4 {
+            let acts = frame(
+                &ctx,
+                &mut panels,
+                vec![Event::PointerMoved(from + egui::vec2(15.0 * step as f32, 4.0))],
+            );
+            started |= acts[0].iter().any(|a| matches!(a, PanelAction::DragStart));
+        }
+        assert!(started);
+        assert_eq!(panels[0].cursor, 3);
+    }
+
+    #[test]
+    fn mouse_back_button_goes_back_in_hovered_panel() {
+        let (_t, ctx, mut panels) = setup();
+        let pos = row_pos(1, 2);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Extra1,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut panels, vec![Event::PointerMoved(pos)]);
+        let mut acts = frame(&ctx, &mut panels, vec![button(true)]);
+        acts.extend(frame(&ctx, &mut panels, vec![button(false)]));
+        let back = |a: &Vec<PanelAction>| a.iter().any(|a| matches!(a, PanelAction::Cmd(Cmd::Back)));
+        assert!(back(&acts[1]) || back(&acts[3]), "правая панель получает «Назад»");
+        assert!(!back(&acts[0]) && !back(&acts[2]), "левая панель не затронута");
     }
 }

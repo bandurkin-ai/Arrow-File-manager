@@ -1,0 +1,426 @@
+//! Быстрый просмотр (Ctrl+Q): содержимое файла под курсором вместо соседней панели.
+//! Текст, картинки, сводка по папке, начало двоичного файла. Чтение — в фоновом потоке.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use egui::{Align2, CornerRadius, FontId, Rect, RichText, Stroke, Ui};
+use strela_core::{dir_size, format_size, format_time, DirSize, Entry};
+
+use crate::theme;
+
+/// Сколько текста показываем.
+const TEXT_LIMIT: usize = 256 * 1024;
+/// Картинки крупнее уменьшаются перед показом.
+const IMAGE_SIDE: u32 = 1600;
+
+enum Loaded {
+    Text {
+        text: String,
+        truncated: bool,
+        encoding: &'static str,
+    },
+    Image {
+        pixels: egui::ColorImage,
+        original: [u32; 2],
+    },
+    Folder(DirSize),
+    Binary(String),
+    Error(String),
+}
+
+enum Content {
+    Empty,
+    Loading,
+    Text {
+        text: String,
+        truncated: bool,
+        encoding: &'static str,
+    },
+    Image {
+        texture: egui::TextureHandle,
+        original: [u32; 2],
+    },
+    Folder(DirSize),
+    Binary(String),
+    Error(String),
+}
+
+/// Что сейчас показано: путь и признаки изменения файла.
+type Stamp = (PathBuf, u64, Option<SystemTime>);
+
+pub struct Preview {
+    shown: Option<Stamp>,
+    content: Content,
+    rx: Option<Receiver<Loaded>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            content: Content::Empty,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+fn is_image(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico")
+}
+
+/// Декодирует текст: UTF-8 (с BOM и без), UTF-16 с BOM, иначе Windows-1251.
+pub fn decode_text(bytes: &[u8]) -> (String, &'static str) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(rest).into_owned(), "UTF-8");
+    }
+    for (bom, name, be) in [([0xFF, 0xFE], "UTF-16 LE", false), ([0xFE, 0xFF], "UTF-16 BE", true)] {
+        if let Some(rest) = bytes.strip_prefix(&bom) {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| {
+                    if be {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            return (String::from_utf16_lossy(&units), name);
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (s.to_string(), "UTF-8"),
+        // Обрезанный посреди символа UTF-8 тоже остаётся UTF-8.
+        Err(e) if e.error_len().is_none() => (String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(), "UTF-8"),
+        Err(_) => (bytes.iter().map(|&b| cp1251(b)).collect(), "Windows-1251"),
+    }
+}
+
+fn cp1251(b: u8) -> char {
+    const HIGH: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{A0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{AD}®Ї°±Ііґµ¶·ё№є»јЅѕї";
+    match b {
+        0..=0x7F => b as char,
+        0x80..=0xBF => HIGH.chars().nth((b - 0x80) as usize).unwrap_or('?'),
+        _ => char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?'),
+    }
+}
+
+/// Двоичный ли это файл: нулевые байты в начале (UTF-16 с BOM — текст).
+pub fn looks_binary(head: &[u8]) -> bool {
+    !(head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF])) && head.iter().take(4096).any(|&b| b == 0)
+}
+
+fn hex_dump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
+        let text: String = chunk
+            .iter()
+            .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '·' })
+            .collect();
+        out.push_str(&format!("{:06X}  {:<47}  {text}\n", i * 16, hex.join(" ")));
+    }
+    out
+}
+
+fn load(path: &Path, is_dir: bool, ext: &str, cancel: &AtomicBool) -> Loaded {
+    if is_dir {
+        return match dir_size(path, cancel, |_| {}) {
+            Some(s) => Loaded::Folder(s),
+            None => Loaded::Error("отменено".into()),
+        };
+    }
+    if is_image(ext) {
+        let decoded = image::ImageReader::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
+            .and_then(|r| r.decode().map_err(|e| e.to_string()));
+        return match decoded {
+            Ok(img) => {
+                let original = [img.width(), img.height()];
+                let img = if img.width() > IMAGE_SIDE || img.height() > IMAGE_SIDE {
+                    img.thumbnail(IMAGE_SIDE, IMAGE_SIDE)
+                } else {
+                    img
+                };
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                Loaded::Image {
+                    pixels: egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                    original,
+                }
+            }
+            Err(e) => Loaded::Error(format!("Не удалось открыть картинку: {e}")),
+        };
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let read = std::fs::File::open(path).and_then(|f| f.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut buf));
+    if let Err(e) = read {
+        return Loaded::Error(format!("Не удалось прочитать файл: {e}"));
+    }
+    if looks_binary(&buf) {
+        return Loaded::Binary(hex_dump(&buf[..buf.len().min(512)]));
+    }
+    let truncated = buf.len() > TEXT_LIMIT;
+    buf.truncate(TEXT_LIMIT);
+    let (text, encoding) = decode_text(&buf);
+    Loaded::Text {
+        text,
+        truncated,
+        encoding,
+    }
+}
+
+impl Preview {
+    fn start(&mut self, ctx: &egui::Context, e: &Entry) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.content = Content::Loading;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let (path, is_dir, ext) = (e.path.clone(), e.is_dir, e.ext.clone());
+        let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let loaded = load(&path, is_dir, &ext, &cancel);
+            let _ = tx.send(loaded);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.rx = None;
+        self.content = match loaded {
+            Loaded::Text {
+                text,
+                truncated,
+                encoding,
+            } => Content::Text {
+                text,
+                truncated,
+                encoding,
+            },
+            Loaded::Image { pixels, original } => Content::Image {
+                texture: ctx.load_texture("preview", pixels, egui::TextureOptions::LINEAR),
+                original,
+            },
+            Loaded::Folder(s) => Content::Folder(s),
+            Loaded::Binary(dump) => Content::Binary(dump),
+            Loaded::Error(e) => Content::Error(e),
+        };
+    }
+
+    /// Рисует просмотр файла `entry` в прямоугольнике `rect`.
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, entry: Option<&Entry>) {
+        let entry = entry.filter(|e| e.name != "..");
+        let stamp = entry.map(|e| (e.path.clone(), e.size, e.modified));
+        if stamp != self.shown {
+            self.shown = stamp;
+            match entry {
+                Some(e) => self.start(ui.ctx(), e),
+                None => {
+                    self.content = Content::Empty;
+                    self.rx = None;
+                }
+            }
+        }
+        self.poll(ui.ctx());
+
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("preview"));
+        ui.set_clip_rect(rect);
+        egui::Frame::new()
+            .fill(theme::surface())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(&mut ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let Some(e) = entry else {
+                    self.hint(
+                        ui,
+                        "Быстрый просмотр",
+                        "Выберите файл в соседней панели · Ctrl+Q — закрыть",
+                    );
+                    return;
+                };
+                self.header(ui, e);
+                ui.separator();
+                self.body(ui);
+            });
+    }
+
+    fn hint(&self, ui: &mut Ui, title: &str, text: &str) {
+        let r = ui.available_rect_before_wrap();
+        ui.painter().text(
+            r.center() - egui::vec2(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::new(16.0, theme::semibold()),
+            theme::text_dim(),
+        );
+        ui.painter().text(
+            r.center() + egui::vec2(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(12.5),
+            theme::text_faint(),
+        );
+    }
+
+    fn header(&self, ui: &mut Ui, e: &Entry) {
+        ui.horizontal(|ui| {
+            let (icon, color) = if e.is_dir {
+                (egui_phosphor::regular::FOLDER, theme::folder())
+            } else {
+                theme::file_icon(&e.ext)
+            };
+            ui.label(theme::icon(icon).size(22.0).color(color));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&e.name)
+                            .family(theme::semibold())
+                            .size(14.5)
+                            .color(theme::text()),
+                    )
+                    .truncate(),
+                );
+                let mut facts = Vec::new();
+                match &self.content {
+                    Content::Folder(s) => {
+                        facts.push(format_size(s.bytes));
+                        facts.push(format!("файлов: {} · папок: {}", s.files, s.dirs));
+                    }
+                    _ if e.is_dir => facts.push("Папка".into()),
+                    _ => facts.push(format_size(e.size)),
+                }
+                if let Content::Image { original, .. } = &self.content {
+                    facts.push(format!("{}×{}", original[0], original[1]));
+                }
+                if let Content::Text { encoding, .. } = &self.content {
+                    facts.push((*encoding).into());
+                }
+                facts.push(format_time(e.modified));
+                ui.label(RichText::new(facts.join("  ·  ")).size(12.0).color(theme::text_dim()));
+            });
+        });
+    }
+
+    fn body(&self, ui: &mut Ui) {
+        let mono = |ui: &mut Ui, text: &str| {
+            egui::ScrollArea::both()
+                .id_salt("preview-text")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).monospace().size(12.5).color(theme::text()))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(true),
+                    );
+                });
+        };
+        match &self.content {
+            Content::Empty => {}
+            Content::Loading => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Читаю…").color(theme::text_dim()));
+                });
+            }
+            Content::Text { text, truncated, .. } => {
+                if *truncated {
+                    ui.label(
+                        RichText::new(format!(
+                            "Показано начало файла — первые {}",
+                            format_size(TEXT_LIMIT as u64)
+                        ))
+                        .size(12.0)
+                        .color(theme::mark()),
+                    );
+                }
+                if text.is_empty() {
+                    self.hint(ui, "Пустой файл", "В нём нет ни одного байта текста");
+                } else {
+                    mono(ui, text);
+                }
+            }
+            Content::Binary(dump) => {
+                ui.label(
+                    RichText::new("Двоичный файл — показаны первые байты")
+                        .size(12.0)
+                        .color(theme::text_dim()),
+                );
+                mono(ui, dump);
+            }
+            Content::Image { texture, .. } => {
+                let avail = ui.available_size();
+                let size = texture.resolution_vec2();
+                let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                let img = Rect::from_center_size(rect.center(), size * scale);
+                egui::Image::new(texture).corner_radius(6).paint_at(ui, img);
+            }
+            Content::Folder(s) => {
+                self.hint(
+                    ui,
+                    &format_size(s.bytes),
+                    &format!("Файлов: {} · вложенных папок: {}", s.files, s.dirs),
+                );
+            }
+            Content::Error(e) => {
+                ui.label(theme::icon_job(
+                    egui_phosphor::regular::WARNING,
+                    e,
+                    13.5,
+                    theme::danger(),
+                    theme::danger(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_and_windows_1251() {
+        assert_eq!(decode_text("Привет".as_bytes()), ("Привет".to_string(), "UTF-8"));
+        let cp = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, 0x2C, 0x20, 0xA8, 0xE6, 0x21];
+        assert_eq!(decode_text(&cp), ("Привет, Ёж!".to_string(), "Windows-1251"));
+    }
+
+    #[test]
+    fn decodes_utf16_with_bom() {
+        let bytes: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("Да".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_text(&bytes).0, "Да");
+        assert!(!looks_binary(&bytes), "UTF-16 содержит нули, но это текст");
+    }
+
+    #[test]
+    fn utf8_cut_in_the_middle_of_a_character_stays_utf8() {
+        let bytes = "Привет".as_bytes();
+        assert_eq!(decode_text(&bytes[..bytes.len() - 1]), ("Приве".to_string(), "UTF-8"));
+    }
+
+    #[test]
+    fn zero_bytes_mean_binary() {
+        assert!(looks_binary(&[0x4D, 0x5A, 0x00, 0x03]));
+        assert!(!looks_binary(b"plain text"));
+    }
+}

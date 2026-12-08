@@ -3,6 +3,7 @@
 mod app;
 mod commands;
 mod panel;
+mod preview;
 #[cfg(windows)]
 mod shell_menu;
 mod theme;
@@ -38,6 +39,8 @@ fn parse_args() -> app::Options {
         right: None,
         screenshot: None,
         palette: false,
+        light: false,
+        quick_view: false,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -45,6 +48,8 @@ fn parse_args() -> app::Options {
         match a.as_str() {
             "--screenshot" => opts.screenshot = args.next().map(PathBuf::from),
             "--palette" => opts.palette = true,
+            "--light" => opts.light = true,
+            "--quick-view" => opts.quick_view = true,
             _ => positional.push(PathBuf::from(a)),
         }
     }

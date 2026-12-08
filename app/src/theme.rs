@@ -1,21 +1,177 @@
-//! Тёмная тема в духе Windows 11 и шрифты.
+//! Тёмная и светлая темы в духе Windows 11, шрифты.
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Stroke};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub const BG: Color32 = Color32::from_rgb(0x17, 0x18, 0x1C);
-pub const SURFACE: Color32 = Color32::from_rgb(0x1F, 0x20, 0x25);
-pub const SURFACE_2: Color32 = Color32::from_rgb(0x27, 0x29, 0x2F);
-pub const SURFACE_3: Color32 = Color32::from_rgb(0x30, 0x32, 0x39);
-pub const BORDER: Color32 = Color32::from_rgb(0x33, 0x35, 0x3D);
-pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE9, 0xED);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8E, 0x92, 0x9C);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x62, 0x66, 0x70);
-pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xFF);
-pub const MARK: Color32 = Color32::from_rgb(0xF5, 0xB8, 0x41);
-pub const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
-pub const SUCCESS: Color32 = Color32::from_rgb(0x5F, 0xD0, 0x8A);
-pub const FOLDER: Color32 = Color32::from_rgb(0xF2, 0xC1, 0x4E);
+/// Цвета интерфейса для одной темы.
+pub struct Palette {
+    pub bg: Color32,
+    pub surface: Color32,
+    pub surface_2: Color32,
+    pub surface_3: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    pub accent: Color32,
+    pub mark: Color32,
+    pub danger: Color32,
+    pub success: Color32,
+    pub folder: Color32,
+    pub cursor_bg: Color32,
+    pub cursor_idle: Color32,
+    pub mark_bg: Color32,
+    pub input_bg: Color32,
+    pub select_bg: Color32,
+}
+
+const DARK: Palette = Palette {
+    bg: Color32::from_rgb(0x17, 0x18, 0x1C),
+    surface: Color32::from_rgb(0x1F, 0x20, 0x25),
+    surface_2: Color32::from_rgb(0x27, 0x29, 0x2F),
+    surface_3: Color32::from_rgb(0x30, 0x32, 0x39),
+    border: Color32::from_rgb(0x33, 0x35, 0x3D),
+    text: Color32::from_rgb(0xE8, 0xE9, 0xED),
+    text_dim: Color32::from_rgb(0x8E, 0x92, 0x9C),
+    text_faint: Color32::from_rgb(0x62, 0x66, 0x70),
+    accent: Color32::from_rgb(0x4C, 0x8D, 0xFF),
+    mark: Color32::from_rgb(0xF5, 0xB8, 0x41),
+    danger: Color32::from_rgb(0xFF, 0x6B, 0x6B),
+    success: Color32::from_rgb(0x5F, 0xD0, 0x8A),
+    folder: Color32::from_rgb(0xF2, 0xC1, 0x4E),
+    cursor_bg: Color32::from_rgb(0x24, 0x3B, 0x66),
+    cursor_idle: Color32::from_rgb(0x3C, 0x45, 0x58),
+    mark_bg: Color32::from_rgb(0x35, 0x2E, 0x22),
+    input_bg: Color32::from_rgb(0x13, 0x14, 0x18),
+    select_bg: Color32::from_rgb(0x2B, 0x4F, 0x91),
+};
+
+const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0xF1, 0xF3, 0xF6),
+    surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    surface_2: Color32::from_rgb(0xF0, 0xF2, 0xF6),
+    surface_3: Color32::from_rgb(0xE3, 0xE7, 0xEE),
+    border: Color32::from_rgb(0xD8, 0xDC, 0xE4),
+    text: Color32::from_rgb(0x1B, 0x1D, 0x22),
+    text_dim: Color32::from_rgb(0x5C, 0x63, 0x70),
+    text_faint: Color32::from_rgb(0x96, 0x9C, 0xA8),
+    accent: Color32::from_rgb(0x2B, 0x6B, 0xE8),
+    mark: Color32::from_rgb(0xB0, 0x6A, 0x00),
+    danger: Color32::from_rgb(0xD6, 0x33, 0x33),
+    success: Color32::from_rgb(0x1C, 0x96, 0x55),
+    folder: Color32::from_rgb(0xEE, 0xAE, 0x1C),
+    cursor_bg: Color32::from_rgb(0xD5, 0xE4, 0xFF),
+    cursor_idle: Color32::from_rgb(0xC3, 0xC9, 0xD4),
+    mark_bg: Color32::from_rgb(0xFD, 0xF1, 0xD8),
+    input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    select_bg: Color32::from_rgb(0xB7, 0xD0, 0xFF),
+};
+
+static IS_DARK: AtomicBool = AtomicBool::new(true);
+
+pub fn is_dark() -> bool {
+    IS_DARK.load(Ordering::Relaxed)
+}
+
+/// Палитра текущей темы.
+pub fn pal() -> &'static Palette {
+    if is_dark() {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+pub fn bg() -> Color32 {
+    pal().bg
+}
+pub fn surface() -> Color32 {
+    pal().surface
+}
+pub fn surface_2() -> Color32 {
+    pal().surface_2
+}
+pub fn surface_3() -> Color32 {
+    pal().surface_3
+}
+pub fn border() -> Color32 {
+    pal().border
+}
+pub fn text() -> Color32 {
+    pal().text
+}
+pub fn text_dim() -> Color32 {
+    pal().text_dim
+}
+pub fn text_faint() -> Color32 {
+    pal().text_faint
+}
+pub fn accent() -> Color32 {
+    pal().accent
+}
+pub fn mark() -> Color32 {
+    pal().mark
+}
+pub fn danger() -> Color32 {
+    pal().danger
+}
+pub fn success() -> Color32 {
+    pal().success
+}
+pub fn folder() -> Color32 {
+    pal().folder
+}
+pub fn cursor_bg() -> Color32 {
+    pal().cursor_bg
+}
+pub fn cursor_idle() -> Color32 {
+    pal().cursor_idle
+}
+pub fn mark_bg() -> Color32 {
+    pal().mark_bg
+}
+
+/// Какую тему выбрал пользователь.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::System,
+            ThemeMode::System => ThemeMode::Dark,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "тёмная",
+            ThemeMode::Light => "светлая",
+            ThemeMode::System => "как в Windows",
+        }
+    }
+}
+
+pub fn set_mode(ctx: &egui::Context, mode: ThemeMode) {
+    ctx.set_theme(match mode {
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::System => egui::ThemePreference::System,
+    });
+    sync(ctx);
+}
+
+/// Вызывается каждый кадр: палитра следует за действующей темой egui (в т. ч. системной).
+pub fn sync(ctx: &egui::Context) {
+    IS_DARK.store(ctx.theme() == egui::Theme::Dark, Ordering::Relaxed);
+}
 
 pub const ROW_H: f32 = 26.0;
 
@@ -136,8 +292,14 @@ pub fn setup_fonts(ctx: &egui::Context) {
 }
 
 pub fn apply(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
+    for (theme, p) in [(egui::Theme::Dark, &DARK), (egui::Theme::Light, &LIGHT)] {
+        let dark = theme == egui::Theme::Dark;
+        ctx.style_mut_of(theme, |style| style_for(style, p, dark));
+    }
+}
+
+fn style_for(style: &mut egui::Style, p: &Palette, dark: bool) {
+    {
         use egui::{FontId, TextStyle};
         style.text_styles = [
             (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
@@ -158,64 +320,64 @@ pub fn apply(ctx: &egui::Context) {
         s.scroll.floating = true;
 
         let v = &mut style.visuals;
-        v.dark_mode = true;
+        v.dark_mode = dark;
         v.override_text_color = None;
-        v.panel_fill = BG;
-        v.window_fill = SURFACE;
-        v.window_stroke = Stroke::new(1.0, BORDER);
+        v.panel_fill = p.bg;
+        v.window_fill = p.surface;
+        v.window_stroke = Stroke::new(1.0, p.border);
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(10);
         v.window_shadow = Shadow {
             offset: [0, 12],
             blur: 40,
             spread: 0,
-            color: Color32::from_black_alpha(140),
+            color: Color32::from_black_alpha(if dark { 140 } else { 50 }),
         };
         v.popup_shadow = Shadow {
             offset: [0, 6],
             blur: 20,
             spread: 0,
-            color: Color32::from_black_alpha(120),
+            color: Color32::from_black_alpha(if dark { 120 } else { 40 }),
         };
-        v.extreme_bg_color = Color32::from_rgb(0x12, 0x13, 0x16);
-        v.text_edit_bg_color = Some(Color32::from_rgb(0x13, 0x14, 0x18));
-        v.faint_bg_color = SURFACE_2;
-        v.hyperlink_color = ACCENT;
-        v.warn_fg_color = MARK;
-        v.error_fg_color = DANGER;
-        v.selection.bg_fill = Color32::from_rgb(0x2B, 0x4F, 0x91);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.extreme_bg_color = p.input_bg;
+        v.text_edit_bg_color = Some(p.input_bg);
+        v.faint_bg_color = p.surface_2;
+        v.hyperlink_color = p.accent;
+        v.warn_fg_color = p.mark;
+        v.error_fg_color = p.danger;
+        v.selection.bg_fill = p.select_bg;
+        v.selection.stroke = Stroke::new(1.0, p.accent);
 
         let r = CornerRadius::same(7);
         let w = &mut v.widgets;
-        w.noninteractive.bg_fill = SURFACE;
-        w.noninteractive.weak_bg_fill = SURFACE;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_fill = p.surface;
+        w.noninteractive.weak_bg_fill = p.surface;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
         w.noninteractive.corner_radius = r;
 
-        w.inactive.bg_fill = SURFACE_2;
-        w.inactive.weak_bg_fill = SURFACE_2;
-        w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x38, 0x3A, 0x42));
-        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.inactive.bg_fill = p.surface_2;
+        w.inactive.weak_bg_fill = p.surface_2;
+        w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+        w.inactive.fg_stroke = Stroke::new(1.0, p.text);
         w.inactive.corner_radius = r;
 
-        w.hovered.bg_fill = SURFACE_3;
-        w.hovered.weak_bg_fill = SURFACE_3;
-        w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x48, 0x4B, 0x55));
-        w.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        w.hovered.bg_fill = p.surface_3;
+        w.hovered.weak_bg_fill = p.surface_3;
+        w.hovered.bg_stroke = Stroke::new(1.0, p.text_faint);
+        w.hovered.fg_stroke = Stroke::new(1.0, p.text);
         w.hovered.corner_radius = r;
         w.hovered.expansion = 0.0;
 
-        w.active.bg_fill = Color32::from_rgb(0x3A, 0x3D, 0x46);
-        w.active.weak_bg_fill = Color32::from_rgb(0x3A, 0x3D, 0x46);
-        w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        w.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        w.active.bg_fill = p.border;
+        w.active.weak_bg_fill = p.border;
+        w.active.bg_stroke = Stroke::new(1.0, p.accent);
+        w.active.fg_stroke = Stroke::new(1.0, p.text);
         w.active.corner_radius = r;
         w.active.expansion = 0.0;
 
         w.open = w.active;
-    });
+    }
 }
 
 /// Иконка и её цвет по типу файла.
@@ -247,6 +409,6 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
         "txt" | "md" | "log" | "nfo" => (i::FILE_TEXT, Color32::from_rgb(0xB8, 0xBC, 0xC6)),
         "exe" | "msi" | "dll" | "sys" | "appx" | "msix" => (i::APP_WINDOW, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
         "lnk" | "url" => (i::ARROW_SQUARE_OUT, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
-        _ => (i::FILE, TEXT_DIM),
+        _ => (i::FILE, text_dim()),
     }
 }

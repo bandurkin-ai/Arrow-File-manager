@@ -4,11 +4,17 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, RichText, Stroke, Ui};
 use serde::{Deserialize, Serialize};
-use strela_core::{format_size, list_drives, Conflict, JobKind, JobManager, JobState, SortKey};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use strela_core::{format_size, list_drives, Conflict, Drive, JobKind, JobManager, JobState, Search, SortKey};
 
 use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
 use crate::panel::{Panel, PanelAction};
+use crate::preview::Preview;
 use crate::theme;
+use crate::theme::ThemeMode;
 use egui_phosphor::regular as ic;
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +28,10 @@ struct Saved {
     /// Доля ширины левой панели.
     split: f32,
     zoom: f32,
+    /// Вкладки сторон; `left`/`right` — их текущие папки.
+    left_tabs: Vec<PathBuf>,
+    right_tabs: Vec<PathBuf>,
+    theme: ThemeMode,
 }
 
 impl Default for Saved {
@@ -34,7 +44,47 @@ impl Default for Saved {
             favorites: Vec::new(),
             split: 0.5,
             zoom: 1.0,
+            left_tabs: Vec::new(),
+            right_tabs: Vec::new(),
+            theme: ThemeMode::Dark,
         }
+    }
+}
+
+/// Вкладки одной стороны окна.
+struct Side {
+    tabs: Vec<Panel>,
+    cur: usize,
+}
+
+/// Обе стороны. `panels[k]` — открытая вкладка стороны `k`.
+struct Panels {
+    sides: [Side; 2],
+}
+
+impl std::ops::Index<usize> for Panels {
+    type Output = Panel;
+    fn index(&self, k: usize) -> &Panel {
+        let s = &self.sides[k];
+        &s.tabs[s.cur]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Panels {
+    fn index_mut(&mut self, k: usize) -> &mut Panel {
+        let s = &mut self.sides[k];
+        &mut s.tabs[s.cur]
+    }
+}
+
+impl Panels {
+    /// Все вкладки обеих сторон.
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
+        self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut())
+    }
+
+    fn tab_paths(&self, k: usize) -> Vec<PathBuf> {
+        self.sides[k].tabs.iter().map(|p| p.path.clone()).collect()
     }
 }
 
@@ -42,12 +92,17 @@ const ZOOM_MIN: f32 = 0.6;
 const ZOOM_MAX: f32 = 2.5;
 const SPLIT_MIN: f32 = 0.15;
 const SPLIT_MAX: f32 = 0.85;
+/// Высота полосы вкладок.
+const TAB_H: f32 = 30.0;
 
 pub struct Options {
     pub left: Option<PathBuf>,
     pub right: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub palette: bool,
+    /// Для скриншотов: светлая тема и быстрый просмотр сразу после запуска.
+    pub light: bool,
+    pub quick_view: bool,
 }
 
 enum Dialog {
@@ -71,7 +126,66 @@ enum Dialog {
         dir: PathBuf,
         name: String,
     },
+    NewFile {
+        dir: PathBuf,
+        name: String,
+    },
+    Search {
+        root: PathBuf,
+        query: String,
+        /// Запрос, по которому идёт (или шёл) поиск.
+        started: String,
+        search: Option<Search>,
+        selected: usize,
+    },
     Shortcuts,
+}
+
+/// Перетаскивание файлов мышью.
+struct Drag {
+    sources: Vec<PathBuf>,
+}
+
+/// Диски и доступность избранного: опрашиваются в фоне, чтобы спящий диск не подвешивал окно.
+#[derive(Default)]
+struct Volumes {
+    drives: Arc<Mutex<Vec<Drive>>>,
+    favorites_alive: Arc<Mutex<HashMap<PathBuf, bool>>>,
+    busy: Arc<AtomicBool>,
+    checked_at: Option<f64>,
+}
+
+impl Volumes {
+    fn refresh(&mut self, ctx: &egui::Context, favorites: &[PathBuf]) {
+        let now = ctx.input(|i| i.time);
+        if self.checked_at.is_some_and(|t| now - t < 4.0) || self.busy.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.checked_at = Some(now);
+        let (drives, alive, busy) = (self.drives.clone(), self.favorites_alive.clone(), self.busy.clone());
+        let (favorites, ctx) = (favorites.to_vec(), ctx.clone());
+        std::thread::spawn(move || {
+            let list = list_drives();
+            *drives.lock().unwrap() = list;
+            let checked: HashMap<PathBuf, bool> = favorites
+                .into_iter()
+                .map(|p| (p.is_dir(), p))
+                .map(|(ok, p)| (p, ok))
+                .collect();
+            *alive.lock().unwrap() = checked;
+            busy.store(false, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    fn drives(&self) -> Vec<Drive> {
+        self.drives.lock().unwrap().clone()
+    }
+
+    /// Пока не проверено, считаем папку доступной.
+    fn favorite_alive(&self, p: &Path) -> bool {
+        self.favorites_alive.lock().unwrap().get(p).copied().unwrap_or(true)
+    }
 }
 
 #[derive(Clone)]
@@ -92,7 +206,7 @@ struct Toast {
 }
 
 pub struct StrelaApp {
-    panels: [Panel; 2],
+    panels: Panels,
     active: usize,
     jobs: JobManager,
     last_gen: u64,
@@ -112,6 +226,12 @@ pub struct StrelaApp {
     shell_request: Option<(usize, bool, bool)>,
     /// Повторное обновление после команды оболочки (она может работать асинхронно).
     refresh_at: Option<f64>,
+    theme_mode: ThemeMode,
+    /// Быстрый просмотр: вместо неактивной панели — содержимое файла под курсором.
+    quick_view: bool,
+    preview: Preview,
+    drag: Option<Drag>,
+    volumes: Volumes,
 }
 
 fn home_dir() -> PathBuf {
@@ -134,6 +254,7 @@ impl StrelaApp {
             .and_then(|s| eframe::get_value(s, "strela"))
             .unwrap_or_default();
         let home = home_dir();
+        let args_given = (opts.left.is_some(), opts.right.is_some());
         let left = valid_dir(opts.left)
             .or_else(|| valid_dir(saved.left))
             .unwrap_or_else(|| home.clone());
@@ -163,11 +284,31 @@ impl StrelaApp {
         } else {
             0.5
         };
+        let theme_mode = if opts.light { ThemeMode::Light } else { saved.theme };
+        theme::set_mode(&cc.egui_ctx, theme_mode);
+        let side = |current: PathBuf, saved_tabs: Vec<PathBuf>, from_args: bool| {
+            // Папки из командной строки важнее сохранённых вкладок.
+            let mut paths: Vec<PathBuf> = if from_args {
+                Vec::new()
+            } else {
+                saved_tabs.into_iter().filter(|p| p.is_dir()).collect()
+            };
+            let cur = paths.iter().position(|p| *p == current).unwrap_or_else(|| {
+                paths.push(current);
+                paths.len() - 1
+            });
+            Side {
+                tabs: paths.into_iter().map(|p| Panel::new(&ctx, p, show_hidden)).collect(),
+                cur,
+            }
+        };
         Self {
-            panels: [
-                Panel::new(&ctx, left, show_hidden),
-                Panel::new(&ctx, right, show_hidden),
-            ],
+            panels: Panels {
+                sides: [
+                    side(left, saved.left_tabs, args_given.0),
+                    side(right, saved.right_tabs, args_given.1),
+                ],
+            },
             active: saved.active.min(1),
             jobs: JobManager::new(move || repaint.request_repaint()),
             last_gen: 0,
@@ -188,6 +329,11 @@ impl StrelaApp {
             zoom,
             shell_request: None,
             refresh_at: None,
+            theme_mode,
+            quick_view: opts.quick_view,
+            preview: Preview::default(),
+            drag: None,
+            volumes: Volumes::default(),
         }
     }
 
@@ -272,13 +418,15 @@ impl StrelaApp {
                 });
             }
             Cmd::Refresh => {
-                for p in &mut self.panels {
+                for p in self.panels.all_mut() {
+                    // Явное обновление сбрасывает и посчитанные размеры: они могли устареть.
+                    p.forget_sizes();
                     p.reload(ctx);
                 }
             }
             Cmd::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
-                for p in &mut self.panels {
+                for p in self.panels.all_mut() {
                     p.show_hidden = self.show_hidden;
                     p.reload(ctx);
                 }
@@ -291,7 +439,7 @@ impl StrelaApp {
             }
             Cmd::SwitchPanel => self.active = self.other(),
             Cmd::SwapPanels => {
-                self.panels.swap(0, 1);
+                self.panels.sides.swap(0, 1);
                 self.active = self.other();
             }
             Cmd::SamePath => {
@@ -345,6 +493,61 @@ impl StrelaApp {
             Cmd::ZoomIn => self.set_zoom(ctx, self.zoom + 0.1),
             Cmd::ZoomOut => self.set_zoom(ctx, self.zoom - 0.1),
             Cmd::ZoomReset => self.set_zoom(ctx, 1.0),
+            Cmd::MarkMeasure => self.panels[a].mark_and_measure(ctx),
+            Cmd::MeasureAll => self.panels[a].measure_all(ctx),
+            Cmd::QuickView => self.quick_view = !self.quick_view,
+            Cmd::Search => {
+                let root = self.panels[a].path.clone();
+                self.open_dialog(Dialog::Search {
+                    root,
+                    query: String::new(),
+                    started: String::new(),
+                    search: None,
+                    selected: 0,
+                });
+            }
+            Cmd::NewFile => {
+                let dir = self.panels[a].path.clone();
+                self.open_dialog(Dialog::NewFile {
+                    dir,
+                    name: String::new(),
+                });
+            }
+            Cmd::NewTab => {
+                let p = self.panels[a].path.clone();
+                self.new_tab(ctx, a, p);
+            }
+            Cmd::CloseTab => {
+                let cur = self.panels.sides[a].cur;
+                self.close_tab(a, cur);
+            }
+            Cmd::NextTab => {
+                let s = &mut self.panels.sides[a];
+                s.cur = (s.cur + 1) % s.tabs.len();
+            }
+            Cmd::Theme => {
+                self.theme_mode = self.theme_mode.next();
+                theme::set_mode(ctx, self.theme_mode);
+                self.toast(ctx, format!("Тема: {}", self.theme_mode.title()), false);
+            }
+        }
+    }
+
+    fn new_tab(&mut self, ctx: &egui::Context, k: usize, path: PathBuf) {
+        let panel = Panel::new(ctx, path, self.show_hidden);
+        let s = &mut self.panels.sides[k];
+        s.tabs.insert(s.cur + 1, panel);
+        s.cur += 1;
+    }
+
+    /// Последняя вкладка стороны не закрывается.
+    fn close_tab(&mut self, k: usize, idx: usize) {
+        let s = &mut self.panels.sides[k];
+        if s.tabs.len() > 1 && idx < s.tabs.len() {
+            s.tabs.remove(idx);
+            if s.cur > idx || s.cur >= s.tabs.len() {
+                s.cur -= 1;
+            }
         }
     }
 
@@ -458,7 +661,7 @@ impl StrelaApp {
                 _ => {}
             },
             Ok(Choice::Shell) => {
-                for p in &mut self.panels {
+                for p in self.panels.all_mut() {
                     p.reload(ctx);
                 }
                 self.refresh_at = Some(ctx.input(|i| i.time) + 1.5);
@@ -509,8 +712,9 @@ impl StrelaApp {
             }
         }
         if !ctx.text_edit_focused() {
-            let page = (ctx.content_rect().height() / theme::ROW_H) as usize / 2;
             let a = self.active;
+            // Страница — сколько строк помещается в списке (без шапки и подвала панели).
+            let page = ((self.panels[a].rect.height() - 100.0) / theme::ROW_H).max(1.0) as usize;
             if let Some(c) = self.panels[a].handle_keys(ctx, page) {
                 self.run(ctx, c);
             }
@@ -521,7 +725,7 @@ impl StrelaApp {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
                 right: 14,
                 top: 10,
@@ -532,7 +736,7 @@ impl StrelaApp {
                 ui.horizontal(|ui| {
                     // Логотип.
                     let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 7.0, theme::ACCENT);
+                    ui.painter().rect_filled(r, 7.0, theme::accent());
                     ui.painter().text(
                         r.center(),
                         Align2::CENTER_CENTER,
@@ -544,24 +748,35 @@ impl StrelaApp {
                         RichText::new("Стрела")
                             .family(theme::semibold())
                             .size(15.0)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.add_space(12.0);
 
                     // Диски.
-                    for d in list_drives_cached(ui.ctx()) {
+                    for d in self.volumes.drives() {
                         let a = self.active;
                         let current = self.panels[a].path.starts_with(&d.root);
-                        let tc = if current { theme::TEXT } else { theme::TEXT_DIM };
-                        let text = theme::icon_job(ic::HARD_DRIVE, &d.label, 12.5, theme::TEXT_DIM, tc);
+                        let tc = if current { theme::text() } else { theme::text_dim() };
+                        let text = theme::icon_job(ic::HARD_DRIVE, &d.label, 12.5, theme::text_dim(), tc);
                         let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0));
                         b = if current {
-                            b.fill(theme::SURFACE_3)
+                            b.fill(theme::surface_3())
                         } else {
-                            b.fill(theme::SURFACE)
+                            b.fill(theme::surface())
                         };
                         let mut r = ui.add(b);
                         if let (Some(f), Some(t)) = (d.free, d.total) {
+                            // Заполненность диска — тонкой полоской по нижнему краю кнопки.
+                            let used = (1.0 - f as f32 / t.max(1) as f32).clamp(0.0, 1.0);
+                            let track = egui::Rect::from_min_max(
+                                egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 4.0),
+                                egui::pos2(r.rect.right() - 8.0, r.rect.bottom() - 2.0),
+                            );
+                            let mut fill = track;
+                            fill.set_width(track.width() * used);
+                            ui.painter().rect_filled(track, 1.0, theme::surface_3());
+                            let color = if used > 0.9 { theme::danger() } else { theme::accent() };
+                            ui.painter().rect_filled(fill, 1.0, color);
                             r = r.on_hover_text(format!("Свободно {} из {}", format_size(f), format_size(t)));
                         }
                         if r.clicked() {
@@ -577,6 +792,20 @@ impl StrelaApp {
                         if icon_button(ui, ic::KEYBOARD, "Горячие клавиши (F1)").clicked() {
                             self.run(ui.ctx(), Cmd::Shortcuts);
                         }
+                        let (icon, tip) = match self.theme_mode {
+                            ThemeMode::Dark => (ic::MOON, "Тема: тёмная (F9)"),
+                            ThemeMode::Light => (ic::SUN, "Тема: светлая (F9)"),
+                            ThemeMode::System => (ic::CIRCLE_HALF, "Тема: как в Windows (F9)"),
+                        };
+                        if icon_button(ui, icon, tip).clicked() {
+                            self.run(ui.ctx(), Cmd::Theme);
+                        }
+                        if icon_button(ui, ic::SIDEBAR_SIMPLE, "Быстрый просмотр (Ctrl+Q)").clicked() {
+                            self.run(ui.ctx(), Cmd::QuickView);
+                        }
+                        if icon_button(ui, ic::BINOCULARS, "Поиск файлов (Alt+F7)").clicked() {
+                            self.run(ui.ctx(), Cmd::Search);
+                        }
                         ui.add_space(6.0);
                         // Кнопка-поиск палитры в стиле VS Code.
                         let w = (ui.available_width() * 0.6).clamp(180.0, 420.0);
@@ -585,8 +814,8 @@ impl StrelaApp {
                         ui.painter().rect(
                             rect,
                             8.0,
-                            if hovered { theme::SURFACE_2 } else { theme::SURFACE },
-                            Stroke::new(1.0, theme::BORDER),
+                            if hovered { theme::surface_2() } else { theme::surface() },
+                            Stroke::new(1.0, theme::border()),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().text(
@@ -594,14 +823,14 @@ impl StrelaApp {
                             Align2::LEFT_CENTER,
                             ic::MAGNIFYING_GLASS,
                             FontId::new(14.0, theme::icons()),
-                            theme::TEXT_DIM,
+                            theme::text_dim(),
                         );
                         ui.painter().text(
                             rect.left_center() + egui::vec2(34.0, 0.0),
                             Align2::LEFT_CENTER,
                             "Команды и переходы…",
                             FontId::proportional(13.0),
-                            theme::TEXT_DIM,
+                            theme::text_dim(),
                         );
                         kbd(
                             ui,
@@ -625,7 +854,7 @@ impl StrelaApp {
         }
         let mut act = None;
         egui::Panel::top("favs")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
                 right: 14,
                 top: 0,
@@ -638,36 +867,36 @@ impl StrelaApp {
                     let star = RichText::new(ic::STAR)
                         .family(theme::fill_family())
                         .size(13.0)
-                        .color(theme::MARK);
+                        .color(theme::mark());
                     ui.label(star)
                         .on_hover_text("Избранное: Ctrl+B — добавить текущую папку, Ctrl+1…9 — перейти");
                     if self.favorites.is_empty() {
                         ui.label(
                             RichText::new("Избранное пусто · Ctrl+B или ☆ в строке пути добавляет папку")
                                 .size(12.0)
-                                .color(theme::TEXT_FAINT),
+                                .color(theme::text_faint()),
                         );
                         return;
                     }
                     let a = self.active;
                     let n = self.favorites.len();
                     for (k, p) in self.favorites.iter().enumerate() {
-                        let exists = p.is_dir();
+                        let exists = self.volumes.favorite_alive(p);
                         let current = self.panels[a].path == *p;
                         let tc = if !exists {
-                            theme::TEXT_FAINT
+                            theme::text_faint()
                         } else if current {
-                            theme::TEXT
+                            theme::text()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         };
-                        let icon_c = if exists { theme::FOLDER } else { theme::TEXT_FAINT };
+                        let icon_c = if exists { theme::folder() } else { theme::text_faint() };
                         let text = theme::icon_job(ic::FOLDER_SIMPLE, &folder_name(p), 12.5, icon_c, tc);
                         let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 24.0));
                         b = if current {
-                            b.fill(theme::SURFACE_3)
+                            b.fill(theme::surface_3())
                         } else {
-                            b.fill(theme::SURFACE)
+                            b.fill(theme::surface())
                         };
                         let mut tip = p.display().to_string();
                         if k < 9 {
@@ -689,8 +918,8 @@ impl StrelaApp {
                                     ic::SQUARE_SPLIT_HORIZONTAL,
                                     "Открыть в другой панели",
                                     13.0,
-                                    theme::TEXT_DIM,
-                                    theme::TEXT,
+                                    theme::text_dim(),
+                                    theme::text(),
                                 ))
                                 .clicked()
                             {
@@ -703,8 +932,8 @@ impl StrelaApp {
                                         ic::ARROW_LEFT,
                                         "Сдвинуть влево",
                                         13.0,
-                                        theme::TEXT_DIM,
-                                        theme::TEXT,
+                                        theme::text_dim(),
+                                        theme::text(),
                                     ))
                                     .clicked()
                             {
@@ -717,8 +946,8 @@ impl StrelaApp {
                                         ic::ARROW_RIGHT,
                                         "Сдвинуть вправо",
                                         13.0,
-                                        theme::TEXT_DIM,
-                                        theme::TEXT,
+                                        theme::text_dim(),
+                                        theme::text(),
                                     ))
                                     .clicked()
                             {
@@ -731,8 +960,8 @@ impl StrelaApp {
                                     ic::X,
                                     "Убрать из избранного",
                                     13.0,
-                                    theme::TEXT_DIM,
-                                    theme::DANGER,
+                                    theme::text_dim(),
+                                    theme::danger(),
                                 ))
                                 .clicked()
                             {
@@ -766,7 +995,7 @@ impl StrelaApp {
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
         egui::Panel::bottom("fkeys")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
                 top: 4,
@@ -778,10 +1007,13 @@ impl StrelaApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (key, cmd, label) in [
                         ("F2", Cmd::Rename, "Имя"),
+                        ("F3", Cmd::QuickView, "Просмотр"),
                         ("F5", Cmd::Copy, "Копировать"),
                         ("F6", Cmd::Move, "Переместить"),
                         ("F7", Cmd::MkDir, "Папка"),
                         ("F8", Cmd::Trash, "В корзину"),
+                        ("Space", Cmd::MarkMeasure, "Размер папки"),
+                        ("Alt+F7", Cmd::Search, "Поиск"),
                         ("Ctrl+F", Cmd::Filter, "Фильтр"),
                         ("Ctrl+P", Cmd::Palette, "Команды"),
                     ] {
@@ -792,7 +1024,7 @@ impl StrelaApp {
                                 0.0,
                                 egui::TextFormat {
                                     font_id: FontId::new(12.0, theme::semibold()),
-                                    color: theme::ACCENT,
+                                    color: theme::accent(),
                                     ..Default::default()
                                 },
                             );
@@ -801,14 +1033,14 @@ impl StrelaApp {
                                 7.0,
                                 egui::TextFormat {
                                     font_id: FontId::proportional(12.5),
-                                    color: theme::TEXT_DIM,
+                                    color: theme::text_dim(),
                                     ..Default::default()
                                 },
                             );
                             j
                         };
                         let b = egui::Button::new(job)
-                            .fill(theme::SURFACE)
+                            .fill(theme::surface())
                             .min_size(egui::vec2(0.0, 26.0));
                         if ui.add(b).on_hover_text(info(cmd).title).clicked() {
                             self.run(ui.ctx(), cmd);
@@ -825,7 +1057,7 @@ impl StrelaApp {
         let mut cancel = None;
         let mut dismiss = None;
         egui::Panel::bottom("jobs")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
                 top: 2,
@@ -836,8 +1068,8 @@ impl StrelaApp {
                 for job in self.jobs.jobs() {
                     let p = job.progress();
                     egui::Frame::new()
-                        .fill(theme::SURFACE)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .fill(theme::surface())
+                        .stroke(Stroke::new(1.0, theme::border()))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .outer_margin(egui::Margin {
@@ -850,17 +1082,17 @@ impl StrelaApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let (icon, color) = match &p.state {
-                                    JobState::Done if p.errors.is_empty() => (ic::CHECK_CIRCLE, theme::SUCCESS),
-                                    JobState::Done | JobState::Failed(_) => (ic::WARNING, theme::DANGER),
-                                    JobState::Cancelled => (ic::X_CIRCLE, theme::TEXT_DIM),
+                                    JobState::Done if p.errors.is_empty() => (ic::CHECK_CIRCLE, theme::success()),
+                                    JobState::Done | JobState::Failed(_) => (ic::WARNING, theme::danger()),
+                                    JobState::Cancelled => (ic::X_CIRCLE, theme::text_dim()),
                                     _ => match job.kind {
-                                        JobKind::Copy => (ic::COPY, theme::ACCENT),
-                                        JobKind::Move => (ic::ARROWS_LEFT_RIGHT, theme::ACCENT),
-                                        _ => (ic::TRASH, theme::ACCENT),
+                                        JobKind::Copy => (ic::COPY, theme::accent()),
+                                        JobKind::Move => (ic::ARROWS_LEFT_RIGHT, theme::accent()),
+                                        _ => (ic::TRASH, theme::accent()),
                                     },
                                 };
                                 ui.label(theme::icon(icon).size(16.0).color(color));
-                                let mut title = RichText::new(&job.title).color(theme::TEXT);
+                                let mut title = RichText::new(&job.title).color(theme::text());
                                 if !p.state.is_finished() {
                                     title = title.family(theme::semibold());
                                 }
@@ -876,15 +1108,20 @@ impl StrelaApp {
                                     let status = match &p.state {
                                         JobState::Scanning => "Подсчёт…".to_string(),
                                         JobState::Running => {
-                                            let secs = job.started.elapsed().as_secs_f64().max(0.1);
-                                            let speed = p.done_bytes as f64 / secs;
                                             if p.total_bytes > 0 {
-                                                format!(
-                                                    "{} из {} · {}/с",
+                                                let mut t = format!(
+                                                    "{:.0}% · {} из {}",
+                                                    p.fraction() * 100.0,
                                                     format_size(p.done_bytes),
                                                     format_size(p.total_bytes),
-                                                    format_size(speed as u64)
-                                                )
+                                                );
+                                                if let Some(speed) = p.speed() {
+                                                    t.push_str(&format!(" · {}/с", format_size(speed as u64)));
+                                                }
+                                                if let Some(eta) = p.eta() {
+                                                    t.push_str(&format!(" · осталось {}", format_eta(eta)));
+                                                }
+                                                t
                                             } else {
                                                 format!("{} из {}", p.done_items, p.total_items)
                                             }
@@ -896,7 +1133,7 @@ impl StrelaApp {
                                         JobState::Cancelled => "Отменено".into(),
                                         JobState::Failed(e) => format!("Ошибка: {e}"),
                                     };
-                                    let r = ui.label(RichText::new(status).size(12.0).color(theme::TEXT_DIM));
+                                    let r = ui.label(RichText::new(status).size(12.0).color(theme::text_dim()));
                                     if !p.errors.is_empty() {
                                         let list = p.errors.iter().take(15).cloned().collect::<Vec<_>>().join("\n");
                                         r.on_hover_text(list);
@@ -907,13 +1144,15 @@ impl StrelaApp {
                                 ui.add_space(4.0);
                                 let bar = egui::ProgressBar::new(p.fraction())
                                     .desired_height(6.0)
-                                    .fill(theme::ACCENT)
+                                    .fill(theme::accent())
                                     .corner_radius(CornerRadius::same(3));
                                 ui.add(bar);
                                 if !p.current.is_empty() {
                                     ui.add(
-                                        egui::Label::new(RichText::new(&p.current).size(11.5).color(theme::TEXT_FAINT))
-                                            .truncate(),
+                                        egui::Label::new(
+                                            RichText::new(&p.current).size(11.5).color(theme::text_faint()),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             }
@@ -929,7 +1168,8 @@ impl StrelaApp {
     }
 
     fn panels_ui(&mut self, ui: &mut Ui) {
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        let frame = egui::Frame::new().fill(theme::bg());
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let rect = ui.available_rect_before_wrap().shrink2(egui::vec2(12.0, 4.0));
             let gap = 10.0;
             let total = (rect.width() - gap).max(2.0);
@@ -958,18 +1198,32 @@ impl StrelaApp {
             }
             let w0 = total * self.split;
             let widths = [w0, total - w0];
+            let dragging = self.drag.is_some();
             let mut actions = Vec::new();
+            let mut visible = Vec::new();
             for (k, &w) in widths.iter().enumerate() {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
-                let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
+                let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
+                if self.quick_view && k != self.active {
+                    let entry = self.panels[self.active].cursor_entry().cloned();
+                    self.preview.show(ui, r, entry.as_ref());
+                    continue;
+                }
+                if self.panels.sides[k].tabs.len() > 1 {
+                    let strip = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), TAB_H));
+                    self.tab_strip(ui, k, strip);
+                    r.min.y += TAB_H + 4.0;
+                }
                 let active = self.active == k && self.palette.is_none() && self.dialog.is_none();
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
+                self.panels[k].dnd_active = dragging;
                 let acts = self.panels[k].show_in_rect(ui, r, k, active);
+                visible.push(k);
                 actions.push((k, acts));
             }
             // Ручка разделителя поверх промежутка.
             let c = handle.center();
-            let color = if hot { theme::ACCENT } else { theme::BORDER };
+            let color = if hot { theme::accent() } else { theme::border() };
             let len = if hot { 48.0 } else { 28.0 };
             ui.painter().line_segment(
                 [c - egui::vec2(0.0, len / 2.0), c + egui::vec2(0.0, len / 2.0)],
@@ -988,10 +1242,208 @@ impl StrelaApp {
                             let shift = ui.input(|i| i.modifiers.shift);
                             self.shell_request = Some((k, background, shift));
                         }
+                        PanelAction::DragStart => {
+                            let sources = self.panels[k].targets();
+                            if !sources.is_empty() {
+                                self.drag = Some(Drag { sources });
+                            }
+                        }
+                        PanelAction::OpenInTab(p) => {
+                            self.active = k;
+                            self.new_tab(ui.ctx(), k, p);
+                        }
                     }
                 }
             }
+            self.drag_ui(ui.ctx(), &visible);
         });
+    }
+
+    /// Полоса вкладок стороны `k` (показывается, когда вкладок больше одной).
+    fn tab_strip(&mut self, ui: &mut Ui, k: usize, rect: egui::Rect) {
+        enum Act {
+            Switch(usize),
+            Close(usize),
+            New,
+        }
+        let mut act = None;
+        let side = &self.panels.sides[k];
+        let n = side.tabs.len();
+        let plus = 30.0;
+        let w = ((rect.width() - plus) / n as f32).min(190.0);
+        let font = FontId::proportional(12.5);
+        for (i, tab) in side.tabs.iter().enumerate() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + i as f32 * w, rect.top()),
+                egui::vec2(w - 4.0, rect.height()),
+            );
+            let resp = ui.interact(r, egui::Id::unique(("tab", k, i)), egui::Sense::click());
+            let close = egui::Rect::from_center_size(r.right_center() - egui::vec2(14.0, 0.0), egui::vec2(18.0, 18.0));
+            let close_resp = ui.interact(close, egui::Id::unique(("tab-close", k, i)), egui::Sense::click());
+            let current = i == side.cur;
+            let hovered = resp.hovered() || close_resp.hovered();
+            if current {
+                ui.painter().rect(
+                    r,
+                    8.0,
+                    theme::surface(),
+                    Stroke::new(1.0, theme::border()),
+                    egui::StrokeKind::Inside,
+                );
+                let y = r.bottom() - 1.5;
+                let color = if k == self.active {
+                    theme::accent()
+                } else {
+                    theme::text_faint()
+                };
+                ui.painter().line_segment(
+                    [egui::pos2(r.left() + 10.0, y), egui::pos2(r.right() - 10.0, y)],
+                    Stroke::new(2.0, color),
+                );
+            } else if hovered {
+                ui.painter().rect_filled(r, 8.0, theme::surface_2());
+            }
+            let color = if current { theme::text() } else { theme::text_dim() };
+            let g = crate::panel::truncated(ui, &folder_name(&tab.path), font.clone(), color, r.width() - 40.0);
+            ui.painter()
+                .galley(egui::pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, color);
+            if hovered || current {
+                if close_resp.hovered() {
+                    ui.painter().rect_filled(close, 5.0, theme::surface_3());
+                }
+                ui.painter().text(
+                    close.center(),
+                    Align2::CENTER_CENTER,
+                    ic::X,
+                    FontId::new(11.0, theme::icons()),
+                    theme::text_dim(),
+                );
+            }
+            if close_resp.clicked() || resp.middle_clicked() {
+                act = Some(Act::Close(i));
+            } else if resp.clicked() {
+                act = Some(Act::Switch(i));
+            }
+            resp.on_hover_text(format!("{}\nСредняя кнопка или Ctrl+W — закрыть", tab.path.display()));
+        }
+        let r = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + n as f32 * w, rect.top()),
+            egui::vec2(plus - 4.0, rect.height()),
+        );
+        let resp = ui.interact(r, egui::Id::unique(("tab-new", k)), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 8.0, theme::surface_2());
+        }
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            ic::PLUS,
+            FontId::new(13.0, theme::icons()),
+            theme::text_dim(),
+        );
+        if resp.on_hover_text("Новая вкладка (Ctrl+T)").clicked() {
+            act = Some(Act::New);
+        }
+        match act {
+            Some(Act::Switch(i)) => {
+                self.panels.sides[k].cur = i;
+                self.active = k;
+            }
+            Some(Act::Close(i)) => self.close_tab(k, i),
+            Some(Act::New) => {
+                self.active = k;
+                self.run(ui.ctx(), Cmd::NewTab);
+            }
+            None => {}
+        }
+    }
+
+    /// Перетаскивание: подсказка у указателя, а при отпускании — диалог копирования/перемещения.
+    fn drag_ui(&mut self, ctx: &egui::Context, visible: &[usize]) {
+        let Some(drag) = &self.drag else { return };
+        let (pos, down, esc, shift) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.key_pressed(Key::Escape),
+                i.modifiers.shift,
+            )
+        });
+        if esc {
+            self.drag = None;
+            return;
+        }
+        let slots: Vec<DropSlot> = visible
+            .iter()
+            .map(|&k| {
+                let p = &self.panels[k];
+                (p.rect, p.drop_hover.clone(), p.path.clone())
+            })
+            .collect();
+        let target = pos.and_then(|p| drop_target(p, &slots, &drag.sources));
+        if down {
+            let what = describe_sources(&drag.sources);
+            let (icon, text) = match &target {
+                Some(d) => {
+                    ctx.set_cursor_icon(if shift {
+                        egui::CursorIcon::Move
+                    } else {
+                        egui::CursorIcon::Copy
+                    });
+                    let verb = if shift {
+                        "Переместить"
+                    } else {
+                        "Копировать"
+                    };
+                    let icon = if shift { ic::ARROWS_LEFT_RIGHT } else { ic::COPY };
+                    (icon, format!("{verb} {what} в «{}»", folder_name(d)))
+                }
+                None => {
+                    ctx.set_cursor_icon(egui::CursorIcon::NoDrop);
+                    (
+                        ic::HAND_GRABBING,
+                        format!("{what} — перетащите на папку или в другую панель"),
+                    )
+                }
+            };
+            if let Some(pos) = pos {
+                egui::Area::new(egui::Id::unique("drag-chip"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pos + egui::vec2(14.0, 18.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(theme::surface_3())
+                            .stroke(Stroke::new(1.0, theme::accent()))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .shadow(ctx.global_style().visuals.popup_shadow)
+                            .show(ui, |ui| {
+                                ui.label(theme::icon_job(icon, &text, 12.5, theme::accent(), theme::text()));
+                                if target.is_some() && !shift {
+                                    ui.label(
+                                        RichText::new("Shift — переместить · Esc — отмена")
+                                            .size(11.0)
+                                            .color(theme::text_faint()),
+                                    );
+                                }
+                            });
+                    });
+            }
+            return;
+        }
+        // Кнопку отпустили.
+        let Some(drag) = self.drag.take() else { return };
+        if let Some(dest) = target {
+            self.open_dialog(Dialog::Transfer {
+                kind: if shift { JobKind::Move } else { JobKind::Copy },
+                sources: drag.sources,
+                dest: dest.display().to_string(),
+                conflict: Conflict::Rename,
+                conflicts: 0,
+                checked_dest: String::new(),
+            });
+        }
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -1008,17 +1460,20 @@ impl StrelaApp {
             .show(ctx, |ui| {
                 for t in &self.toasts {
                     egui::Frame::new()
-                        .fill(theme::SURFACE_3)
-                        .stroke(Stroke::new(1.0, if t.error { theme::DANGER } else { theme::BORDER }))
+                        .fill(theme::surface_3())
+                        .stroke(Stroke::new(
+                            1.0,
+                            if t.error { theme::danger() } else { theme::border() },
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(14, 8))
                         .shadow(ctx.global_style().visuals.popup_shadow)
                         .show(ui, |ui| {
                             let icon = if t.error { ic::WARNING } else { ic::INFO };
-                            let c = if t.error { theme::DANGER } else { theme::ACCENT };
+                            let c = if t.error { theme::danger() } else { theme::accent() };
                             ui.horizontal(|ui| {
                                 ui.label(theme::icon(icon).color(c));
-                                ui.label(RichText::new(&t.text).color(theme::TEXT));
+                                ui.label(RichText::new(&t.text).color(theme::text()));
                             });
                         });
                     ui.add_space(6.0);
@@ -1050,7 +1505,7 @@ impl StrelaApp {
                 items.push((s, PItem::Cmd(c.cmd), c.title.to_string(), c.icon, c.keys.to_string()));
             }
         }
-        for d in list_drives_cached_ctxless() {
+        for d in self.volumes.drives() {
             let title = format!("Диск {}", d.label);
             if let Some(s) = commands::fuzzy_score(q, &format!("{title} drive go перейти")) {
                 let extra = match (d.free, d.total) {
@@ -1121,8 +1576,8 @@ impl StrelaApp {
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .fill(theme::surface())
+                    .stroke(Stroke::new(1.0, theme::border()))
                     .corner_radius(CornerRadius::same(12))
                     .shadow(ctx.global_style().visuals.window_shadow)
                     .inner_margin(egui::Margin::same(8))
@@ -1130,7 +1585,7 @@ impl StrelaApp {
                         ui.set_width(width);
                         ui.horizontal(|ui| {
                             ui.add_space(6.0);
-                            ui.label(theme::icon(ic::MAGNIFYING_GLASS).size(16.0).color(theme::TEXT_DIM));
+                            ui.label(theme::icon(ic::MAGNIFYING_GLASS).size(16.0).color(theme::text_dim()));
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut query)
                                     .id(egui::Id::unique("palette-input"))
@@ -1177,7 +1632,7 @@ impl StrelaApp {
 
                         if items.is_empty() {
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Ничего не найдено").color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Ничего не найдено").color(theme::text_dim()));
                             ui.add_space(8.0);
                         }
                         egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
@@ -1186,14 +1641,14 @@ impl StrelaApp {
                                     .allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
                                 let sel = k == selected;
                                 if sel {
-                                    ui.painter().rect_filled(rect, 7.0, Color32::from_rgb(0x24, 0x3B, 0x66));
+                                    ui.painter().rect_filled(rect, 7.0, theme::cursor_bg());
                                     if down || up {
                                         ui.scroll_to_rect(rect, None);
                                     }
                                 } else if resp.hovered() {
-                                    ui.painter().rect_filled(rect, 7.0, theme::SURFACE_2);
+                                    ui.painter().rect_filled(rect, 7.0, theme::surface_2());
                                 }
-                                let icolor = if sel { theme::ACCENT } else { theme::TEXT_DIM };
+                                let icolor = if sel { theme::accent() } else { theme::text_dim() };
                                 ui.painter().text(
                                     rect.left_center() + egui::vec2(16.0, 0.0),
                                     Align2::CENTER_CENTER,
@@ -1206,7 +1661,7 @@ impl StrelaApp {
                                     Align2::LEFT_CENTER,
                                     title,
                                     FontId::proportional(13.5),
-                                    theme::TEXT,
+                                    theme::text(),
                                 );
                                 if !keys.is_empty() {
                                     if matches!(item, PItem::Cmd(_)) {
@@ -1222,7 +1677,7 @@ impl StrelaApp {
                                             Align2::RIGHT_CENTER,
                                             keys,
                                             FontId::proportional(12.0),
-                                            theme::TEXT_FAINT,
+                                            theme::text_faint(),
                                         );
                                     }
                                 }
@@ -1266,15 +1721,19 @@ impl StrelaApp {
             .backdrop_color(Color32::from_black_alpha(110))
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .fill(theme::surface())
+                    .stroke(Stroke::new(1.0, theme::border()))
                     .corner_radius(CornerRadius::same(12))
                     .shadow(ctx.global_style().visuals.window_shadow)
                     .inner_margin(egui::Margin::same(20)),
             );
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(if matches!(dialog, Dialog::Search { .. }) {
+                680.0
+            } else {
+                460.0
+            });
             ui.spacing_mut().item_spacing.y = 10.0;
             match &mut dialog {
                 Dialog::Transfer {
@@ -1290,9 +1749,9 @@ impl StrelaApp {
                     } else {
                         (ic::ARROWS_LEFT_RIGHT, "Перемещение")
                     };
-                    heading(ui, icon, title, theme::ACCENT);
-                    ui.label(RichText::new(describe_sources(sources)).color(theme::TEXT_DIM));
-                    ui.label(RichText::new("Куда").size(12.0).color(theme::TEXT_DIM));
+                    heading(ui, icon, title, theme::accent());
+                    ui.label(RichText::new(describe_sources(sources)).color(theme::text_dim()));
+                    ui.label(RichText::new("Куда").size(12.0).color(theme::text_dim()));
                     let r = ui.add(
                         egui::TextEdit::singleline(dest)
                             .id(egui::Id::unique("dlg-dest"))
@@ -1314,8 +1773,8 @@ impl StrelaApp {
                             ic::WARNING,
                             &format!("Уже существует: {conflicts}. Что делать?"),
                             13.5,
-                            theme::MARK,
-                            theme::MARK,
+                            theme::mark(),
+                            theme::mark(),
                         ));
                         ui.horizontal(|ui| {
                             ui.selectable_value(conflict, Conflict::Rename, "Сохранить оба");
@@ -1332,15 +1791,16 @@ impl StrelaApp {
                 }
                 Dialog::Remove { sources, permanent } => {
                     if *permanent {
-                        heading(ui, ic::WARNING, "Удалить навсегда?", theme::DANGER);
-                        ui.label(RichText::new(describe_sources(sources)).color(theme::TEXT));
+                        heading(ui, ic::WARNING, "Удалить навсегда?", theme::danger());
+                        ui.label(RichText::new(describe_sources(sources)).color(theme::text()));
                         ui.label(
-                            RichText::new("Файлы будут удалены без корзины. Это нельзя отменить.").color(theme::DANGER),
+                            RichText::new("Файлы будут удалены без корзины. Это нельзя отменить.")
+                                .color(theme::danger()),
                         );
                     } else {
-                        heading(ui, ic::TRASH, "Удалить в корзину?", theme::ACCENT);
-                        ui.label(RichText::new(describe_sources(sources)).color(theme::TEXT));
-                        ui.label(RichText::new("Восстановить можно из Корзины Windows.").color(theme::TEXT_DIM));
+                        heading(ui, ic::TRASH, "Удалить в корзину?", theme::accent());
+                        ui.label(RichText::new(describe_sources(sources)).color(theme::text()));
+                        ui.label(RichText::new("Восстановить можно из Корзины Windows.").color(theme::text_dim()));
                     }
                     let label = if *permanent {
                         "Удалить навсегда"
@@ -1353,7 +1813,7 @@ impl StrelaApp {
                     }
                 }
                 Dialog::Rename { path, name } => {
-                    heading(ui, ic::PENCIL_SIMPLE, "Переименовать", theme::ACCENT);
+                    heading(ui, ic::PENCIL_SIMPLE, "Переименовать", theme::accent());
                     let id = egui::Id::unique("dlg-rename");
                     let r = ui.add(egui::TextEdit::singleline(name).id(id).desired_width(f32::INFINITY));
                     if fresh {
@@ -1377,7 +1837,7 @@ impl StrelaApp {
                     buttons(ui, "Переименовать", false, &mut confirm, &mut keep);
                 }
                 Dialog::MkDir { name, .. } => {
-                    heading(ui, ic::FOLDER_PLUS, "Новая папка", theme::FOLDER);
+                    heading(ui, ic::FOLDER_PLUS, "Новая папка", theme::folder());
                     let r = ui.add(
                         egui::TextEdit::singleline(name)
                             .id(egui::Id::unique("dlg-mkdir"))
@@ -1389,8 +1849,161 @@ impl StrelaApp {
                     }
                     buttons(ui, "Создать", false, &mut confirm, &mut keep);
                 }
+                Dialog::NewFile { name, .. } => {
+                    heading(ui, ic::FILE_PLUS, "Новый файл", theme::accent());
+                    let r = ui.add(
+                        egui::TextEdit::singleline(name)
+                            .id(egui::Id::unique("dlg-newfile"))
+                            .hint_text("Имя файла, например заметки.txt")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if fresh {
+                        r.request_focus();
+                    }
+                    buttons(ui, "Создать", false, &mut confirm, &mut keep);
+                }
+                Dialog::Search {
+                    root,
+                    query,
+                    started,
+                    search,
+                    selected,
+                } => {
+                    heading(ui, ic::BINOCULARS, "Поиск файлов", theme::accent());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("В папке {} и всех вложенных", root.display()))
+                                .size(12.0)
+                                .color(theme::text_dim()),
+                        )
+                        .truncate(),
+                    );
+                    let r = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id(egui::Id::unique("dlg-search"))
+                            .hint_text("Часть имени или маска: отчёт, *.jpg, фото_20??")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if fresh {
+                        r.request_focus();
+                    }
+                    let running = search.as_mut().is_some_and(Search::poll);
+                    let count = search.as_ref().map_or(0, |s| s.results.len());
+                    let (up, down) = ui.input_mut(|i| {
+                        (
+                            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                        )
+                    });
+                    if down && count > 0 {
+                        *selected = (*selected + 1).min(count - 1);
+                    }
+                    if up {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    ui.horizontal(|ui| {
+                        if running {
+                            ui.add(egui::Spinner::new().size(13.0));
+                        }
+                        let status = match search {
+                            None => "Enter — искать".to_string(),
+                            Some(_) if count >= strela_core::search::MAX_RESULTS => {
+                                format!("Показаны первые {count} — уточните запрос")
+                            }
+                            Some(_) if running => format!("Найдено {count}, ищу дальше…"),
+                            Some(_) if count == 0 => format!("По запросу «{started}» ничего не найдено"),
+                            Some(_) => format!("Найдено {count} · ↑↓ — выбрать, Enter — перейти"),
+                        };
+                        ui.label(RichText::new(status).size(12.0).color(theme::text_dim()));
+                    });
+                    let mut go = false;
+                    if let Some(s) = search {
+                        let row_h = 26.0;
+                        egui::ScrollArea::vertical()
+                            .max_height(340.0)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, row_h, count, |ui, range| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for k in range {
+                                    let f = &s.results[k];
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    if k == *selected {
+                                        ui.painter().rect_filled(rect, 6.0, theme::cursor_bg());
+                                        if up || down {
+                                            ui.scroll_to_rect(rect, None);
+                                        }
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(rect, 6.0, theme::surface_2());
+                                    }
+                                    let name = folder_name(&f.path);
+                                    let (icon, color) = if f.is_dir {
+                                        (ic::FOLDER, theme::folder())
+                                    } else {
+                                        let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase());
+                                        theme::file_icon(ext.as_deref().unwrap_or(""))
+                                    };
+                                    ui.painter().text(
+                                        rect.left_center() + egui::vec2(14.0, 0.0),
+                                        Align2::CENTER_CENTER,
+                                        icon,
+                                        FontId::new(15.0, theme::icons()),
+                                        color,
+                                    );
+                                    let half = rect.width() / 2.0;
+                                    let g = crate::panel::truncated(
+                                        ui,
+                                        &name,
+                                        FontId::proportional(13.0),
+                                        theme::text(),
+                                        half - 36.0,
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0),
+                                        g,
+                                        theme::text(),
+                                    );
+                                    // Где лежит — относительно папки поиска.
+                                    let place = f
+                                        .path
+                                        .parent()
+                                        .and_then(|d| d.strip_prefix(&*root).ok())
+                                        .map(|d| d.display().to_string())
+                                        .unwrap_or_default();
+                                    let g = crate::panel::truncated(
+                                        ui,
+                                        &place,
+                                        FontId::proportional(12.0),
+                                        theme::text_faint(),
+                                        half - 16.0,
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(rect.left() + half + 6.0, rect.center().y - g.size().y / 2.0),
+                                        g,
+                                        theme::text_faint(),
+                                    );
+                                    if resp.clicked() {
+                                        *selected = k;
+                                    }
+                                    if resp.double_clicked() {
+                                        *selected = k;
+                                        go = true;
+                                    }
+                                }
+                            });
+                    }
+                    let ok = if *started == query.trim() && count > 0 {
+                        "Перейти"
+                    } else {
+                        "Искать"
+                    };
+                    buttons(ui, ok, false, &mut confirm, &mut keep);
+                    confirm |= go;
+                }
                 Dialog::Shortcuts => {
-                    heading(ui, ic::KEYBOARD, "Горячие клавиши", theme::ACCENT);
+                    heading(ui, ic::KEYBOARD, "Горячие клавиши", theme::accent());
                     egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                         egui::Grid::new("keys")
                             .num_columns(2)
@@ -1399,7 +2012,13 @@ impl StrelaApp {
                                 let nav = [
                                     ("↑ ↓ PgUp PgDn Home End", "Перемещение по списку"),
                                     ("Enter / двойной щелчок", "Открыть"),
-                                    ("Space / Insert", "Отметить файл"),
+                                    ("Insert", "Отметить файл и перейти к следующему"),
+                                    (
+                                        "Перетаскивание мышью",
+                                        "Копировать в папку или другую панель (с Shift — переместить)",
+                                    ),
+                                    ("Средняя кнопка по папке", "Открыть в новой вкладке"),
+                                    ("Боковые кнопки мыши", "Назад / вперёд"),
                                     ("Shift+стрелки / Shift+щелчок", "Отметить диапазон"),
                                     ("Ctrl+щелчок", "Отметить один"),
                                     ("Буквы", "Быстрый переход по имени"),
@@ -1407,12 +2026,12 @@ impl StrelaApp {
                                 ];
                                 for (k, t) in nav {
                                     kbd_label(ui, k);
-                                    ui.label(RichText::new(t).color(theme::TEXT));
+                                    ui.label(RichText::new(t).color(theme::text()));
                                     ui.end_row();
                                 }
                                 for c in COMMANDS {
                                     kbd_label(ui, c.keys);
-                                    ui.label(theme::icon_job(c.icon, c.title, 13.5, theme::TEXT_DIM, theme::TEXT));
+                                    ui.label(theme::icon_job(c.icon, c.title, 13.5, theme::text_dim(), theme::text()));
                                     ui.end_row();
                                 }
                             });
@@ -1434,7 +2053,7 @@ impl StrelaApp {
         }
 
         if confirm {
-            keep = !self.apply_dialog(ctx, &dialog);
+            keep = !self.apply_dialog(ctx, &mut dialog);
         }
         if keep {
             self.dialog = Some(dialog);
@@ -1442,7 +2061,7 @@ impl StrelaApp {
     }
 
     /// Возвращает true, если диалог можно закрыть.
-    fn apply_dialog(&mut self, ctx: &egui::Context, dialog: &Dialog) -> bool {
+    fn apply_dialog(&mut self, ctx: &egui::Context, dialog: &mut Dialog) -> bool {
         let a = self.active;
         match dialog {
             Dialog::Transfer {
@@ -1522,6 +2141,56 @@ impl StrelaApp {
                     }
                 }
             }
+            Dialog::NewFile { dir, name } => {
+                let name = name.trim();
+                if name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+                    self.toast(ctx, "Недопустимое имя", true);
+                    return false;
+                }
+                // create_new не перезапишет существующий файл.
+                match std::fs::File::create_new(dir.join(name)) {
+                    Ok(_) => {
+                        self.panels[a].select_name(name);
+                        self.panels[a].reload(ctx);
+                        true
+                    }
+                    Err(e) => {
+                        self.toast(ctx, format!("Не удалось создать файл: {e}"), true);
+                        false
+                    }
+                }
+            }
+            Dialog::Search {
+                root,
+                query,
+                started,
+                search,
+                selected,
+            } => {
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    return false;
+                }
+                // Новый запрос — ищем; тот же — переходим к выбранному результату.
+                if q != *started {
+                    *started = q.clone();
+                    *selected = 0;
+                    let repaint = ctx.clone();
+                    *search = Some(Search::start(root.clone(), &q, self.show_hidden, move || {
+                        repaint.request_repaint()
+                    }));
+                    return false;
+                }
+                let Some(found) = search.as_ref().and_then(|s| s.results.get(*selected)) else {
+                    return false;
+                };
+                let (Some(parent), Some(name)) = (found.path.parent(), found.path.file_name()) else {
+                    return false;
+                };
+                let name = name.to_string_lossy().into_owned();
+                self.panels[a].navigate(ctx, parent.to_path_buf(), Some(name));
+                true
+            }
             Dialog::Shortcuts => true,
         }
     }
@@ -1529,14 +2198,14 @@ impl StrelaApp {
 
 impl eframe::App for StrelaApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for p in &mut self.panels {
+        for p in self.panels.all_mut() {
             p.poll();
         }
         // Задача завершилась — перечитать панели.
         let gen = self.jobs.finished_generation();
         if gen != self.last_gen {
             self.last_gen = gen;
-            for p in &mut self.panels {
+            for p in self.panels.all_mut() {
                 p.reload(ctx);
             }
             let failed: Vec<String> = self
@@ -1567,7 +2236,7 @@ impl eframe::App for StrelaApp {
         if let Some(t) = self.refresh_at {
             if ctx.input(|i| i.time) >= t {
                 self.refresh_at = None;
-                for p in &mut self.panels {
+                for p in self.panels.all_mut() {
                     p.reload(ctx);
                 }
             }
@@ -1575,7 +2244,7 @@ impl eframe::App for StrelaApp {
         // Вернулись в окно — обновить содержимое.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.was_focused {
-            for p in &mut self.panels {
+            for p in self.panels.all_mut() {
                 p.reload(ctx);
             }
         }
@@ -1588,15 +2257,16 @@ impl eframe::App for StrelaApp {
             }
         }
 
-        if self.palette.is_none() && self.dialog.is_none() {
+        // В диалоге работают только Esc (через Modal) и Enter; при перетаскивании Esc его отменяет.
+        if self.palette.is_none() && self.dialog.is_none() && self.drag.is_none() {
             self.handle_keys(ctx);
-        } else if self.palette.is_none() {
-            // В диалоге работает только Esc (через Modal) и Enter.
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        theme::sync(&ctx);
+        self.volumes.refresh(&ctx, &self.favorites);
         self.top_bar(ui);
         self.favorites_bar(ui);
         self.bottom_bar(ui);
@@ -1641,6 +2311,9 @@ impl eframe::App for StrelaApp {
                 favorites: self.favorites.clone(),
                 split: self.split,
                 zoom: self.zoom,
+                left_tabs: self.panels.tab_paths(0),
+                right_tabs: self.panels.tab_paths(1),
+                theme: self.theme_mode,
             },
         );
     }
@@ -1650,7 +2323,7 @@ impl eframe::App for StrelaApp {
 
 fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(theme::icon(icon).size(16.0).color(theme::TEXT_DIM))
+        egui::Button::new(theme::icon(icon).size(16.0).color(theme::text_dim()))
             .frame(false)
             .min_size(egui::vec2(28.0, 28.0)),
     )
@@ -1659,27 +2332,28 @@ fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
 
 fn kbd(ui: &Ui, pos: egui::Pos2, text: &str, align: Align2) {
     let font = FontId::proportional(11.5);
-    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, theme::TEXT_DIM));
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, theme::text_dim()));
     let size = g.size() + egui::vec2(12.0, 6.0);
     let rect = align.anchor_size(pos, size);
     ui.painter().rect(
         rect,
         5.0,
-        theme::SURFACE_2,
-        Stroke::new(1.0, theme::BORDER),
+        theme::surface_2(),
+        Stroke::new(1.0, theme::border()),
         egui::StrokeKind::Inside,
     );
-    ui.painter().galley(rect.min + egui::vec2(6.0, 3.0), g, theme::TEXT_DIM);
+    ui.painter()
+        .galley(rect.min + egui::vec2(6.0, 3.0), g, theme::text_dim());
 }
 
 fn kbd_label(ui: &mut Ui, text: &str) {
     egui::Frame::new()
-        .fill(theme::SURFACE_2)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .fill(theme::surface_2())
+        .stroke(Stroke::new(1.0, theme::border()))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new(text).size(12.0).color(theme::text_dim()));
         });
 }
 
@@ -1690,7 +2364,7 @@ fn heading(ui: &mut Ui, icon: &str, title: &str, color: Color32) {
             RichText::new(title)
                 .family(theme::semibold())
                 .size(17.0)
-                .color(theme::TEXT),
+                .color(theme::text()),
         );
     });
 }
@@ -1701,7 +2375,7 @@ fn buttons(ui: &mut Ui, ok: &str, danger: bool, confirm: &mut bool, keep: &mut b
         let fill = if danger {
             Color32::from_rgb(0xC9, 0x3C, 0x3C)
         } else {
-            theme::ACCENT
+            theme::accent()
         };
         let b = egui::Button::new(RichText::new(ok).color(Color32::WHITE).family(theme::semibold()))
             .fill(fill)
@@ -1718,9 +2392,34 @@ fn buttons(ui: &mut Ui, ok: &str, danger: bool, confirm: &mut bool, keep: &mut b
         ui.label(
             RichText::new("Enter — подтвердить · Esc — отмена")
                 .size(11.5)
-                .color(theme::TEXT_FAINT),
+                .color(theme::text_faint()),
         );
     });
+}
+
+/// Панель как цель перетаскивания: прямоугольник, папка под указателем, папка панели.
+type DropSlot = (egui::Rect, Option<PathBuf>, PathBuf);
+
+/// Куда упадут перетаскиваемые файлы: в папку под указателем, иначе в папку панели.
+/// `None`, если указатель вне панелей или бросать туда бессмысленно.
+fn drop_target(pos: egui::Pos2, panels: &[DropSlot], sources: &[PathBuf]) -> Option<PathBuf> {
+    let (_, hover, path) = panels.iter().find(|(r, ..)| r.contains(pos))?;
+    let dest = hover.clone().unwrap_or_else(|| path.clone());
+    // В себя, внутрь себя и «туда же, где лежит» — не перетаскивание.
+    let pointless = sources
+        .iter()
+        .any(|s| dest.starts_with(s) || s.parent() == Some(dest.as_path()));
+    (!pointless).then_some(dest)
+}
+
+/// «9 с», «3 мин 05 с», «1 ч 20 мин».
+fn format_eta(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{} с", s.max(1)),
+        60..=3599 => format!("{} мин {:02} с", s / 60, s % 60),
+        _ => format!("{} ч {:02} мин", s / 3600, s % 3600 / 60),
+    }
 }
 
 fn describe_sources(sources: &[PathBuf]) -> String {
@@ -1739,31 +2438,6 @@ fn describe_sources(sources: &[PathBuf]) -> String {
         };
         format!("{n} {word}")
     }
-}
-
-/// Список дисков дорого опрашивать каждый кадр — кешируем на 3 секунды.
-fn list_drives_cached(ctx: &egui::Context) -> Vec<strela_core::Drive> {
-    let now = ctx.input(|i| i.time);
-    let id = egui::Id::unique("drives-cache-time");
-    let last: f64 = ctx.data(|d| d.get_temp(id)).unwrap_or(-100.0);
-    if now - last > 3.0 {
-        ctx.data_mut(|d| d.insert_temp(id, now));
-        DRIVES.with(|c| *c.borrow_mut() = list_drives());
-    }
-    list_drives_cached_ctxless()
-}
-
-fn list_drives_cached_ctxless() -> Vec<strela_core::Drive> {
-    DRIVES.with(|c| {
-        if c.borrow().is_empty() {
-            *c.borrow_mut() = list_drives();
-        }
-        c.borrow().clone()
-    })
-}
-
-thread_local! {
-    static DRIVES: std::cell::RefCell<Vec<strela_core::Drive>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Имя папки для подписи; у корня диска — сам путь («C:\\»).
@@ -1817,5 +2491,59 @@ fn open_terminal(dir: &Path) -> std::io::Result<()> {
             .current_dir(dir)
             .spawn()
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Rect};
+
+    fn slots() -> Vec<DropSlot> {
+        vec![
+            (
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)),
+                None,
+                PathBuf::from("/a"),
+            ),
+            (
+                Rect::from_min_max(pos2(110.0, 0.0), pos2(210.0, 100.0)),
+                Some(PathBuf::from("/b/inner")),
+                PathBuf::from("/b"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn drop_goes_to_folder_under_pointer_or_to_panel_folder() {
+        let src = [PathBuf::from("/a/file.txt")];
+        assert_eq!(
+            drop_target(pos2(150.0, 50.0), &slots(), &src),
+            Some(PathBuf::from("/b/inner"))
+        );
+        let mut s = slots();
+        s[1].1 = None;
+        assert_eq!(drop_target(pos2(150.0, 50.0), &s, &src), Some(PathBuf::from("/b")));
+    }
+
+    #[test]
+    fn drop_outside_panels_or_onto_own_folder_is_ignored() {
+        let src = [PathBuf::from("/a/file.txt")];
+        assert_eq!(drop_target(pos2(105.0, 50.0), &slots(), &src), None, "между панелями");
+        assert_eq!(drop_target(pos2(50.0, 50.0), &slots(), &src), None, "та же папка");
+    }
+
+    #[test]
+    fn eta_is_readable() {
+        let d = std::time::Duration::from_secs;
+        assert_eq!(format_eta(d(9)), "9 с");
+        assert_eq!(format_eta(d(185)), "3 мин 05 с");
+        assert_eq!(format_eta(d(4800)), "1 ч 20 мин");
+    }
+
+    #[test]
+    fn folder_cannot_be_dropped_into_itself() {
+        let src = [PathBuf::from("/b/inner")];
+        assert_eq!(drop_target(pos2(150.0, 50.0), &slots(), &src), None);
     }
 }

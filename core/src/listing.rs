@@ -50,6 +50,15 @@ fn is_hidden(_md: &fs::Metadata, name: &str) -> bool {
     name.starts_with('.')
 }
 
+/// Скрыт ли элемент каталога (для обходов, которым не нужны остальные свойства).
+pub fn entry_hidden(item: &fs::DirEntry, name: &str) -> bool {
+    if cfg!(windows) {
+        item.metadata().is_ok_and(|md| is_hidden(&md, name))
+    } else {
+        name.starts_with('.')
+    }
+}
+
 /// Читает каталог. Ошибки отдельных элементов пропускаются.
 pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut out = Vec::with_capacity(256);
