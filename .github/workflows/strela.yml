@@ -1,0 +1,114 @@
+name: Strela (Windows file manager)
+
+on:
+  push:
+    paths:
+      - 'strela/**'
+      - '.github/workflows/strela.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: strela-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      # Репозиторий в формате SHA-256: actions/checkout его не поддерживает, клонируем вручную.
+      - name: Получение кода
+        run: |
+          git clone --depth 1 --branch "$env:GITHUB_REF_NAME" "https://github.com/$env:GITHUB_REPOSITORY.git" .
+          git log -1 --oneline
+
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: strela
+
+      - name: Тесты ядра
+        working-directory: strela
+        run: |
+          cargo test -p strela-core 2>&1 | Tee-Object ../test.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path ../test.log -Pattern 'panicked|error|FAILED' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit 1
+          }
+
+      - name: Сборка .exe
+        working-directory: strela
+        run: |
+          cargo build --release -p strela 2>&1 | Tee-Object ../build.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path ../build.log -Pattern '^error' -Context 0,6 | Select-Object -First 15 | ForEach-Object {
+              $t = ($_.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+              Write-Output "::error::$t"
+            }
+            exit 1
+          }
+          Copy-Item target/release/strela.exe ../Strela.exe
+          "{0:N1} МБ" -f ((Get-Item ../Strela.exe).Length / 1MB)
+
+      - name: Скриншоты
+        continue-on-error: true
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'demo'
+          $p = Join-Path $d 'Проекты'; $l = Join-Path $d 'Загрузки'
+          New-Item -ItemType Directory -Force -Path (Join-Path $p 'strela'), (Join-Path $p 'Фото 2026'), (Join-Path $l 'Новая папка') | Out-Null
+          $rnd = New-Object System.Random 42
+          foreach ($f in 'Отчёт за ноябрь.docx','Бюджет 2027.xlsx','Презентация.pptx','README.md','main.rs','photo_001.jpg','photo_002.jpg','photo_010.jpg','видео с отпуска.mp4','архив.zip','setup.exe','notes.txt','data.json','song.flac','manual.pdf','Cargo.toml') {
+            $b = New-Object byte[] ($rnd.Next(2000, 3000000)); [IO.File]::WriteAllBytes((Join-Path $p $f), $b)
+          }
+          foreach ($f in 'installer.msi','book.pdf','wallpaper.png','dataset.csv','film.mkv','backup.7z') {
+            $b = New-Object byte[] ($rnd.Next(2000, 3000000)); [IO.File]::WriteAllBytes((Join-Path $l $f), $b)
+          }
+          function Shot($extra, $name) {
+            $a = @($p, $l) + $extra + @('--screenshot', (Join-Path $PWD "$name.png"))
+            $proc = Start-Process ./Strela.exe -ArgumentList ($a | ForEach-Object { "`"$_`"" }) -PassThru
+            if (-not $proc.WaitForExit(60000)) {
+              Write-Output "::warning::${name}: не завершился за 60 с"
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            } elseif ($proc.ExitCode -ne 0) {
+              Write-Output "::warning::${name}: код выхода $($proc.ExitCode)"
+            }
+          }
+          Shot @() 'screenshot-main'
+          Shot @('--palette') 'screenshot-palette'
+          Get-ChildItem *.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strela
+          path: |
+            Strela.exe
+            screenshot-*.png
+
+      - name: Публикация в Releases
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && 'strela' || 'strela-preview' }}
+          name: ${{ github.ref_name == 'main' && 'Стрела — файловый менеджер' || 'Стрела — тестовая сборка' }}
+          prerelease: ${{ github.ref_name != 'main' }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Сборка №${{ github.run_number }} · ветка `${{ github.ref_name }}` · коммит ${{ github.sha }}
+
+            Скачайте **Strela.exe** ниже и запустите. Установка не нужна. Windows 10/11 x64.
+            Главное: **F5** копировать, **F6** переместить, **F7** папка, **F8/Del** в корзину, **Ctrl+P** все команды, **F1** все клавиши.
+          files: |
+            Strela.exe
+            screenshot-*.png

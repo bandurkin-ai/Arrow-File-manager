@@ -1,0 +1,145 @@
+//! Команды: одна таблица для горячих клавиш, палитры и нижней панели.
+
+use egui::{Key, Modifiers};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Open,
+    Up,
+    Back,
+    Forward,
+    Home,
+    Copy,
+    Move,
+    Rename,
+    MkDir,
+    Trash,
+    Delete,
+    Refresh,
+    ToggleHidden,
+    SwitchPanel,
+    SwapPanels,
+    SamePath,
+    Filter,
+    EditPath,
+    SelectAll,
+    InvertSelection,
+    ClearSelection,
+    SortName,
+    SortExt,
+    SortSize,
+    SortTime,
+    CopyPath,
+    Explorer,
+    Terminal,
+    Palette,
+    Shortcuts,
+}
+
+pub struct CmdInfo {
+    pub cmd: Cmd,
+    pub title: &'static str,
+    pub icon: &'static str,
+    /// Как показать сочетание пользователю.
+    pub keys: &'static str,
+    /// Доп. слова для поиска в палитре.
+    pub aliases: &'static str,
+}
+
+macro_rules! cmd {
+    ($c:ident, $t:expr, $i:ident, $k:expr, $a:expr) => {
+        CmdInfo {
+            cmd: Cmd::$c,
+            title: $t,
+            icon: egui_phosphor::regular::$i,
+            keys: $k,
+            aliases: $a,
+        }
+    };
+}
+
+pub const COMMANDS: &[CmdInfo] = &[
+    cmd!(Copy, "Копировать в другую панель", COPY, "F5", "copy cp дублировать"),
+    cmd!(Move, "Переместить в другую панель", ARROWS_LEFT_RIGHT, "F6", "move mv перенести"),
+    cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
+    cmd!(MkDir, "Новая папка", FOLDER_PLUS, "F7", "mkdir new folder создать каталог"),
+    cmd!(Trash, "Удалить в корзину", TRASH, "F8 / Del", "delete trash recycle rm"),
+    cmd!(Delete, "Удалить навсегда", WARNING, "Shift+Del", "delete permanent rm -rf стереть"),
+    cmd!(Open, "Открыть", ARROW_SQUARE_IN, "Enter", "open run запустить"),
+    cmd!(Up, "Папка выше", ARROW_UP, "Backspace", "up parent родитель вверх"),
+    cmd!(Back, "Назад", ARROW_LEFT, "Alt+←", "back history история"),
+    cmd!(Forward, "Вперёд", ARROW_RIGHT, "Alt+→", "forward history история"),
+    cmd!(Home, "Домашняя папка", HOUSE, "Ctrl+Home", "home профиль пользователь"),
+    cmd!(Refresh, "Обновить", ARROWS_CLOCKWISE, "Ctrl+R", "refresh reload перечитать"),
+    cmd!(ToggleHidden, "Показать/скрыть скрытые файлы", EYE, "Ctrl+H", "hidden system скрытые"),
+    cmd!(SwitchPanel, "Другая панель", SQUARE_SPLIT_HORIZONTAL, "Tab", "switch panel переключить"),
+    cmd!(SwapPanels, "Поменять панели местами", SWAP, "Ctrl+U", "swap обмен"),
+    cmd!(SamePath, "Та же папка в другой панели", COPY_SIMPLE, "Ctrl+E", "same path sync синхронизировать"),
+    cmd!(Filter, "Фильтр по имени", FUNNEL, "Ctrl+F", "filter find search поиск"),
+    cmd!(EditPath, "Ввести путь", TEXT_T, "Ctrl+L", "path address адрес goto перейти"),
+    cmd!(SelectAll, "Выделить всё", CHECK_SQUARE, "Ctrl+A", "select all"),
+    cmd!(InvertSelection, "Инвертировать выделение", SELECTION_INVERSE, "Ctrl+I", "invert"),
+    cmd!(ClearSelection, "Снять выделение", SELECTION_SLASH, "Ctrl+D", "deselect clear"),
+    cmd!(SortName, "Сортировать по имени", SORT_ASCENDING, "Ctrl+F3", "sort name"),
+    cmd!(SortExt, "Сортировать по типу", SORT_ASCENDING, "Ctrl+F4", "sort ext type расширение"),
+    cmd!(SortTime, "Сортировать по дате", SORT_ASCENDING, "Ctrl+F5", "sort date time время"),
+    cmd!(SortSize, "Сортировать по размеру", SORT_ASCENDING, "Ctrl+F6", "sort size"),
+    cmd!(CopyPath, "Копировать путь", CLIPBOARD_TEXT, "Ctrl+Shift+C", "copy path clipboard буфер"),
+    cmd!(Explorer, "Открыть в Проводнике", FOLDER_OPEN, "Ctrl+Shift+E", "explorer проводник"),
+    cmd!(Terminal, "Терминал здесь", TERMINAL_WINDOW, "Ctrl+`", "terminal cmd powershell консоль shell"),
+    cmd!(Shortcuts, "Горячие клавиши", KEYBOARD, "F1", "help keys справка помощь"),
+    cmd!(Palette, "Палитра команд", COMMAND, "Ctrl+P", "palette commands команды"),
+];
+
+pub fn info(cmd: Cmd) -> &'static CmdInfo {
+    COMMANDS.iter().find(|c| c.cmd == cmd).expect("command info")
+}
+
+/// Сочетания клавиш. Более специфичные (с Shift) — раньше.
+pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
+    (Modifiers::SHIFT, Key::Delete, Cmd::Delete),
+    (Modifiers::NONE, Key::Delete, Cmd::Trash),
+    (Modifiers::NONE, Key::F8, Cmd::Trash),
+    (Modifiers::NONE, Key::F2, Cmd::Rename),
+    (Modifiers::COMMAND, Key::F3, Cmd::SortName),
+    (Modifiers::COMMAND, Key::F4, Cmd::SortExt),
+    (Modifiers::COMMAND, Key::F5, Cmd::SortTime),
+    (Modifiers::COMMAND, Key::F6, Cmd::SortSize),
+    (Modifiers::NONE, Key::F5, Cmd::Copy),
+    (Modifiers::NONE, Key::F6, Cmd::Move),
+    (Modifiers::NONE, Key::F7, Cmd::MkDir),
+    (Modifiers::NONE, Key::F1, Cmd::Shortcuts),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P, Cmd::Palette),
+    (Modifiers::COMMAND, Key::P, Cmd::Palette),
+    (Modifiers::COMMAND, Key::R, Cmd::Refresh),
+    (Modifiers::COMMAND, Key::H, Cmd::ToggleHidden),
+    (Modifiers::COMMAND, Key::U, Cmd::SwapPanels),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E, Cmd::Explorer),
+    (Modifiers::COMMAND, Key::E, Cmd::SamePath),
+    (Modifiers::COMMAND, Key::F, Cmd::Filter),
+    (Modifiers::COMMAND, Key::L, Cmd::EditPath),
+    (Modifiers::COMMAND, Key::A, Cmd::SelectAll),
+    (Modifiers::COMMAND, Key::I, Cmd::InvertSelection),
+    (Modifiers::COMMAND, Key::D, Cmd::ClearSelection),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Cmd::CopyPath),
+    (Modifiers::COMMAND, Key::Backtick, Cmd::Terminal),
+    (Modifiers::COMMAND, Key::Home, Cmd::Home),
+    (Modifiers::ALT, Key::ArrowLeft, Cmd::Back),
+    (Modifiers::ALT, Key::ArrowRight, Cmd::Forward),
+    (Modifiers::ALT, Key::ArrowUp, Cmd::Up),
+    (Modifiers::NONE, Key::Backspace, Cmd::Up),
+    (Modifiers::NONE, Key::Tab, Cmd::SwitchPanel),
+];
+
+/// Подбор по нечёткому совпадению; пустой запрос — всё по порядку.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    use fuzzy_matcher::skim::SkimMatcherV2;
+    use fuzzy_matcher::FuzzyMatcher;
+    thread_local! {
+        static M: SkimMatcherV2 = SkimMatcherV2::default().ignore_case();
+    }
+    if query.trim().is_empty() {
+        return Some(0);
+    }
+    M.with(|m| m.fuzzy_match(text, query.trim()))
+}
