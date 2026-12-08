@@ -454,7 +454,13 @@ impl Panel {
 
     // ---------- отрисовка ----------
 
-    pub fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
+    /// Рисует панель в заданном прямоугольнике родительского `ui`; `k` — номер панели (0 — левая).
+    pub fn show_in_rect(&mut self, ui: &mut Ui, rect: Rect, k: usize, active: bool) -> Vec<PanelAction> {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("panel", k)));
+        self.ui(&mut child, active, if k == 0 { "left" } else { "right" })
+    }
+
+    fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
         let mut actions = Vec::new();
         let stroke = if active {
             Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.65))
@@ -680,6 +686,7 @@ impl Panel {
         }
 
         let scroll_to = std::mem::take(&mut self.scroll_to_cursor).then_some(self.cursor);
+        let list_rect = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
         egui::ScrollArea::vertical()
             .id_salt((id, "rows"))
             .max_height(height)
@@ -688,7 +695,9 @@ impl Panel {
             .show_viewport(ui, |ui, viewport| {
                 ui.set_height(ROW_H * total as f32);
                 // Фон списка (под строками): правый щелчок — меню папки.
-                let bg = ui.interact(ui.clip_rect(), ui.scope_id().with("bg"), Sense::click());
+                // Только в пределах своей панели: clip_rect по горизонтали не обрезан, и фон
+                // правой панели перехватывал бы щелчки по левой.
+                let bg = ui.interact(list_rect, ui.scope_id().with("bg"), Sense::click());
                 if bg.secondary_clicked() {
                     background_menu = true;
                 }
@@ -1064,5 +1073,94 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, cursor: bool, active: bool, marked:
             small,
             dim,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput};
+
+    const W: f32 = 1000.0;
+    const H: f32 = 600.0;
+
+    /// Две панели бок о бок, как в главном окне; возвращает действия панелей за кадр.
+    fn frame(ctx: &egui::Context, panels: &mut [Panel; 2], events: Vec<Event>) -> Vec<Vec<PanelAction>> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(W, H))),
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut full = ctx.run_ui(input, |ui| {
+            for (k, p) in panels.iter_mut().enumerate() {
+                let r = Rect::from_min_size(egui::pos2(k as f32 * W / 2.0, 0.0), egui::vec2(W / 2.0 - 10.0, H));
+                out.push(p.show_in_rect(ui, r, k, k == 0));
+            }
+        });
+        full.textures_delta.clear();
+        out
+    }
+
+    fn setup() -> (tempfile::TempDir, egui::Context, [Panel; 2]) {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["l", "r"] {
+            std::fs::create_dir(t.path().join(d)).unwrap();
+            for i in 0..5 {
+                std::fs::write(t.path().join(d).join(format!("f{i}.txt")), b"x").unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::setup_fonts(&ctx);
+        theme::apply(&ctx);
+        let mut panels = [
+            Panel::new(&ctx, t.path().join("l"), false),
+            Panel::new(&ctx, t.path().join("r"), false),
+        ];
+        for _ in 0..500 {
+            panels.iter_mut().for_each(Panel::poll);
+            if panels.iter().all(|p| !p.is_loading()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..3 {
+            frame(&ctx, &mut panels, vec![]);
+        }
+        (t, ctx, panels)
+    }
+
+    /// Щелчок левой кнопкой в точке `pos`.
+    fn click(ctx: &egui::Context, panels: &mut [Panel; 2], pos: Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(ctx, panels, vec![Event::PointerMoved(pos)]);
+        frame(ctx, panels, vec![button(true)]);
+        frame(ctx, panels, vec![button(false)]);
+        frame(ctx, panels, vec![]);
+    }
+
+    /// Середина строки `row` списка в панели `k` (шапка пути 40 + заголовок 24).
+    fn row_pos(k: usize, row: usize) -> Pos2 {
+        egui::pos2(k as f32 * W / 2.0 + 150.0, 64.0 + ROW_H * (row as f32 + 0.5))
+    }
+
+    #[test]
+    fn click_selects_row_in_left_panel() {
+        let (_t, ctx, mut panels) = setup();
+        click(&ctx, &mut panels, row_pos(0, 3));
+        assert_eq!(panels[0].cursor, 3);
+    }
+
+    #[test]
+    fn click_selects_row_in_right_panel() {
+        let (_t, ctx, mut panels) = setup();
+        click(&ctx, &mut panels, row_pos(1, 2));
+        assert_eq!(panels[1].cursor, 2);
+        assert_eq!(panels[0].cursor, 0, "щелчок справа не должен двигать курсор слева");
     }
 }

@@ -4676,6 +4676,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "strela-core",
+ "tempfile",
  "windows",
  "winresource",
 ]

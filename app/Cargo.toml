@@ -15,6 +15,9 @@ serde = { version = "1", features = ["derive"] }
 png = "0.18"
 egui = "0.38"
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 

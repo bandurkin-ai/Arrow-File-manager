@@ -962,10 +962,9 @@ impl StrelaApp {
             for (k, &w) in widths.iter().enumerate() {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
                 let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("panel", k)));
                 let active = self.active == k && self.palette.is_none() && self.dialog.is_none();
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
-                let acts = self.panels[k].ui(&mut child, active, if k == 0 { "left" } else { "right" });
+                let acts = self.panels[k].show_in_rect(ui, r, k, active);
                 actions.push((k, acts));
             }
             // Ручка разделителя поверх промежутка.
