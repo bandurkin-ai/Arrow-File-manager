@@ -897,7 +897,7 @@ impl StrelaApp {
                         .on_hover_text("Избранное: Ctrl+B — добавить текущую папку, Ctrl+1…9 — перейти");
                     if self.favorites.is_empty() {
                         ui.label(
-                            RichText::new("Избранное пусто · Ctrl+B или ☆ в строке пути добавляет папку")
+                            RichText::new("Избранное пусто · Ctrl+B или звёздочка в строке пути добавляет папку")
                                 .size(12.0)
                                 .color(theme::text_faint()),
                         );
@@ -1028,7 +1028,9 @@ impl StrelaApp {
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // При узком окне кнопки переносятся на вторую строку, а не обрезаются.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (key, cmd, label) in [
                         ("F2", Cmd::Rename, "Имя"),
