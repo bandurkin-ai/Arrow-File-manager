@@ -47,6 +47,7 @@ pub enum Cmd {
     CloseTab,
     NextTab,
     Theme,
+    Robocopy,
 }
 
 pub struct CmdInfo {
@@ -79,6 +80,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         ARROWS_LEFT_RIGHT,
         "F6",
         "move mv перенести"
+    ),
+    cmd!(
+        Robocopy,
+        "Копировать через Robocopy (все ключи)",
+        ROCKET_LAUNCH,
+        "Shift+F5",
+        "robocopy mirror sync зеркало синхронизация резервная копия backup"
     ),
     cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
     cmd!(
@@ -282,6 +290,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::ALT.plus(Modifiers::SHIFT), Key::Enter, Cmd::MeasureAll),
     (Modifiers::ALT, Key::F7, Cmd::Search),
     (Modifiers::SHIFT, Key::F4, Cmd::NewFile),
+    (Modifiers::SHIFT, Key::F5, Cmd::Robocopy),
     (Modifiers::NONE, Key::F3, Cmd::QuickView),
     (Modifiers::COMMAND, Key::Q, Cmd::QuickView),
     (Modifiers::COMMAND, Key::T, Cmd::NewTab),

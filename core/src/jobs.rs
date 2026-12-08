@@ -19,6 +19,7 @@ pub enum JobKind {
     Move,
     Trash,
     Delete,
+    Robocopy,
 }
 
 impl JobKind {
@@ -28,6 +29,7 @@ impl JobKind {
             JobKind::Move => "Перемещение",
             JobKind::Trash => "В корзину",
             JobKind::Delete => "Удаление",
+            JobKind::Robocopy => "Robocopy",
         }
     }
 }
@@ -68,6 +70,10 @@ pub struct Progress {
     pub done_items: u64,
     pub current: String,
     pub errors: Vec<String>,
+    /// Robocopy: процент копирования текущего файла.
+    pub file_percent: Option<f32>,
+    /// Итог одной строкой (Robocopy: расшифровка кода возврата).
+    pub note: String,
 }
 
 impl Progress {
@@ -104,9 +110,23 @@ pub struct Job {
     pub started: Instant,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Job {
+    /// Число строк журнала (он есть только у Robocopy).
+    pub fn log_len(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+    /// Строки журнала из диапазона; выход за конец обрезается.
+    pub fn log_lines(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        let end = range.end.min(log.len());
+        log[range.start.min(end)..end].to_vec()
+    }
+    pub fn log_text(&self) -> String {
+        self.log.lock().unwrap().join("\r\n")
+    }
     pub fn progress(&self) -> Progress {
         self.progress.lock().unwrap().clone()
     }
@@ -157,10 +177,12 @@ impl JobManager {
     }
 
     /// Убирает завершённые без ошибок задачи старше `secs` секунд.
+    /// Robocopy остаётся, пока его не скроют: в нём журнал.
     pub fn prune(&mut self, secs: f32) {
         self.jobs.retain(|j| {
             let p = j.progress();
-            !(p.state == JobState::Done && p.errors.is_empty() && j.started.elapsed().as_secs_f32() > secs)
+            j.kind == JobKind::Robocopy
+                || !(p.state == JobState::Done && p.errors.is_empty() && j.started.elapsed().as_secs_f32() > secs)
         });
     }
 
@@ -191,6 +213,7 @@ impl JobManager {
                     JobKind::Move => run_copy(&ctx, &sources, dest2.as_deref().unwrap(), conflict, true),
                     JobKind::Trash => run_trash(&ctx, &sources),
                     JobKind::Delete => run_delete(&ctx, &sources),
+                    JobKind::Robocopy => Err(io::Error::other("Robocopy запускается через start_robocopy")),
                 };
                 {
                     let mut p = ctx.progress.lock().unwrap();
@@ -213,6 +236,94 @@ impl JobManager {
             started: Instant::now(),
             progress,
             cancel,
+            log: Arc::default(),
+        });
+        id
+    }
+
+    /// Запускает вызовы Robocopy по очереди; вывод попадает в журнал задачи.
+    pub fn start_robocopy(&mut self, title: String, calls: Vec<Vec<String>>, dest: Option<PathBuf>) -> u64 {
+        use crate::robocopy::{self, Event};
+        /// Журнал длиннее не храним: старое начало отбрасывается.
+        const MAX_LOG: usize = 50_000;
+        let id = self.next_id;
+        self.next_id += 1;
+        let progress = Arc::new(Mutex::new(Progress {
+            state: JobState::Running,
+            running_since: Some(Instant::now()),
+            total_items: calls.len() as u64,
+            ..Default::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let ctx = Ctx {
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            notify: self.notify.clone(),
+            last_notify: Mutex::new(Instant::now()),
+        };
+        let gen = self.finished_gen.clone();
+        let notify = self.notify.clone();
+        let log2 = log.clone();
+        thread::Builder::new()
+            .name(format!("robocopy-{id}"))
+            .spawn(move || {
+                let res = robocopy::run(&calls, &ctx.cancel, |e| match e {
+                    Event::Started(_) => ctx.update(|p| p.file_percent = None),
+                    Event::Percent(pc) => ctx.update(|p| {
+                        // 100% приходит один раз на файл — по нему и считаем файлы.
+                        if pc >= 100.0 && p.file_percent.is_some_and(|x| x < 100.0)
+                            || pc >= 100.0 && p.file_percent.is_none()
+                        {
+                            p.done_items += 1;
+                        }
+                        p.file_percent = Some(pc);
+                    }),
+                    Event::Line(l) => {
+                        let shown = l.split_whitespace().collect::<Vec<_>>().join(" ");
+                        {
+                            let mut log = log2.lock().unwrap();
+                            if log.len() >= MAX_LOG {
+                                log.drain(..MAX_LOG / 5);
+                            }
+                            log.push(l);
+                        }
+                        ctx.update(|p| {
+                            p.current = shown;
+                            p.file_percent = None;
+                        });
+                    }
+                });
+                {
+                    let mut p = ctx.progress.lock().unwrap();
+                    p.current.clear();
+                    p.file_percent = None;
+                    p.state = match res {
+                        _ if ctx.cancelled() => JobState::Cancelled,
+                        Ok(code) => {
+                            let (text, failed) = robocopy::describe_exit(code);
+                            if failed {
+                                p.errors.push(format!("{text} (код {code}). Подробности в журнале."));
+                            }
+                            p.note = text;
+                            JobState::Done
+                        }
+                        Err(e) => JobState::Failed(e.to_string()),
+                    };
+                }
+                gen.fetch_add(1, Ordering::Relaxed);
+                notify();
+            })
+            .expect("spawn robocopy thread");
+        self.jobs.push(Job {
+            id,
+            kind: JobKind::Robocopy,
+            title,
+            dest,
+            started: Instant::now(),
+            progress,
+            cancel,
+            log,
         });
         id
     }

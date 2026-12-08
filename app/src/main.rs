@@ -4,6 +4,7 @@ mod app;
 mod commands;
 mod panel;
 mod preview;
+mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
 mod theme;
@@ -43,6 +44,7 @@ fn parse_args() -> app::Options {
         quick_view: false,
         select: None,
         measure: false,
+        robocopy: false,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -53,6 +55,7 @@ fn parse_args() -> app::Options {
             "--light" => opts.light = true,
             "--quick-view" => opts.quick_view = true,
             "--measure" => opts.measure = true,
+            "--robocopy" => opts.robocopy = true,
             "--select" => opts.select = args.next(),
             _ => positional.push(PathBuf::from(a)),
         }

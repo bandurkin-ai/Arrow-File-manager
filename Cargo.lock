@@ -3076,6 +3076,7 @@ dependencies = [
 name = "strela-core"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tempfile",
  "trash",
  "windows-sys 0.61.2",

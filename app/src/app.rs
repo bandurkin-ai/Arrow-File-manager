@@ -13,9 +13,11 @@ use strela_core::{format_size, list_drives, Conflict, Drive, JobKind, JobManager
 use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
 use crate::panel::{Panel, PanelAction};
 use crate::preview::Preview;
+use crate::robo_ui::{self, RoboDialog};
 use crate::theme;
 use crate::theme::ThemeMode;
 use egui_phosphor::regular as ic;
+use strela_core::robocopy::RoboOptions;
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +34,8 @@ struct Saved {
     left_tabs: Vec<PathBuf>,
     right_tabs: Vec<PathBuf>,
     theme: ThemeMode,
+    /// Ключи Robocopy с прошлого запуска.
+    robocopy: Option<RoboOptions>,
 }
 
 impl Default for Saved {
@@ -47,6 +51,7 @@ impl Default for Saved {
             left_tabs: Vec::new(),
             right_tabs: Vec::new(),
             theme: ThemeMode::Dark,
+            robocopy: None,
         }
     }
 }
@@ -107,6 +112,8 @@ pub struct Options {
     pub select: Option<String>,
     /// Сразу посчитать размеры папок и отсортировать по размеру.
     pub measure: bool,
+    /// Сразу открыть диалог Robocopy.
+    pub robocopy: bool,
 }
 
 enum Dialog {
@@ -143,6 +150,9 @@ enum Dialog {
         selected: usize,
     },
     Shortcuts,
+    Robocopy(Box<RoboDialog>),
+    /// Журнал задачи Robocopy с этим номером.
+    RoboLog(u64),
 }
 
 /// Перетаскивание файлов мышью.
@@ -238,6 +248,9 @@ pub struct StrelaApp {
     volumes: Volumes,
     /// `--measure`: посчитать размеры папок, как только левая панель загрузится.
     measure_on_start: bool,
+    robo_opts: RoboOptions,
+    /// `--robocopy`: открыть диалог, как только загрузится левая панель.
+    robo_on_start: bool,
 }
 
 fn home_dir() -> PathBuf {
@@ -318,6 +331,8 @@ impl StrelaApp {
         Self {
             panels: Panels { sides },
             measure_on_start: opts.measure,
+            robo_opts: saved.robocopy.clone().unwrap_or_else(|| RoboOptions::preset("Копия")),
+            robo_on_start: opts.robocopy,
             active: if opts.select.is_some() || opts.measure {
                 0
             } else {
@@ -404,6 +419,13 @@ impl StrelaApp {
                     conflicts: 0,
                     checked_dest: String::new(),
                 });
+            }
+            Cmd::Robocopy => {
+                let sources = self.panels[a].targets();
+                let src_dir = self.panels[a].path.clone();
+                let dest = self.panels[self.other()].path.display().to_string();
+                let d = RoboDialog::new(sources, src_dir, dest, self.robo_opts.clone());
+                self.open_dialog(Dialog::Robocopy(Box::new(d)));
             }
             Cmd::Trash | Cmd::Delete => {
                 let sources = self.panels[a].targets();
@@ -1037,6 +1059,7 @@ impl StrelaApp {
                         ("F3", Cmd::QuickView, "Просмотр"),
                         ("F5", Cmd::Copy, "Копировать"),
                         ("F6", Cmd::Move, "Переместить"),
+                        ("Shift+F5", Cmd::Robocopy, "Robocopy"),
                         ("F7", Cmd::MkDir, "Папка"),
                         ("F8", Cmd::Trash, "В корзину"),
                         ("Space", Cmd::MarkMeasure, "Размер папки"),
@@ -1083,6 +1106,7 @@ impl StrelaApp {
         }
         let mut cancel = None;
         let mut dismiss = None;
+        let mut show_log = None;
         egui::Panel::bottom("jobs")
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 12,
@@ -1115,6 +1139,7 @@ impl StrelaApp {
                                     _ => match job.kind {
                                         JobKind::Copy => (ic::COPY, theme::accent()),
                                         JobKind::Move => (ic::ARROWS_LEFT_RIGHT, theme::accent()),
+                                        JobKind::Robocopy => (ic::ROCKET_LAUNCH, theme::accent()),
                                         _ => (ic::TRASH, theme::accent()),
                                     },
                                 };
@@ -1132,7 +1157,23 @@ impl StrelaApp {
                                     } else if icon_button(ui, ic::STOP, "Отменить").clicked() {
                                         cancel = Some(job.id);
                                     }
+                                    if job.kind == JobKind::Robocopy
+                                        && icon_button(ui, ic::LIST_BULLETS, "Журнал Robocopy").clicked()
+                                    {
+                                        show_log = Some(job.id);
+                                    }
                                     let status = match &p.state {
+                                        JobState::Running if job.kind == JobKind::Robocopy => {
+                                            let mut t = format!("идёт {}", format_eta(job.started.elapsed()));
+                                            if p.done_items > 0 {
+                                                t.push_str(&format!(" · файлов: {}", p.done_items));
+                                            }
+                                            if let Some(pc) = p.file_percent {
+                                                t.push_str(&format!(" · текущий {pc:.0}%"));
+                                            }
+                                            t
+                                        }
+                                        JobState::Done if !p.note.is_empty() => p.note.clone(),
                                         JobState::Scanning => "Подсчёт…".to_string(),
                                         JobState::Running => {
                                             if p.total_bytes > 0 {
@@ -1169,7 +1210,12 @@ impl StrelaApp {
                             });
                             if !p.state.is_finished() {
                                 ui.add_space(4.0);
-                                let bar = egui::ProgressBar::new(p.fraction())
+                                let fraction = if job.kind == JobKind::Robocopy {
+                                    p.file_percent.unwrap_or(0.0) / 100.0
+                                } else {
+                                    p.fraction()
+                                };
+                                let bar = egui::ProgressBar::new(fraction)
                                     .desired_height(6.0)
                                     .fill(theme::accent())
                                     .corner_radius(CornerRadius::same(3));
@@ -1191,6 +1237,9 @@ impl StrelaApp {
         }
         if let Some(id) = dismiss {
             self.jobs.dismiss(id);
+        }
+        if let Some(id) = show_log {
+            self.open_dialog(Dialog::RoboLog(id));
         }
     }
 
@@ -1756,10 +1805,11 @@ impl StrelaApp {
             );
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(if matches!(dialog, Dialog::Search { .. }) {
-                680.0
-            } else {
-                460.0
+            ui.set_width(match dialog {
+                Dialog::Search { .. } => 680.0,
+                Dialog::Robocopy(_) => 800.0,
+                Dialog::RoboLog(_) => 860.0,
+                _ => 460.0,
             });
             ui.spacing_mut().item_spacing.y = 10.0;
             match &mut dialog {
@@ -2029,6 +2079,22 @@ impl StrelaApp {
                     buttons(ui, ok, false, &mut confirm, &mut keep);
                     confirm |= go;
                 }
+                Dialog::Robocopy(d) => {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    match d.ui(ui, fresh) {
+                        robo_ui::Outcome::Run => confirm = true,
+                        robo_ui::Outcome::Close => keep = false,
+                        robo_ui::Outcome::Stay => {}
+                    }
+                }
+                Dialog::RoboLog(id) => match self.jobs.jobs().iter().find(|j| j.id == *id) {
+                    Some(job) => {
+                        if robo_ui::log_ui(ui, job) {
+                            keep = false;
+                        }
+                    }
+                    None => keep = false,
+                },
                 Dialog::Shortcuts => {
                     heading(ui, ic::KEYBOARD, "Горячие клавиши", theme::accent());
                     egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
@@ -2075,7 +2141,8 @@ impl StrelaApp {
             keep = false;
         }
         // Enter в поле ввода подтверждает.
-        if enter && !fresh && !matches!(dialog, Dialog::Shortcuts) {
+        // Robocopy запускается только кнопкой: случайный Enter в поле не должен начать зеркалирование.
+        if enter && !fresh && !matches!(dialog, Dialog::Shortcuts | Dialog::Robocopy(_) | Dialog::RoboLog(_)) {
             confirm = true;
         }
 
@@ -2218,7 +2285,22 @@ impl StrelaApp {
                 self.panels[a].navigate(ctx, parent.to_path_buf(), Some(name));
                 true
             }
-            Dialog::Shortcuts => true,
+            Dialog::Robocopy(d) => {
+                let calls = d.calls();
+                if calls.is_empty() {
+                    self.toast(ctx, "Нечего копировать", true);
+                    return false;
+                }
+                if d.dest.trim().is_empty() && !d.opts.is_on("/NODD") {
+                    self.toast(ctx, "Укажите, куда копировать", true);
+                    return false;
+                }
+                self.robo_opts = d.opts.clone();
+                self.jobs.start_robocopy(d.title(), calls, Some(d.dest_path()));
+                self.panels[a].marked.clear();
+                true
+            }
+            Dialog::Shortcuts | Dialog::RoboLog(_) => true,
         }
     }
 }
@@ -2234,6 +2316,10 @@ impl eframe::App for StrelaApp {
             // Первый вызов включает сортировку по размеру, второй разворачивает: крупные сверху.
             self.panels[0].resort(SortKey::Size);
             self.panels[0].resort(SortKey::Size);
+        }
+        if self.robo_on_start && !self.panels[0].is_loading() {
+            self.robo_on_start = false;
+            self.run(ctx, Cmd::Robocopy);
         }
         // Задача завершилась — перечитать панели.
         let gen = self.jobs.finished_generation();
@@ -2348,6 +2434,7 @@ impl eframe::App for StrelaApp {
                 left_tabs: self.panels.tab_paths(0),
                 right_tabs: self.panels.tab_paths(1),
                 theme: self.theme_mode,
+                robocopy: Some(self.robo_opts.clone()),
             },
         );
     }

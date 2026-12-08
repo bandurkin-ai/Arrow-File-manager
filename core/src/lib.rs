@@ -5,6 +5,7 @@ pub mod dirsize;
 pub mod drives;
 pub mod jobs;
 pub mod listing;
+pub mod robocopy;
 pub mod search;
 pub mod util;
 

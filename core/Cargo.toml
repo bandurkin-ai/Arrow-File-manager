@@ -6,9 +6,10 @@ license.workspace = true
 
 [dependencies]
 trash = "5"
+serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile = "3"
