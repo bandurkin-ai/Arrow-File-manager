@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::unique_name;
+use std::collections::HashSet;
+
+use crate::util::unique_name_with;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
@@ -273,6 +275,15 @@ struct Plan {
     steps: Vec<Step>,
 }
 
+/// Ключ для сравнения путей: в Windows регистр букв не различается.
+fn path_key(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(p.to_string_lossy().to_lowercase())
+    } else {
+        p.to_path_buf()
+    }
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -287,6 +298,9 @@ fn run_copy(ctx: &Ctx, sources: &[PathBuf], dest: &Path, conflict: Conflict, is_
         ));
     }
     let mut plan = Plan { steps: Vec::new() };
+    // Имена, уже занятые этой задачей: два источника не должны получить одно имя назначения.
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
+    let dest_key = path_key(dest);
     for src in sources {
         if ctx.cancelled() {
             return Ok(());
@@ -296,8 +310,8 @@ fn run_copy(ctx: &Ctx, sources: &[PathBuf], dest: &Path, conflict: Conflict, is_
             continue;
         }
         let src_dir = src.parent().map(Path::to_path_buf);
-        let same_dir = src_dir.as_deref() == Some(dest);
-        if src.is_dir() && dest.starts_with(src) {
+        let same_dir = src_dir.as_deref().map(path_key).as_ref() == Some(&dest_key);
+        if src.is_dir() && dest_key.starts_with(path_key(src)) {
             ctx.error(format!("Нельзя скопировать «{name}» внутрь самой себя"));
             continue;
         }
@@ -306,9 +320,10 @@ fn run_copy(ctx: &Ctx, sources: &[PathBuf], dest: &Path, conflict: Conflict, is_
         }
         let mut target = dest.join(&name);
         let exists = target.exists() || same_dir;
-        if exists && (conflict == Conflict::Rename || same_dir) {
-            target = unique_name(dest, &name);
+        if (exists && (conflict == Conflict::Rename || same_dir)) || reserved.contains(&path_key(&target)) {
+            target = unique_name_with(dest, &name, |p| p.exists() || reserved.contains(&path_key(p)));
         }
+        reserved.insert(path_key(&target));
         let target_exists = target.exists();
 
         // Быстрый путь перемещения: rename в пределах тома.
@@ -455,23 +470,41 @@ fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64)]) -> Vec<usize> {
 
 /// Копирует один файл, продвигая `done_bytes`. `size` — размер из плана: при ошибке
 /// прогресс всё равно дотягивается до него, чтобы полоса дошла до конца.
+///
+/// Существующий файл заменяется только целиком: копия пишется во временный файл рядом
+/// и переименовывается поверх старого. Отмена или сбой посреди копии старый файл не трогают.
 fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64) -> io::Result<()> {
     if ctx.cancelled() {
         return Err(cancelled_err());
     }
-    if dst.exists() {
-        // Снимаем «только чтение», иначе перезапись упадёт.
-        let _ = clear_readonly(dst);
-    }
+    let replace = dst.exists();
+    let target = if replace { temp_sibling(dst) } else { dst.to_path_buf() };
     let mut done = 0u64;
-    let res = copy_file_os(ctx, src, dst, size, &mut done);
+    let mut res = copy_file_os(ctx, src, &target, size, &mut done);
+    if res.is_ok() && replace {
+        // Снимаем «только чтение», иначе замена упадёт.
+        let _ = clear_readonly(dst);
+        res = fs::rename(&target, dst);
+    }
     match &res {
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-            let _ = fs::remove_file(dst);
+        Ok(()) => {}
+        // Файл с таким именем появился, пока шла задача: он чужой, не удаляем.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => {
+            let _ = remove_file_force(&target);
         }
-        _ => ctx.update(|p| p.done_bytes = (p.done_bytes + size).saturating_sub(done)),
+    }
+    if !matches!(&res, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+        ctx.update(|p| p.done_bytes = (p.done_bytes + size).saturating_sub(done));
     }
     res
+}
+
+/// Имя временного файла рядом с `dst` (на том же томе — чтобы переименование было мгновенным).
+fn temp_sibling(dst: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(".{}.strela-{}-{n}.tmp", file_name(dst), std::process::id()))
 }
 
 fn add_bytes(ctx: &Ctx, done: &mut u64, n: u64) {
@@ -487,6 +520,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
     use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::CopyFileExW;
 
+    const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
     const COPY_FILE_NO_BUFFERING: u32 = 0x1000;
     const NO_BUFFERING_FROM: u64 = 256 << 20;
     const PROGRESS_CONTINUE: u32 = 0;
@@ -522,11 +556,11 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
         }
     }
 
-    let flags = if size >= NO_BUFFERING_FROM {
-        COPY_FILE_NO_BUFFERING
-    } else {
-        0
-    };
+    // Цель — всегда новое имя: существующие файлы заменяются через временный файл.
+    let mut flags = COPY_FILE_FAIL_IF_EXISTS;
+    if size >= NO_BUFFERING_FROM {
+        flags |= COPY_FILE_NO_BUFFERING;
+    }
     let (from, to) = (wide_path(src), wide_path(dst));
     let mut state = State { ctx, done };
     // SAFETY: строки завершены нулём, `state` переживает вызов, колбэк вызывается в этом же потоке.
@@ -558,7 +592,8 @@ fn wide_path(p: &Path) -> Vec<u16> {
     let long = s.len() >= 240
         && p.is_absolute()
         && !s.to_string_lossy().starts_with("\\\\")
-        && !s.to_string_lossy().contains('/');
+        && !s.to_string_lossy().contains('/')
+        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
     let prefix: &[u16] = if long { &[92, 92, 63, 92] } else { &[] };
     prefix.iter().copied().chain(s.encode_wide()).chain(Some(0)).collect()
 }
@@ -569,7 +604,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -
     use std::io::{Read, Write};
     let mut input = File::open(src)?;
     let md = input.metadata()?;
-    let mut output = File::create(dst)?;
+    let mut output = File::create_new(dst)?;
     let mut buf = vec![0u8; md.len().clamp(64 << 10, 4 << 20) as usize];
     loop {
         if ctx.cancelled() {
@@ -904,5 +939,47 @@ mod tests {
         let err = copy_file(&ctx, &src, &dst, 100_000).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!dst.exists());
+    }
+    #[test]
+    fn two_sources_never_share_one_destination_name() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("a.txt"), b"old").unwrap();
+        fs::write(a.join("a.txt"), b"AAA").unwrap();
+        fs::write(a.join("a (2).txt"), b"BBB").unwrap();
+        let mut m = JobManager::new(|| {});
+        let sources = vec![a.join("a.txt"), a.join("a (2).txt")];
+        m.start(JobKind::Copy, sources, Some(b.clone()), Conflict::Rename);
+        wait(&m);
+        let mut bodies: Vec<Vec<u8>> = fs::read_dir(&b)
+            .unwrap()
+            .map(|e| fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, [b"AAA".to_vec(), b"BBB".to_vec(), b"old".to_vec()]);
+    }
+
+    #[test]
+    fn cancelled_overwrite_keeps_the_old_file() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("s.bin");
+        let dst = t.path().join("d.bin");
+        fs::write(&src, vec![1u8; 12_000_000]).unwrap();
+        fs::write(&dst, b"precious").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let ctx = Ctx {
+            progress: Arc::new(Mutex::new(Progress::default())),
+            cancel,
+            // Первое же сообщение о прогрессе отменяет задачу — посреди файла.
+            notify: Arc::new(move || flag.store(true, Ordering::Relaxed)),
+            last_notify: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        };
+        let err = copy_file(&ctx, &src, &dst, 12_000_000).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&dst).unwrap(), b"precious");
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2, "временный файл убран");
     }
 }

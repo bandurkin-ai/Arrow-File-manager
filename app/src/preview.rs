@@ -13,6 +13,8 @@ use strela_core::{dir_size, format_size, format_time, DirSize, Entry};
 
 use crate::theme;
 
+/// Пауза перед чтением файла, секунды.
+const DEBOUNCE: f64 = 0.12;
 /// Сколько текста показываем.
 const TEXT_LIMIT: usize = 256 * 1024;
 /// Картинки крупнее уменьшаются перед показом.
@@ -58,6 +60,8 @@ pub struct Preview {
     content: Content,
     rx: Option<Receiver<Loaded>>,
     cancel: Arc<AtomicBool>,
+    /// Файл выбран, но чтение ещё не начато: ждём, пока курсор остановится.
+    pending: Option<(Entry, f64)>,
 }
 
 impl Default for Preview {
@@ -67,6 +71,7 @@ impl Default for Preview {
             content: Content::Empty,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            pending: None,
         }
     }
 }
@@ -222,15 +227,28 @@ impl Preview {
     /// Рисует просмотр файла `entry` в прямоугольнике `rect`.
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, entry: Option<&Entry>) {
         let entry = entry.filter(|e| e.name != "..");
-        let stamp = entry.map(|e| (e.path.clone(), e.size, e.modified));
+        // Размер папки в отпечаток не входит: панель обновляет его, пока считает.
+        let stamp = entry.map(|e| (e.path.clone(), if e.is_dir { 0 } else { e.size }, e.modified));
+        let now = ui.input(|i| i.time);
         if stamp != self.shown {
             self.shown = stamp;
-            match entry {
-                Some(e) => self.start(ui.ctx(), e),
-                None => {
-                    self.content = Content::Empty;
-                    self.rx = None;
-                }
+            self.cancel.store(true, Ordering::Relaxed);
+            self.rx = None;
+            self.content = if entry.is_some() {
+                Content::Loading
+            } else {
+                Content::Empty
+            };
+            self.pending = entry.map(|e| (e.clone(), now));
+        }
+        // Читаем, когда курсор задержался: при быстрой прокрутке не декодируем каждую картинку.
+        if let Some((e, since)) = &self.pending {
+            if now - since >= DEBOUNCE {
+                let e = e.clone();
+                self.pending = None;
+                self.start(ui.ctx(), &e);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
             }
         }
         self.poll(ui.ctx());

@@ -71,8 +71,13 @@ fn local_offset_secs() -> i64 {
 
 /// Свободное имя в каталоге: «файл.txt» → «файл (2).txt».
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
+    unique_name_with(dir, name, |p| p.exists())
+}
+
+/// То же, но занятость имени определяет `taken` (например, с учётом уже запланированных копий).
+pub fn unique_name_with(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if !taken(&candidate) {
         return candidate;
     }
     let p = Path::new(name);
@@ -84,7 +89,7 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     };
     for n in 2.. {
         let c = dir.join(format!("{stem} ({n}){ext}"));
-        if !c.exists() {
+        if !taken(&c) {
             return c;
         }
     }

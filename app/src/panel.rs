@@ -51,6 +51,8 @@ pub struct Panel {
     pub rect: Rect,
     /// Высота подвала в прошлом кадре: список занимает всё остальное.
     footer_h: f32,
+    /// Уникальный номер панели: состояние egui (прокрутка, поля ввода) у каждой вкладки своё.
+    uid: u64,
 }
 
 /// Что панель просит сделать приложение.
@@ -111,6 +113,10 @@ impl Panel {
             drop_hover: None,
             rect: Rect::NOTHING,
             footer_h: 30.0,
+            uid: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         };
         p.reload(ctx);
         p
@@ -560,10 +566,11 @@ impl Panel {
 
     // ---------- отрисовка ----------
 
-    /// Рисует панель в заданном прямоугольнике родительского `ui`; `k` — номер панели (0 — левая).
-    pub fn show_in_rect(&mut self, ui: &mut Ui, rect: Rect, k: usize, active: bool) -> Vec<PanelAction> {
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("panel", k)));
-        self.ui(&mut child, active, if k == 0 { "left" } else { "right" })
+    /// Рисует панель в заданном прямоугольнике родительского `ui`.
+    pub fn show_in_rect(&mut self, ui: &mut Ui, rect: Rect, active: bool) -> Vec<PanelAction> {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("panel", self.uid)));
+        let id = format!("panel-{}", self.uid);
+        self.ui(&mut child, active, &id)
     }
 
     fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
@@ -1306,7 +1313,7 @@ mod tests {
         let mut full = ctx.run_ui(input, |ui| {
             for (k, p) in panels.iter_mut().enumerate() {
                 let r = Rect::from_min_size(egui::pos2(k as f32 * W / 2.0, 0.0), egui::vec2(W / 2.0 - 10.0, H));
-                out.push(p.show_in_rect(ui, r, k, k == 0));
+                out.push(p.show_in_rect(ui, r, k == 0));
             }
         });
         full.textures_delta.clear();

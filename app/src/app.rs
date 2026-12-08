@@ -694,7 +694,19 @@ impl StrelaApp {
                     c,
                     Cmd::Up | Cmd::SwitchPanel | Cmd::Trash | Cmd::Rename | Cmd::SelectAll
                 ) || (*m == Modifiers::NONE);
-                if text_focus && nav_only && *c != Cmd::Palette {
+                // Пока идёт ввод в поле, сочетания не должны закрывать вкладки и открывать диалоги.
+                let disruptive = matches!(
+                    c,
+                    Cmd::NewTab
+                        | Cmd::CloseTab
+                        | Cmd::NextTab
+                        | Cmd::QuickView
+                        | Cmd::NewFile
+                        | Cmd::Search
+                        | Cmd::MeasureAll
+                        | Cmd::Theme
+                );
+                if text_focus && (nav_only || disruptive) && *c != Cmd::Palette {
                     continue;
                 }
                 if i.consume_key(*m, *k) {
@@ -1230,7 +1242,7 @@ impl StrelaApp {
                 let active = self.active == k && self.palette.is_none() && self.dialog.is_none();
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
                 self.panels[k].dnd_active = dragging;
-                let acts = self.panels[k].show_in_rect(ui, r, k, active);
+                let acts = self.panels[k].show_in_rect(ui, r, active);
                 visible.push(k);
                 actions.push((k, acts));
             }
