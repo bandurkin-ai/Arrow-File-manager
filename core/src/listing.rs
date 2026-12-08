@@ -57,10 +57,13 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
-        // symlink_metadata не ходит по ссылкам; для ссылок на каталоги берём цель.
-        let md = match fs::metadata(&path).or_else(|_| item.metadata()) {
-            Ok(m) => m,
-            Err(_) => continue,
+        // Метаданные элемента каталога на Windows приходят вместе с именем — без обращения к
+        // каждому файлу. Отдельный запрос нужен только ссылкам: для них берём свойства цели.
+        let Ok(own) = item.metadata() else { continue };
+        let md = if own.file_type().is_symlink() {
+            fs::metadata(&path).unwrap_or(own)
+        } else {
+            own
         };
         let hidden = is_hidden(&md, &name);
         if hidden && !show_hidden {
@@ -139,7 +142,7 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
             SortKey::Name => natural_cmp(&a.name, &b.name),
             SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| natural_cmp(&a.name, &b.name)),
             SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
-            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
         };
         if descending {
             ord.reverse()

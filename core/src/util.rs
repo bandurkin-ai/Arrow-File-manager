@@ -31,11 +31,7 @@ pub fn format_time(t: Option<SystemTime>) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, dd) = civil_from_days(days);
-    format!(
-        "{dd:02}.{m:02}.{y} {:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60
-    )
+    format!("{dd:02}.{m:02}.{y} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
 }
 
 // Алгоритм Говарда Хиннанта: дни с 1970-01-01 → (год, месяц, день).
@@ -81,10 +77,9 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     }
     let p = Path::new(name);
     let (stem, ext) = match (p.file_stem(), p.extension()) {
-        (Some(s), Some(e)) if !name.starts_with('.') => (
-            s.to_string_lossy().into_owned(),
-            format!(".{}", e.to_string_lossy()),
-        ),
+        (Some(s), Some(e)) if !name.starts_with('.') => {
+            (s.to_string_lossy().into_owned(), format!(".{}", e.to_string_lossy()))
+        }
         _ => (name.to_string(), String::new()),
     };
     for n in 2.. {

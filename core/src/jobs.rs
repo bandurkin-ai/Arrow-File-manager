@@ -1,13 +1,13 @@
 //! Файловые операции в фоновых потоках: копирование, перемещение,
 //! удаление в корзину и навсегда. Прогресс и отмена через общий стейт.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::util::unique_name;
 
@@ -39,8 +39,9 @@ pub enum Conflict {
     Rename,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum JobState {
+    #[default]
     Scanning,
     Running,
     Done,
@@ -54,9 +55,11 @@ impl JobState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Progress {
     pub state: JobState,
+    /// Когда закончился подсчёт и началась сама работа — от этого момента считается скорость.
+    pub running_since: Option<Instant>,
     pub total_bytes: u64,
     pub done_bytes: u64,
     pub total_items: u64,
@@ -66,6 +69,18 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Средняя скорость, байт/с (пока задача идёт и успела что-то скопировать).
+    pub fn speed(&self) -> Option<f64> {
+        let secs = self.running_since?.elapsed().as_secs_f64();
+        (self.state == JobState::Running && secs > 0.2 && self.done_bytes > 0).then(|| self.done_bytes as f64 / secs)
+    }
+
+    /// Сколько осталось при текущей скорости.
+    pub fn eta(&self) -> Option<Duration> {
+        let left = self.total_bytes.checked_sub(self.done_bytes)?;
+        Some(Duration::from_secs_f64(left as f64 / self.speed()?))
+    }
+
     pub fn fraction(&self) -> f32 {
         if self.total_bytes > 0 {
             (self.done_bytes as f64 / self.total_bytes as f64) as f32
@@ -143,9 +158,7 @@ impl JobManager {
     pub fn prune(&mut self, secs: f32) {
         self.jobs.retain(|j| {
             let p = j.progress();
-            !(p.state == JobState::Done
-                && p.errors.is_empty()
-                && j.started.elapsed().as_secs_f32() > secs)
+            !(p.state == JobState::Done && p.errors.is_empty() && j.started.elapsed().as_secs_f32() > secs)
         });
     }
 
@@ -153,25 +166,11 @@ impl JobManager {
         self.jobs.retain(|j| j.id != id || !j.is_finished());
     }
 
-    pub fn start(
-        &mut self,
-        kind: JobKind,
-        sources: Vec<PathBuf>,
-        dest: Option<PathBuf>,
-        conflict: Conflict,
-    ) -> u64 {
+    pub fn start(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, conflict: Conflict) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let title = describe(kind, &sources, dest.as_deref());
-        let progress = Arc::new(Mutex::new(Progress {
-            state: JobState::Scanning,
-            total_bytes: 0,
-            done_bytes: 0,
-            total_items: 0,
-            done_items: 0,
-            current: String::new(),
-            errors: Vec::new(),
-        }));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx = Ctx {
             progress: progress.clone(),
@@ -280,13 +279,7 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn run_copy(
-    ctx: &Ctx,
-    sources: &[PathBuf],
-    dest: &Path,
-    conflict: Conflict,
-    is_move: bool,
-) -> io::Result<()> {
+fn run_copy(ctx: &Ctx, sources: &[PathBuf], dest: &Path, conflict: Conflict, is_move: bool) -> io::Result<()> {
     if !dest.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -330,56 +323,44 @@ fn run_copy(
             }
         }
         if !target_exists || src.is_dir() || conflict == Conflict::Overwrite {
-            scan(ctx, src, &target, conflict, &mut plan)?;
+            match scan(ctx, src, &target, conflict, &mut plan) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
+                // Один недоступный источник не срывает всю задачу.
+                Err(e) => ctx.error(format!("{}: {e}", src.display())),
+                Ok(()) => {}
+            }
         }
         // Иначе файл существует и политика «пропустить».
     }
 
-    let (bytes, files) = plan.steps.iter().fold((0u64, 0u64), |(b, f), s| match s {
-        Step::File { size, .. } => (b + size, f + 1),
-        Step::Dir { .. } => (b, f),
-    });
-    ctx.update(|p| {
-        p.state = JobState::Running;
-        p.total_bytes = bytes;
-        p.total_items += files;
-    });
-
-    let mut buf = vec![0u8; 1 << 20];
-    let mut copied: Vec<&Path> = Vec::new();
+    let mut files: Vec<(&Path, &Path, u64)> = Vec::new();
     for step in &plan.steps {
-        if ctx.cancelled() {
-            return Ok(());
-        }
         match step {
+            // Папки создаём заранее и по порядку: родитель в плане всегда раньше вложенных.
             Step::Dir { dst, .. } => {
                 if let Err(e) = fs::create_dir_all(dst) {
                     ctx.error(format!("{}: {e}", dst.display()));
                 }
             }
-            Step::File { src, dst, size } => {
-                ctx.update(|p| p.current = file_name(src));
-                match copy_file(ctx, src, dst, &mut buf) {
-                    Ok(()) => {
-                        copied.push(src);
-                        ctx.update(|p| p.done_items += 1);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        let _ = fs::remove_file(dst);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        ctx.error(format!("{}: {e}", src.display()));
-                        ctx.update(|p| p.done_bytes = p.done_bytes.saturating_add(*size));
-                    }
-                }
-            }
+            Step::File { src, dst, size } => files.push((src, dst, *size)),
         }
+    }
+    let bytes: u64 = files.iter().map(|f| f.2).sum();
+    ctx.update(|p| {
+        p.state = JobState::Running;
+        p.running_since = Some(Instant::now());
+        p.total_bytes = bytes;
+        p.total_items += files.len() as u64;
+    });
+    let copied = copy_files(ctx, &files);
+    if ctx.cancelled() {
+        return Ok(());
     }
 
     if is_move {
         // Удаляем только успешно скопированное; пропущенное и сбойное остаётся.
-        for src in copied {
+        for i in copied {
+            let src = files[i].0;
             if let Err(e) = remove_file_force(src) {
                 ctx.error(format!("Не удалось удалить источник {}: {e}", src.display()));
             }
@@ -412,7 +393,11 @@ fn scan(ctx: &Ctx, src: &Path, dst: &Path, conflict: Conflict, plan: &mut Plan) 
         };
         for item in rd.flatten() {
             let child = item.path();
-            scan(ctx, &child, &dst.join(item.file_name()), conflict, plan)?;
+            match scan(ctx, &child, &dst.join(item.file_name()), conflict, plan) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => ctx.error(format!("{}: {e}", child.display())),
+                Ok(()) => {}
+            }
         }
         ctx.update(|p| p.current = file_name(src));
     } else {
@@ -428,32 +413,180 @@ fn scan(ctx: &Ctx, src: &Path, dst: &Path, conflict: Conflict, plan: &mut Plan) 
     Ok(())
 }
 
-fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, buf: &mut [u8]) -> io::Result<()> {
-    let mut input = File::open(src)?;
-    let md = input.metadata()?;
+/// Файлы от этого размера копируются по одному: параллельная запись больших файлов диску только мешает.
+const BIG_FILE: u64 = 16 << 20;
+/// Мелкие файлы копируются в несколько потоков — на SSD и по сети это в разы быстрее.
+const MAX_WORKERS: usize = 4;
+
+/// Копирует файлы пулом потоков. Возвращает номера успешно скопированных.
+fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64)]) -> Vec<usize> {
+    let next = AtomicUsize::new(0);
+    let big = Mutex::new(());
+    let copied = Mutex::new(Vec::with_capacity(files.len()));
+    let worker = || loop {
+        if ctx.cancelled() {
+            break;
+        }
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(&(src, dst, size)) = files.get(i) else { break };
+        let _one_at_a_time = (size >= BIG_FILE).then(|| big.lock().unwrap());
+        ctx.update(|p| p.current = file_name(src));
+        match copy_file(ctx, src, dst, size) {
+            Ok(()) => {
+                copied.lock().unwrap().push(i);
+                ctx.update(|p| p.done_items += 1);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+            Err(e) => ctx.error(format!("{}: {e}", src.display())),
+        }
+    };
+    let workers = MAX_WORKERS.min(files.len());
+    if workers <= 1 {
+        worker();
+    } else {
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(worker);
+            }
+        });
+    }
+    copied.into_inner().unwrap()
+}
+
+/// Копирует один файл, продвигая `done_bytes`. `size` — размер из плана: при ошибке
+/// прогресс всё равно дотягивается до него, чтобы полоса дошла до конца.
+fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64) -> io::Result<()> {
+    if ctx.cancelled() {
+        return Err(cancelled_err());
+    }
     if dst.exists() {
         // Снимаем «только чтение», иначе перезапись упадёт.
         let _ = clear_readonly(dst);
     }
+    let mut done = 0u64;
+    let res = copy_file_os(ctx, src, dst, size, &mut done);
+    match &res {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            let _ = fs::remove_file(dst);
+        }
+        _ => ctx.update(|p| p.done_bytes = (p.done_bytes + size).saturating_sub(done)),
+    }
+    res
+}
+
+fn add_bytes(ctx: &Ctx, done: &mut u64, n: u64) {
+    *done += n;
+    ctx.update(|p| p.done_bytes += n);
+}
+
+/// Windows: системный `CopyFileExW` — тот же путь, что у Проводника: крупные блоки,
+/// сохранение дат, атрибутов и потоков NTFS. Очень большие файлы идут мимо кеша.
+#[cfg(windows)]
+fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) -> io::Result<()> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::CopyFileExW;
+
+    const COPY_FILE_NO_BUFFERING: u32 = 0x1000;
+    const NO_BUFFERING_FROM: u64 = 256 << 20;
+    const PROGRESS_CONTINUE: u32 = 0;
+    const PROGRESS_CANCEL: u32 = 1;
+
+    struct State<'a> {
+        ctx: &'a Ctx,
+        done: &'a mut u64,
+    }
+
+    unsafe extern "system" fn on_progress(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: u32,
+        _src: HANDLE,
+        _dst: HANDLE,
+        data: *const c_void,
+    ) -> u32 {
+        // SAFETY: `data` — указатель на `State`, живущий всё время вызова CopyFileExW.
+        let st = unsafe { &mut *(data as *mut State) };
+        let transferred = transferred.max(0) as u64;
+        if transferred > *st.done {
+            let n = transferred - *st.done;
+            add_bytes(st.ctx, st.done, n);
+        }
+        if st.ctx.cancelled() {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+
+    let flags = if size >= NO_BUFFERING_FROM {
+        COPY_FILE_NO_BUFFERING
+    } else {
+        0
+    };
+    let (from, to) = (wide_path(src), wide_path(dst));
+    let mut state = State { ctx, done };
+    // SAFETY: строки завершены нулём, `state` переживает вызов, колбэк вызывается в этом же потоке.
+    let ok = unsafe {
+        CopyFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            Some(on_progress),
+            &mut state as *mut State as *const c_void,
+            std::ptr::null_mut(),
+            flags,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_REQUEST_ABORTED as i32) {
+        return Err(cancelled_err());
+    }
+    Err(err)
+}
+
+/// Путь для Win32 API; длинные абсолютные пути получают префикс `\\?\`, снимающий предел в 260 символов.
+#[cfg(windows)]
+fn wide_path(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let s = p.as_os_str();
+    let long = s.len() >= 240
+        && p.is_absolute()
+        && !s.to_string_lossy().starts_with("\\\\")
+        && !s.to_string_lossy().contains('/');
+    let prefix: &[u16] = if long { &[92, 92, 63, 92] } else { &[] };
+    prefix.iter().copied().chain(s.encode_wide()).chain(Some(0)).collect()
+}
+
+#[cfg(not(windows))]
+fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -> io::Result<()> {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    let mut input = File::open(src)?;
+    let md = input.metadata()?;
     let mut output = File::create(dst)?;
+    let mut buf = vec![0u8; md.len().clamp(64 << 10, 4 << 20) as usize];
     loop {
         if ctx.cancelled() {
             return Err(cancelled_err());
         }
-        let n = input.read(buf)?;
+        let n = input.read(&mut buf)?;
         if n == 0 {
             break;
         }
         output.write_all(&buf[..n])?;
-        ctx.update(|p| p.done_bytes += n as u64);
+        add_bytes(ctx, done, n as u64);
     }
     if let Ok(t) = md.modified() {
         let _ = output.set_modified(t);
     }
     drop(output);
-    if md.permissions().readonly() {
-        let _ = fs::set_permissions(dst, md.permissions());
-    }
+    let _ = fs::set_permissions(dst, md.permissions());
     Ok(())
 }
 
@@ -548,10 +681,10 @@ fn run_delete(ctx: &Ctx, sources: &[PathBuf]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::fs::File;
 
     fn wait(m: &JobManager) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if !m.has_active() {
                 return;
             }
@@ -588,19 +721,34 @@ mod tests {
         assert!(dst.join("a (2)/x.txt").exists());
 
         // Копия в ту же папку → «x (2).txt».
-        m.start(JobKind::Copy, vec![src.join("a/x.txt")], Some(src.join("a")), Conflict::Overwrite);
+        m.start(
+            JobKind::Copy,
+            vec![src.join("a/x.txt")],
+            Some(src.join("a")),
+            Conflict::Overwrite,
+        );
         wait(&m);
         assert!(src.join("a/x (2).txt").exists());
 
         // Внутрь самой себя — ошибка, а не бесконечная рекурсия.
-        m.start(JobKind::Copy, vec![src.join("a")], Some(src.join("a/b")), Conflict::Rename);
+        m.start(
+            JobKind::Copy,
+            vec![src.join("a")],
+            Some(src.join("a/b")),
+            Conflict::Rename,
+        );
         wait(&m);
         assert!(!m.jobs().last().unwrap().progress().errors.is_empty());
 
         // Перемещение.
         let moved = t.path().join("moved");
         fs::create_dir_all(&moved).unwrap();
-        m.start(JobKind::Move, vec![dst.join("a")], Some(moved.clone()), Conflict::Rename);
+        m.start(
+            JobKind::Move,
+            vec![dst.join("a")],
+            Some(moved.clone()),
+            Conflict::Rename,
+        );
         wait(&m);
         assert!(moved.join("a/b/y.bin").exists());
         assert!(!dst.join("a").exists());
@@ -625,8 +773,136 @@ mod tests {
         m.start(JobKind::Copy, vec![a.join("f.txt")], Some(b.clone()), Conflict::Skip);
         wait(&m);
         assert_eq!(fs::read(b.join("f.txt")).unwrap(), b"old");
-        m.start(JobKind::Copy, vec![a.join("f.txt")], Some(b.clone()), Conflict::Overwrite);
+        m.start(
+            JobKind::Copy,
+            vec![a.join("f.txt")],
+            Some(b.clone()),
+            Conflict::Overwrite,
+        );
         wait(&m);
         assert_eq!(fs::read(b.join("f.txt")).unwrap(), b"new");
+    }
+    #[test]
+    fn copies_many_small_and_one_big_file_identically() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let dst = t.path().join("dst");
+        fs::create_dir_all(src.join("data/deep/er")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let mut total = 0u64;
+        for i in 0..300u32 {
+            let body: Vec<u8> = (0..(i * 37 % 5000)).map(|k| (k ^ i) as u8).collect();
+            total += body.len() as u64;
+            let dir = if i % 3 == 0 { "data/deep/er" } else { "data" };
+            fs::write(src.join(dir).join(format!("f{i}.bin")), body).unwrap();
+        }
+        let big: Vec<u8> = (0..40_000_000u32)
+            .map(|k| (k.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        total += big.len() as u64;
+        fs::write(src.join("data/big.bin"), &big).unwrap();
+
+        let mut m = JobManager::new(|| {});
+        m.start(
+            JobKind::Copy,
+            vec![src.join("data")],
+            Some(dst.clone()),
+            Conflict::Rename,
+        );
+        wait(&m);
+        let p = m.jobs()[0].progress();
+        assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!((p.done_bytes, p.total_bytes), (total, total));
+        assert_eq!((p.done_items, p.total_items), (301, 301));
+        assert!(fs::read(dst.join("data/big.bin")).unwrap() == big);
+        for i in 0..300u32 {
+            let dir = if i % 3 == 0 { "data/deep/er" } else { "data" };
+            let rel = Path::new(dir).join(format!("f{i}.bin"));
+            assert!(
+                fs::read(src.join(&rel)).unwrap() == fs::read(dst.join(&rel)).unwrap(),
+                "{rel:?}"
+            );
+        }
+    }
+
+    /// Замер: `STRELA_BENCH=<папка-источник> cargo test --release -p strela-core bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_copy() {
+        let src = PathBuf::from(std::env::var("STRELA_BENCH").unwrap());
+        let t = tempfile::tempdir_in(src.parent().unwrap()).unwrap();
+        let mut m = JobManager::new(|| {});
+        let start = Instant::now();
+        m.start(JobKind::Copy, vec![src], Some(t.path().to_path_buf()), Conflict::Rename);
+        while m.has_active() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let p = m.jobs()[0].progress();
+        let secs = start.elapsed().as_secs_f64();
+        println!("BENCH {} files, {} MB in {secs:.2} s", p.done_items, p.done_bytes >> 20);
+    }
+
+    #[test]
+    fn copy_keeps_modification_time() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("old.txt"), b"x").unwrap();
+        let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(a.join("old.txt"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let mut m = JobManager::new(|| {});
+        m.start(
+            JobKind::Copy,
+            vec![a.join("old.txt")],
+            Some(b.clone()),
+            Conflict::Rename,
+        );
+        wait(&m);
+        assert_eq!(fs::metadata(b.join("old.txt")).unwrap().modified().unwrap(), stamp);
+    }
+
+    #[test]
+    fn missing_source_is_reported_but_others_are_copied() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("ok.txt"), b"ok").unwrap();
+        let mut m = JobManager::new(|| {});
+        m.start(
+            JobKind::Copy,
+            vec![a.join("gone.txt"), a.join("ok.txt")],
+            Some(b.clone()),
+            Conflict::Rename,
+        );
+        wait(&m);
+        let p = m.jobs()[0].progress();
+        assert_eq!(p.state, JobState::Done);
+        assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
+        assert_eq!(fs::read(b.join("ok.txt")).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn cancelled_copy_leaves_no_partial_file() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("s.bin");
+        let dst = t.path().join("d.bin");
+        fs::write(&src, vec![1u8; 100_000]).unwrap();
+        let ctx = Ctx {
+            progress: Arc::new(Mutex::new(Progress::default())),
+            cancel: Arc::new(AtomicBool::new(true)),
+            notify: Arc::new(|| {}),
+            last_notify: Mutex::new(Instant::now()),
+        };
+        let err = copy_file(&ctx, &src, &dst, 100_000).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists());
     }
 }
