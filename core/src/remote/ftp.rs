@@ -32,15 +32,15 @@ fn map_err(e: FtpError) -> io::Error {
             let code = r.status.code();
             let kind = match code {
                 // Положительный ответ не на тот вопрос — обрезанный обрывом ответ.
-                c if c < 400 => ConnectionAborted,
                 530 | 331 | 332 => PermissionDenied,
+                c if c < 400 => ConnectionAborted,
+                // Обрыв канала данных или временная недоступность: стоит повторить.
+                421 | 425 | 426 | 450 => ConnectionAborted,
                 550 if text.to_lowercase().contains("permission") || text.to_lowercase().contains("denied") => {
                     PermissionDenied
                 }
                 550 | 551 => NotFound,
                 553 => PermissionDenied,
-                421 => ConnectionAborted,
-                450 | 452 | 552 => Other,
                 _ => Other,
             };
             io::Error::new(kind, format!("Сервер ответил {code}: {text}"))
@@ -166,6 +166,7 @@ fn to_entry(f: &suppaftp::list::File) -> Option<RemoteEntry> {
     Some(RemoteEntry {
         name,
         is_dir: f.is_directory(),
+        is_symlink: f.is_symlink(),
         size: f.size() as u64,
         modified: Some(f.modified()).filter(|t| *t > SystemTime::UNIX_EPOCH),
     })

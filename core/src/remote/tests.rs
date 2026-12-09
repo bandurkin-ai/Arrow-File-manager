@@ -323,6 +323,105 @@ fn nothing_listens() -> Profile {
     }
 }
 
+/// «Переместить» с пропуском конфликтов не стирает то, что не передано.
+fn scenario_move_skip_keeps_unsent(srv: &TestServer) {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir_all(src.join("Docs")).unwrap();
+    fs::write(src.join("Docs/a.txt"), b"local a").unwrap();
+    fs::write(src.join("Docs/b.txt"), b"local b").unwrap();
+    fs::create_dir_all(srv.served().join("Docs")).unwrap();
+    fs::write(srv.served().join("Docs/a.txt"), b"server a").unwrap();
+    let mut m = JobManager::new(|| {});
+    start_upload(
+        &mut m,
+        pool(srv),
+        vec![src.join("Docs")],
+        "/".into(),
+        opts(Conflict::Skip),
+        true,
+    );
+    wait(&m);
+    assert_eq!(
+        fs::read(src.join("Docs/a.txt")).unwrap(),
+        b"local a",
+        "пропущенный файл должен остаться"
+    );
+    assert!(!src.join("Docs/b.txt").exists(), "загруженный файл переносится");
+    assert_eq!(fs::read(srv.served().join("Docs/a.txt")).unwrap(), b"server a");
+    assert_eq!(fs::read(srv.served().join("Docs/b.txt")).unwrap(), b"local b");
+
+    // Зеркально: с сервера на диск.
+    let dl = t.path().join("dl");
+    fs::create_dir_all(dl.join("Docs")).unwrap();
+    fs::write(dl.join("Docs/a.txt"), b"keep me").unwrap();
+    let mut s = Session::new(srv.profile(), PASS.into());
+    let it = item(&mut s, "/Docs");
+    start_download(&mut m, pool(srv), vec![it], dl.clone(), opts(Conflict::Skip), true);
+    wait(&m);
+    assert_eq!(fs::read(dl.join("Docs/a.txt")).unwrap(), b"keep me");
+    assert_eq!(fs::read(dl.join("Docs/b.txt")).unwrap(), b"local b");
+    assert_eq!(
+        fs::read(srv.served().join("Docs/a.txt")).unwrap(),
+        b"server a",
+        "не скачанное остаётся на сервере"
+    );
+    assert!(!srv.served().join("Docs/b.txt").exists());
+}
+
+/// Переименование на занятое имя отказывает, файл не затирается.
+fn scenario_rename_onto_existing(srv: &TestServer) {
+    fs::write(srv.served().join("a.txt"), b"A").unwrap();
+    fs::write(srv.served().join("b.txt"), b"B").unwrap();
+    let mut m = JobManager::new(|| {});
+    start_rename(&mut m, pool(srv), "/a.txt".into(), "/b.txt".into());
+    wait(&m);
+    assert!(!last(&m).errors.is_empty());
+    assert_eq!(fs::read(srv.served().join("b.txt")).unwrap(), b"B");
+    assert_eq!(fs::read(srv.served().join("a.txt")).unwrap(), b"A");
+}
+
+#[test]
+fn ftp_data_safety() {
+    let srv = ftp_server(false);
+    scenario_move_skip_keeps_unsent(&srv);
+    scenario_rename_onto_existing(&srv);
+}
+
+#[test]
+fn sftp_data_safety() {
+    let srv = sftp_server();
+    scenario_move_skip_keeps_unsent(&srv);
+    scenario_rename_onto_existing(&srv);
+}
+
+#[test]
+fn two_local_files_never_share_one_remote_name() {
+    let srv = sftp_server();
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), b"first").unwrap();
+    fs::write(t.path().join("a (2).txt"), b"second").unwrap();
+    fs::write(srv.served().join("a.txt"), b"on server").unwrap();
+    let mut m = JobManager::new(|| {});
+    start_upload(
+        &mut m,
+        pool(&srv),
+        vec![t.path().join("a.txt"), t.path().join("a (2).txt")],
+        "/".into(),
+        opts(Conflict::Rename),
+        false,
+    );
+    wait(&m);
+    assert!(last(&m).errors.is_empty(), "{:?}", last(&m).errors);
+    let mut all: Vec<Vec<u8>> = fs::read_dir(srv.served())
+        .unwrap()
+        .flatten()
+        .map(|e| fs::read(e.path()).unwrap())
+        .collect();
+    all.sort();
+    assert_eq!(all, vec![b"first".to_vec(), b"on server".to_vec(), b"second".to_vec()]);
+}
+
 #[test]
 fn ftp_scenarios() {
     let srv = ftp_server(false);

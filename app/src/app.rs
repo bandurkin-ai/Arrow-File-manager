@@ -2931,8 +2931,9 @@ impl StrelaApp {
         let a = self.active;
         let loc = self.panels[a].remote.clone()?;
         match dialog {
-            Dialog::Remove { .. } => {
-                let items = self.panels[a].remote_items();
+            Dialog::Remove { sources, .. } => {
+                // Ровно то, что показано в окне, а не то, где сейчас курсор.
+                let items = self.panels[a].remote_items_for(sources);
                 if !items.is_empty() {
                     remote::transfer::start_delete(&mut self.jobs, loc.pool, items);
                 }

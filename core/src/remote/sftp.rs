@@ -190,6 +190,7 @@ impl RemoteFs for SftpFs {
                 let name = e.file_name().to_string();
                 let md = e.metadata();
                 let mut is_dir = md.is_dir();
+                let is_symlink = md.is_symlink();
                 let mut size = md.len();
                 let mut modified = md.modified().ok();
                 if md.is_symlink() {
@@ -204,6 +205,7 @@ impl RemoteFs for SftpFs {
                 out.push(RemoteEntry {
                     name,
                     is_dir,
+                    is_symlink,
                     size: if is_dir { 0 } else { size },
                     modified,
                 });

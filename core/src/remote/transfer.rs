@@ -153,8 +153,21 @@ fn scan_remote(ctx: &Ctx, sess: &mut Session, items: &[RemoteItem], dest: &Path)
             match sess.list(&rdir) {
                 Ok(list) => {
                     for e in list {
+                        if !safe_name(&e.name) {
+                            fail(
+                                ctx,
+                                &e.name,
+                                &io::Error::new(io::ErrorKind::InvalidData, "Недопустимое имя на сервере, пропущено"),
+                            );
+                            continue;
+                        }
                         let rp = join(&rdir, &e.name);
                         let lp = ldir.join(&e.name);
+                        if e.is_dir && e.is_symlink {
+                            // В ссылки на папки не заходим: там может быть что угодно и цикл.
+                            ctx.update(|p| p.skipped += 1);
+                            continue;
+                        }
                         if e.is_dir {
                             stack.push((rp, lp, depth + 1));
                         } else {
@@ -174,7 +187,12 @@ fn scan_remote(ctx: &Ctx, sess: &mut Session, items: &[RemoteItem], dest: &Path)
     (files, dirs)
 }
 
-fn download_one(ctx: &Ctx, sess: &mut Session, t: &Task, conflict: Conflict) {
+/// Имя с сервера годится как имя локального файла: без путей, дисков и «..».
+fn safe_name(n: &str) -> bool {
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', ':', '\0'])
+}
+
+fn download_one(ctx: &Ctx, sess: &mut Session, t: &Task, conflict: Conflict, done: &Mutex<Vec<String>>) {
     let name = file_name(&t.remote).to_string();
     let (target, replace) = match plan_local(&t.local, conflict, t.modified) {
         Plan::Skip => {
@@ -216,7 +234,10 @@ fn download_one(ctx: &Ctx, sess: &mut Session, t: &Task, conflict: Conflict) {
         finish_local(&tmp, &target, replace)
     })();
     match result {
-        Ok(()) => ctx.update(|p| p.done_items += 1),
+        Ok(()) => {
+            ctx.update(|p| p.done_items += 1);
+            done.lock().unwrap().push(t.remote.clone());
+        }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             if e.kind() != io::ErrorKind::Interrupted {
@@ -258,17 +279,31 @@ fn run_download(ctx: &Ctx, pool: &Pool, items: &[RemoteItem], dest: &Path, delet
         p.total_items = files.len() as u64;
     });
     let conflict = ctx.opts.conflict;
+    let done: Mutex<Vec<String>> = Mutex::new(Vec::new());
     run_workers(ctx, pool, files, |sess, t| {
         if ctx.checkpoint().is_ok() {
-            download_one(ctx, sess, &t, conflict);
+            download_one(ctx, sess, &t, conflict, &done);
         }
     });
     ctx.checkpoint()?;
-    let clean = ctx.progress.lock().unwrap().errors.is_empty();
-    if delete_source && clean {
-        run_delete(ctx, pool, items)?;
-    } else if delete_source {
-        ctx.update(|p| p.note = "Источник на сервере не удалён: были ошибки".into());
+    if delete_source {
+        // Удаляем на сервере только то, что точно скачано; пропущенное и новое остаётся.
+        let done = done.into_inner().unwrap();
+        let mut sess = pool.take();
+        for p in &done {
+            if let Err(e) = sess.run(|fs| fs.remove_file(p)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    fail(ctx, file_name(p), &e);
+                }
+            }
+        }
+        for it in items.iter().filter(|i| i.is_dir) {
+            prune_remote(ctx, &mut sess, &it.path, 0);
+        }
+        pool.give(sess);
+        if ctx.progress.lock().unwrap().skipped > 0 || !ctx.progress.lock().unwrap().errors.is_empty() {
+            ctx.update(|p| p.note = "На сервере остались файлы, которые не скачаны".into());
+        }
     }
     Ok(())
 }
@@ -350,21 +385,31 @@ fn upload_one(
     t: &UpTask,
     existing: &Mutex<std::collections::HashMap<String, Vec<RemoteEntry>>>,
     conflict: Conflict,
+    done: &Mutex<Vec<PathBuf>>,
 ) {
     let name = file_name(&t.remote).to_string();
     let dir = super::parent(&t.remote);
     // Что уже лежит в папке назначения — читаем один раз на папку.
-    let listing = {
-        let mut g = existing.lock().unwrap();
-        if !g.contains_key(&dir) {
-            g.insert(dir.clone(), sess.list(&dir).unwrap_or_default());
+    // Решение об имени принимаем под замком: выбранные имена сразу резервируются.
+    let mut g = existing.lock().unwrap();
+    if !g.contains_key(&dir) {
+        match sess.list(&dir) {
+            Ok(l) => {
+                g.insert(dir.clone(), l);
+            }
+            Err(e) => {
+                // Не знаем, что лежит на сервере: не рискуем затереть чужое.
+                drop(g);
+                fail(ctx, &name, &e);
+                return;
+            }
         }
-        g.get(&dir).cloned().unwrap_or_default()
-    };
-    let found = listing.iter().find(|e| e.name == name);
+    }
+    let listing = g.get_mut(&dir).expect("listed");
+    let found = listing.iter().find(|e| e.name == name).cloned();
     let mut target = t.remote.clone();
     let mut replace = false;
-    if let Some(e) = found {
+    if let Some(e) = &found {
         match effective(conflict) {
             Conflict::Skip => {
                 ctx.update(|p| {
@@ -392,6 +437,16 @@ fn upload_one(
             }
         }
     }
+    if !replace {
+        listing.push(RemoteEntry {
+            name: file_name(&target).to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size: t.size,
+            modified: None,
+        });
+    }
+    drop(g);
     ctx.update(|p| p.current = name.clone());
     let part = format!("{target}.strela-part");
     let result = (|| -> io::Result<()> {
@@ -425,13 +480,27 @@ fn upload_one(
             }
         }
         if replace {
-            sess.run(|fs| fs.remove_file(&target))?;
+            match sess.run(|fs| fs.remove_file(&target)) {
+                Ok(()) => {}
+                // Ответ на удаление мог потеряться при обрыве: файла уже нет — это то, что нужно.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        } else if sess.list(&dir)?.iter().any(|e| e.name == file_name(&target)) {
+            // Пока грузили, имя заняли: FTP-серверы молча заменяют файл при переименовании.
+            return Err(io::Error::other(format!(
+                "Имя «{}» занято на сервере. Новая копия осталась как «{part}»",
+                file_name(&target)
+            )));
         }
         sess.run(|fs| fs.rename(&part, &target))
             .map_err(|e| io::Error::new(e.kind(), format!("{e}. Новая копия осталась на сервере как «{part}»")))
     })();
     match result {
-        Ok(()) => ctx.update(|p| p.done_items += 1),
+        Ok(()) => {
+            ctx.update(|p| p.done_items += 1);
+            done.lock().unwrap().push(t.local.clone());
+        }
         Err(e) => {
             if e.kind() == io::ErrorKind::Interrupted {
                 let _ = sess.run(|fs| fs.remove_file(&part));
@@ -470,27 +539,28 @@ fn run_upload(ctx: &Ctx, pool: &Pool, sources: &[PathBuf], dest: &str, delete_so
         p.total_items = files.len() as u64;
     });
     let existing = Mutex::new(std::collections::HashMap::new());
+    let done: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let conflict = ctx.opts.conflict;
     run_workers(ctx, pool, files, |sess, t| {
         if ctx.checkpoint().is_ok() {
-            upload_one(ctx, sess, &t, &existing, conflict);
+            upload_one(ctx, sess, &t, &existing, conflict, &done);
         }
     });
     ctx.checkpoint()?;
-    let clean = ctx.progress.lock().unwrap().errors.is_empty();
-    if delete_source && clean {
-        for s in sources {
-            let r = if s.is_dir() {
-                fs::remove_dir_all(s)
-            } else {
-                fs::remove_file(s)
-            };
-            if let Err(e) = r {
-                fail(ctx, &s.display().to_string(), &e);
+    if delete_source {
+        // Стираем только файлы, которые точно легли на сервер; остальное остаётся на месте.
+        let done = done.into_inner().unwrap();
+        for f in &done {
+            if let Err(e) = fs::remove_file(f) {
+                fail(ctx, &f.display().to_string(), &e);
             }
         }
-    } else if delete_source {
-        ctx.update(|p| p.note = "Источник не удалён: были ошибки".into());
+        for s in sources.iter().filter(|s| s.is_dir()) {
+            prune_local(s, 0);
+        }
+        if ctx.progress.lock().unwrap().skipped > 0 || !ctx.progress.lock().unwrap().errors.is_empty() {
+            ctx.update(|p| p.note = "Часть файлов не перенесена и осталась на месте".into());
+        }
     }
     Ok(())
 }
@@ -504,7 +574,7 @@ fn remove_tree(ctx: &Ctx, sess: &mut Session, path: &str, depth: usize) -> io::R
     }
     for e in sess.list(path)? {
         let p = join(path, &e.name);
-        if e.is_dir {
+        if e.is_dir && !e.is_symlink {
             remove_tree(ctx, sess, &p, depth + 1)?;
         } else {
             sess.run(|fs| fs.remove_file(&p))?;
@@ -514,12 +584,49 @@ fn remove_tree(ctx: &Ctx, sess: &mut Session, path: &str, depth: usize) -> io::R
     sess.run(|fs| fs.remove_dir(path))
 }
 
+/// Убирает пустые папки на диске снизу вверх. Непустые остаются: `remove_dir` их не трогает.
+fn prune_local(dir: &Path, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                prune_local(&e.path(), depth + 1);
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// То же на сервере; ссылки не трогаем.
+fn prune_remote(ctx: &Ctx, sess: &mut Session, dir: &str, depth: usize) {
+    if depth > 64 || ctx.cancelled() {
+        return;
+    }
+    if let Ok(list) = sess.list(dir) {
+        for e in list.iter().filter(|e| e.is_dir && !e.is_symlink) {
+            prune_remote(ctx, sess, &join(dir, &e.name), depth + 1);
+        }
+    }
+    let _ = sess.run(|fs| fs.remove_dir(dir));
+}
+
 fn run_delete(ctx: &Ctx, pool: &Pool, items: &[RemoteItem]) -> io::Result<()> {
     let mut sess = pool.take();
     for it in items {
         ctx.checkpoint()?;
         ctx.update(|p| p.current = file_name(&it.path).to_string());
-        let r = if it.is_dir {
+        // Ссылка на папку: снимаем саму ссылку, содержимое цели не трогаем.
+        let is_link = it.is_dir
+            && sess
+                .list(&super::parent(&it.path))
+                .map(|l| l.iter().any(|e| e.name == file_name(&it.path) && e.is_symlink))
+                .unwrap_or(false);
+        let r = if is_link {
+            sess.run(|fs| fs.remove_file(&it.path))
+                .map(|_| ctx.update(|p| p.done_items += 1))
+        } else if it.is_dir {
             remove_tree(ctx, &mut sess, &it.path, 0)
         } else {
             sess.run(|fs| fs.remove_file(&it.path))
@@ -629,7 +736,16 @@ pub fn start_rename(jobs: &mut JobManager, pool: Pool, from: String, to: String)
     let title = format!("Переименование «{}» → «{}»", file_name(&from), file_name(&to));
     jobs.start_custom(JobKind::Remote, title, None, CopyOptions::default(), move |ctx| {
         let mut s = pool.take();
-        let r = s.run(|fs| fs.rename(&from, &to));
+        // FTP-серверы молча заменяют существующий файл: сперва проверяем, свободно ли имя.
+        let taken = s
+            .list(&super::parent(&to))
+            .map(|l| l.iter().any(|e| e.name == file_name(&to)))
+            .unwrap_or(false);
+        let r = if taken {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "Такое имя уже есть"))
+        } else {
+            s.run(|fs| fs.rename(&from, &to))
+        };
         pool.give(s);
         if let Err(e) = &r {
             fail(ctx, file_name(&from), e);

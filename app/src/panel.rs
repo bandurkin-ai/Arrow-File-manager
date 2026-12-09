@@ -550,6 +550,20 @@ impl Panel {
         self.view.clear();
     }
 
+    /// Объекты с этими путями (точное совпадение, регистр важен).
+    pub fn remote_items_for(&self, paths: &[PathBuf]) -> Vec<RemoteItem> {
+        self.entries
+            .iter()
+            .filter(|e| paths.contains(&e.path))
+            .map(|e| RemoteItem {
+                path: remote_str(&e.path),
+                is_dir: e.is_dir,
+                size: e.size,
+                modified: e.modified,
+            })
+            .collect()
+    }
+
     /// Выделенное (или под курсором) на сервере, со свойствами для передачи.
     pub fn remote_items(&self) -> Vec<RemoteItem> {
         let pick = |e: &Entry| RemoteItem {

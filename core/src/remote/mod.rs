@@ -140,6 +140,8 @@ impl Profile {
 pub struct RemoteEntry {
     pub name: String,
     pub is_dir: bool,
+    /// Ссылка на файл или папку: в неё не заходим и сквозь неё не удаляем.
+    pub is_symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
 }

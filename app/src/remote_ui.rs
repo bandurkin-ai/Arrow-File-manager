@@ -148,6 +148,8 @@ impl ConnDialog {
                     profile.start_dir.trim().to_string()
                 };
                 let title = profile.title();
+                // Вернувшаяся в пул сессия тоже должна сверять ключ при переподключении.
+                sess.profile.host_key = profile.host_key.clone();
                 let pool = Pool::new(profile.clone(), password);
                 pool.give(sess);
                 Opened {
