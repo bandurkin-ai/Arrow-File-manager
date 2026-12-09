@@ -236,6 +236,19 @@ impl Tool {
     }
 }
 
+const HEAD_H: f32 = 62.0;
+const FORM_H: f32 = 230.0;
+const ACTIONS_H: f32 = 150.0;
+const LOG_H: f32 = 170.0;
+
+/// Добирает высоту до `h` от `top`, чтобы раскладка не прыгала.
+fn pad_to(ui: &mut Ui, top: f32, h: f32) {
+    let used = ui.cursor().top() - top;
+    if used < h {
+        ui.add_space(h - used);
+    }
+}
+
 const ATTR_CHOICES: [&str; 3] = ["не менять", "включить", "снять"];
 const UNITS: [(&str, u64); 4] = [("байт", 1), ("КБ", 1 << 10), ("МБ", 1 << 20), ("ГБ", 1 << 30)];
 
@@ -713,7 +726,9 @@ impl ToolsDialog {
                 ui.set_width(230.0);
                 egui::ScrollArea::vertical()
                     .id_salt("tools-list")
-                    .max_height(400.0)
+                    .max_height(HEAD_H + FORM_H + ACTIONS_H)
+                    .min_scrolled_height(HEAD_H + FORM_H + ACTIONS_H)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(226.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -756,6 +771,7 @@ impl ToolsDialog {
 
     fn form(&mut self, ui: &mut Ui, out: &mut Outcome, running: bool) {
         let tool = self.tool;
+        let top = ui.cursor().top();
         ui.label(
             RichText::new(tool.title())
                 .family(theme::semibold())
@@ -767,16 +783,19 @@ impl ToolsDialog {
                 .size(theme::fs(12.5))
                 .color(theme::text_dim()),
         );
-        ui.add_space(4.0);
+        // Высота каждого участка постоянна: иначе окно по центру экрана дёргается при каждой смене текста.
+        pad_to(ui, top, HEAD_H);
         egui::ScrollArea::vertical()
             .id_salt("tools-form")
-            .max_height(250.0)
+            .max_height(FORM_H)
+            .min_scrolled_height(FORM_H)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(590.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.add_enabled_ui(!running, |ui| self.fields(ui));
             });
-        ui.add_space(2.0);
+        let actions_top = ui.cursor().top();
         if tool == Tool::Robocopy {
             if ui
                 .button(theme::icon_job(
@@ -790,6 +809,7 @@ impl ToolsDialog {
             {
                 *out = Outcome::Robocopy;
             }
+            pad_to(ui, actions_top, ACTIONS_H);
             return;
         }
         if !self.error.is_empty() {
@@ -853,6 +873,7 @@ impl ToolsDialog {
                 }
             }
         });
+        pad_to(ui, actions_top, ACTIONS_H);
     }
 
     fn path_row(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
@@ -1070,22 +1091,23 @@ impl ToolsDialog {
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if let Some(r) = &self.running {
-                    let state = if self.is_running() {
-                        "выполняется"
-                    } else {
-                        "готово"
-                    };
-                    ui.label(
-                        RichText::new(format!("{r} — {state}"))
-                            .size(theme::fs(12.5))
-                            .color(theme::text_dim()),
-                    );
-                }
+                let head = match &self.running {
+                    Some(r) => {
+                        let state = if self.is_running() {
+                            "выполняется"
+                        } else {
+                            "готово"
+                        };
+                        format!("{r} — {state}")
+                    }
+                    None => "Ход работы".to_string(),
+                };
+                ui.add(egui::Label::new(RichText::new(head).size(theme::fs(12.5)).color(theme::text_dim())).truncate());
                 egui::ScrollArea::vertical()
                     .id_salt("tools-log")
-                    .max_height(170.0)
-                    .min_scrolled_height(170.0)
+                    .max_height(LOG_H)
+                    .min_scrolled_height(LOG_H)
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1102,9 +1124,10 @@ impl ToolsDialog {
                             ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(theme::text()));
                         }
                     });
-                if self.sink.as_ref().is_some_and(Sink::is_done)
-                    && !self.log.is_empty()
-                    && ui.small_button("Скопировать журнал").clicked()
+                let can_copy = self.sink.as_ref().is_some_and(Sink::is_done) && !self.log.is_empty();
+                if ui
+                    .add_enabled(can_copy, egui::Button::new("Скопировать журнал").small())
+                    .clicked()
                 {
                     ui.ctx().copy_text(self.log.join("\n"));
                 }
@@ -1182,6 +1205,50 @@ mod tests {
         }
         d.poll();
         assert!(d.log.join("\n").contains("ba7816bf"), "{:?}", d.log);
+    }
+
+    fn height(ctx: &egui::Context, d: &mut ToolsDialog) -> f32 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 900.0))),
+            ..Default::default()
+        };
+        let mut h = 0.0;
+        let mut full = ctx.run_ui(input, |ui| {
+            d.ui(ui);
+            h = ui.min_rect().height();
+        });
+        full.textures_delta.clear();
+        h
+    }
+
+    #[test]
+    fn dialog_height_does_not_jump() {
+        let t = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::setup_fonts(&ctx);
+        let mut d = ToolsDialog::new(vec![t.path().join("x")], t.path().into(), t.path().into());
+        d.pick(Tool::ForceDel);
+        height(&ctx, &mut d);
+        let base = height(&ctx, &mut d);
+        for tool in [
+            Tool::Hashes,
+            Tool::Attrib,
+            Tool::DelFilter,
+            Tool::Chkdsk,
+            Tool::Link,
+            Tool::ListShadow,
+        ] {
+            d.pick(tool);
+            height(&ctx, &mut d);
+            let h = height(&ctx, &mut d);
+            assert!((h - base).abs() < 1.0, "{tool:?}: {h} против {base}");
+        }
+        // Работа и длинный журнал высоту не меняют.
+        d.pick(Tool::Hashes);
+        d.log = (0..500).map(|i| format!("строка {i}")).collect();
+        d.running = Some("что-то долгое".into());
+        let h = height(&ctx, &mut d);
+        assert!((h - base).abs() < 1.0, "{h} против {base}");
     }
 
     #[test]
