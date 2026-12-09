@@ -883,60 +883,123 @@ pub enum Event {
 }
 
 /// Превращает поток байтов Robocopy в строки журнала и проценты.
+///
+/// Кодировку определяем сами, по байтам: Robocopy с ключом /UNICODE пишет в канал вперемешку —
+/// часть строк в UTF-16LE (иногда со сдвигом на байт), а часть в кодировке консоли (OEM, cp866 на
+/// русской Windows). Без /UNICODE — только OEM. Признак UTF-16 — нулевой старший байт (латиница)
+/// или 0x04 (кириллица): в тексте OEM таких байтов не бывает.
+#[derive(Default)]
 pub struct Decoder {
-    unicode: bool,
     pending: Vec<u8>,
+    /// Байты OEM, ещё не переведённые в текст.
+    oem: Vec<u8>,
+    /// Знаки UTF-16, ещё не переведённые в текст (может ждать вторая половина суррогатной пары).
+    units: Vec<u16>,
+    /// Сейчас идёт участок UTF-16.
+    wide: bool,
+    /// С начала потока всё было в UTF-16 (или была метка BOM): тогда любые пары байтов — UTF-16,
+    /// включая иероглифы, у которых старший байт похож на букву.
+    pure: Option<bool>,
     line: String,
 }
 
 impl Decoder {
-    pub fn new(unicode: bool) -> Self {
-        Self {
-            unicode,
-            pending: Vec::new(),
-            line: String::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Event>) {
         self.pending.extend_from_slice(bytes);
-        let text = if self.unicode {
-            let mut units: Vec<u16> = self
-                .pending
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            // Половину суррогатной пары оставляем до следующей порции.
-            if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
-                units.pop();
+        let data = std::mem::take(&mut self.pending);
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            let Some(&next) = data.get(i + 1) else {
+                // Последний байт может оказаться половиной знака UTF-16 — ждём следующую порцию.
+                break;
+            };
+            if self.pure.is_none() {
+                if b == 0xFF && next == 0xFE {
+                    self.pure = Some(true);
+                    self.wide = true;
+                    i += 2;
+                    continue;
+                }
+                self.pure = Some(b != 0 && next == 0);
             }
-            self.pending.drain(..units.len() * 2);
-            String::from_utf16_lossy(&units)
-        } else {
-            // Режем по концу строки, чтобы не разорвать многобайтовый знак.
-            let cut = self
-                .pending
-                .iter()
-                .rposition(|b| *b == b'\r' || *b == b'\n')
-                .map_or(0, |i| i + 1);
-            let part: Vec<u8> = self.pending.drain(..cut).collect();
-            decode_oem(&part)
-        };
-        for c in text.chars() {
-            if c == '\r' || c == '\n' {
-                self.flush(out);
-            } else if c != '\u{feff}' {
-                self.line.push(c);
+            let pure = self.pure == Some(true);
+            let is_unit = if self.wide {
+                pure || matches!(next, 0x00 | 0x04 | 0xD8..=0xDF) && !(b == 0 && next == 0)
+            } else {
+                b != 0 && matches!(next, 0x00 | 0x04)
+            };
+            if is_unit {
+                self.flush_oem(out, true);
+                self.wide = true;
+                self.units.push(u16::from_le_bytes([b, next]));
+                i += 2;
+                continue;
             }
+            if self.wide {
+                self.flush_units(out, true);
+                self.wide = false;
+                self.pure = Some(false);
+            }
+            if b != 0 {
+                self.oem.push(b);
+            }
+            i += 1;
         }
+        self.pending.extend_from_slice(&data[i..]);
+        self.flush_units(out, false);
+        self.flush_oem(out, false);
     }
 
     pub fn finish(&mut self, out: &mut Vec<Event>) {
-        if !self.unicode && !self.pending.is_empty() {
-            let rest = std::mem::take(&mut self.pending);
-            self.line.push_str(&decode_oem(&rest));
+        let rest = std::mem::take(&mut self.pending);
+        if self.wide {
+            self.flush_units(out, true);
         }
+        self.oem.extend(rest.into_iter().filter(|&b| b != 0));
+        self.flush_oem(out, true);
+        self.flush_units(out, true);
         self.flush(out);
+    }
+
+    /// Переводит накопленные знаки UTF-16. Без `all` оставляет непарную первую половину суррогата.
+    fn flush_units(&mut self, out: &mut Vec<Event>, all: bool) {
+        let mut units = std::mem::take(&mut self.units);
+        if !all && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+            self.units.push(units.pop().unwrap());
+        }
+        let text = String::from_utf16_lossy(&units);
+        self.push_text(&text, out);
+    }
+
+    /// Переводит накопленные байты OEM. Без `all` — только до последнего байта ASCII, чтобы не
+    /// разорвать двухбайтовый знак (кодовые страницы CJK).
+    fn flush_oem(&mut self, out: &mut Vec<Event>, all: bool) {
+        let cut = if all {
+            self.oem.len()
+        } else {
+            self.oem.iter().rposition(|b| b.is_ascii()).map_or(0, |i| i + 1)
+        };
+        if cut == 0 {
+            return;
+        }
+        let part: Vec<u8> = self.oem.drain(..cut).collect();
+        let text = decode_oem(&part);
+        self.push_text(&text, out);
+    }
+
+    fn push_text(&mut self, text: &str, out: &mut Vec<Event>) {
+        for c in text.chars() {
+            if c == '\r' || c == '\n' {
+                self.flush(out);
+            } else if c != '\u{feff}' && c != '\0' {
+                self.line.push(c);
+            }
+        }
     }
 
     fn flush(&mut self, out: &mut Vec<Event>) {
@@ -1025,8 +1088,7 @@ pub fn run(calls: &[Vec<String>], cancel: &AtomicBool, mut on_event: impl FnMut(
                 }
             }
         });
-        let unicode = args.iter().any(|a| a.eq_ignore_ascii_case("/UNICODE"));
-        let mut dec = Decoder::new(unicode);
+        let mut dec = Decoder::new();
         let mut events = Vec::new();
         let mut killed = false;
         loop {
@@ -1240,7 +1302,7 @@ mod tests {
 
     #[test]
     fn decoder_separates_progress_from_log_lines() {
-        let mut d = Decoder::new(false);
+        let mut d = Decoder::new();
         let mut ev = Vec::new();
         d.feed(b"  New File  \t 10\ta.txt\r  0%\r 50", &mut ev);
         d.feed(b".5%\r100%  \r\n\r\n   Total", &mut ev);
@@ -1258,11 +1320,61 @@ mod tests {
     }
 
     #[test]
+    fn decoder_reads_mixed_oem_and_utf16_like_robocopy_unicode() {
+        // Так Robocopy /UNICODE /MT пишет в канал на русской Windows: шапка и строки файлов в OEM,
+        // а параметры — в UTF-16LE, причём с нечётного байта. Раньше весь поток читался как
+        // UTF-16, и журнал превращался в иероглифы.
+        fn w(t: &str) -> Vec<u8> {
+            t.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\r\n------\r\n   ROBOCOPY     ::     Robust File Copy for Windows\r\n\r\n");
+        bytes.extend_from_slice(b"  Source : C:\\tmp\\\r\n   Files : ");
+        bytes.extend(w("*.*\r\n"));
+        bytes.extend_from_slice(b" Options : ");
+        bytes.extend(w("*.* /UNICODE /S /E /MT:8 /R:2 \r\n"));
+        bytes.extend_from_slice(b"------\r\n\t  New File  \t   89.1 m\tC:\\tmp\\a.dll\r  0%  \r100%  \r\n");
+        bytes.extend(w("\tNew File\t\t 5\tC:\\tmp\\отчёт 😀.txt\r\n"));
+        bytes.extend_from_slice(b"   Files :         4         4\r\n");
+        for chunk in [1, 2, 3, 5, 7, 4096] {
+            let mut d = Decoder::new();
+            let mut ev = Vec::new();
+            for part in bytes.chunks(chunk) {
+                d.feed(part, &mut ev);
+            }
+            d.finish(&mut ev);
+            let lines: Vec<String> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Line(l) => Some(l.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "------",
+                    "   ROBOCOPY     ::     Robust File Copy for Windows",
+                    "  Source : C:\\tmp\\",
+                    "   Files : *.*",
+                    " Options : *.* /UNICODE /S /E /MT:8 /R:2",
+                    "------",
+                    "\t  New File  \t   89.1 m\tC:\\tmp\\a.dll",
+                    "\tNew File\t\t 5\tC:\\tmp\\отчёт 😀.txt",
+                    "   Files :         4         4",
+                ],
+                "порции по {chunk}"
+            );
+            assert!(ev.contains(&Event::Percent(100.0)));
+        }
+    }
+
+    #[test]
     fn decoder_reads_utf16_split_at_any_byte() {
         let text = "Новый файл\t😀 отчёт.txt\r 42%\r\n";
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         for chunk in [1, 2, 3, 5, 7] {
-            let mut d = Decoder::new(true);
+            let mut d = Decoder::new();
             let mut ev = Vec::new();
             for part in bytes.chunks(chunk) {
                 d.feed(part, &mut ev);
@@ -1331,6 +1443,39 @@ mod tests {
             "имя в Юникоде должно читаться:\n{all}"
         );
         assert!(log.is_file());
+
+        // Как у пользователя: /UNICODE /MT без журнала в файл — вывод приходит вперемешку
+        // OEM и UTF-16, журнал не должен превращаться в иероглифы.
+        let dest3 = tmp.path().join("dest3");
+        let mut o3 = RoboOptions::default();
+        for k in ["/E", "/UNICODE"] {
+            o3.set(switch(k).unwrap(), true);
+        }
+        for (k, v) in [
+            ("/COPY", "DAT"),
+            ("/DCOPY", "DAT"),
+            ("/MT", "8"),
+            ("/R", "2"),
+            ("/W", "3"),
+        ] {
+            o3.set(switch(k).unwrap(), true);
+            o3.set_value(k, v);
+        }
+        let calls = plan(&o3, &Scope::Folder { src: &src, masks: "" }, &dest3);
+        let mut lines3 = Vec::new();
+        run(&calls, &cancel, |e| {
+            if let Event::Line(l) = e {
+                lines3.push(l)
+            }
+        })
+        .unwrap();
+        let all3 = lines3.join("\n");
+        assert!(all3.contains("ROBOCOPY"), "{all3}");
+        assert!(all3.contains("/MT:8"), "{all3}");
+        assert!(
+            !all3.chars().any(|c| ('\u{2C00}'..='\u{D7FF}').contains(&c)),
+            "иероглифы в журнале:\n{all3}"
+        );
 
         // Без /UNICODE вывод в кодировке консоли тоже разбирается.
         let dest2 = tmp.path().join("dest2");
