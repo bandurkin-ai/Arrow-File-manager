@@ -483,6 +483,17 @@ impl Panel {
         self.go(ctx, path, select, true);
     }
 
+    /// Перейти в папку на диске. Если открыт сервер — сначала отключиться от него.
+    pub fn go_local(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>) {
+        if self.remote.take().is_some() {
+            // Идущая загрузка списка с сервера больше не нужна: поток доработает сам.
+            self.loading = None;
+            self.loading_since = None;
+            self.reset_view();
+        }
+        self.go(ctx, path, select, true);
+    }
+
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
     }
@@ -890,6 +901,23 @@ impl Panel {
                     }
                     if small(ui, ic::ARROW_UP, "Папка выше (Backspace)").clicked() {
                         actions.push(PanelAction::Cmd(Cmd::Up));
+                    }
+                    if self.remote.is_some()
+                        && ui
+                            .add(
+                                egui::Button::new(theme::icon_job(
+                                    ic::PLUGS,
+                                    "Отключиться",
+                                    12.5,
+                                    theme::danger(),
+                                    theme::text(),
+                                ))
+                                .min_size(egui::vec2(0.0, 26.0)),
+                            )
+                            .on_hover_text("Закрыть соединение и вернуться к дискам")
+                            .clicked()
+                    {
+                        actions.push(PanelAction::Cmd(Cmd::Disconnect));
                     }
                     ui.add_space(4.0);
 
@@ -1727,6 +1755,24 @@ mod tests {
         assert_eq!(panels[0].path, local);
         assert!(names(&panels[0]).contains(&"sub".to_string()));
         frame(&ctx, &mut panels, vec![]);
+    }
+
+    /// Диск, избранное и «Домой» из панели с сервером отключают её от сервера сразу, даже во время загрузки.
+    #[test]
+    fn local_jump_leaves_server_even_while_loading() {
+        use strela_core::remote::testserver::{sftp_server, PASS};
+        let srv = sftp_server();
+        let (_t, ctx, mut panels) = setup();
+        let local = panels[0].path.clone();
+        panels[0].connect_remote(&ctx, Pool::new(srv.profile(), PASS.into()), "/".into(), "Т".into());
+        // Не ждём окончания загрузки списка.
+        assert!(panels[0].is_remote());
+        panels[0].go_local(&ctx, local.clone(), None);
+        assert!(!panels[0].is_remote());
+        settle(&mut panels);
+        assert_eq!(panels[0].path, local);
+        assert!(panels[0].error.is_none());
+        assert!(names(&panels[0]).contains(&"sub".to_string()));
     }
 
     /// Сервер не отвечает: панель показывает ошибку, не виснет и умеет вернуться на диск.

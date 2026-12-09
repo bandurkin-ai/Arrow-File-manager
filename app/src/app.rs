@@ -665,7 +665,7 @@ impl StrelaApp {
             Cmd::Up => self.panels[a].up(ctx),
             Cmd::Back => self.panels[a].back(ctx),
             Cmd::Forward => self.panels[a].forward(ctx),
-            Cmd::Home => self.panels[a].navigate(ctx, home_dir(), None),
+            Cmd::Home => self.panels[a].go_local(ctx, home_dir(), None),
             Cmd::Copy | Cmd::Move => {
                 let sources = self.panels[a].targets();
                 if sources.is_empty() {
@@ -747,7 +747,7 @@ impl StrelaApp {
             Cmd::SamePath => {
                 let p = self.panels[a].path.clone();
                 let o = self.other();
-                self.panels[o].navigate(ctx, p, None);
+                self.panels[o].go_local(ctx, p, None);
             }
             Cmd::Filter => self.panels[a].open_filter(),
             Cmd::EditPath => self.panels[a].open_path_edit(),
@@ -1226,7 +1226,7 @@ impl StrelaApp {
         if let Some(n) = jump {
             if let Some(p) = self.favorites.get(n).cloned() {
                 let a = self.active;
-                self.panels[a].navigate(ctx, p, None);
+                self.panels[a].go_local(ctx, p, None);
             }
         }
         if !ctx.text_edit_focused() {
@@ -1298,7 +1298,7 @@ impl StrelaApp {
                             r = r.on_hover_text(format!("Свободно {} из {}", format_size(f), format_size(t)));
                         }
                         if r.clicked() {
-                            self.panels[a].navigate(ui.ctx(), d.root.clone(), None);
+                            self.panels[a].go_local(ui.ctx(), d.root.clone(), None);
                         }
                     }
 
@@ -1518,7 +1518,7 @@ impl StrelaApp {
         match act {
             Some(Act::Go(k, p)) => {
                 if dir_ok(&p) {
-                    self.panels[k].navigate(&ctx, p, None);
+                    self.panels[k].go_local(&ctx, p, None);
                 } else {
                     self.toast(&ctx, format!("Папка недоступна: {}", p.display()), true);
                 }
@@ -2392,7 +2392,7 @@ impl StrelaApp {
                 PItem::Cmd(c) => self.run(ctx, c),
                 PItem::Go(p) => {
                     let a = self.active;
-                    self.panels[a].navigate(ctx, p, None);
+                    self.panels[a].go_local(ctx, p, None);
                 }
                 PItem::Connect(id) => {
                     let mut d = ConnDialog::new(&self.connections, Some(id));
@@ -3147,7 +3147,7 @@ impl StrelaApp {
                     return false;
                 };
                 let name = name.to_string_lossy().into_owned();
-                self.panels[a].navigate(ctx, parent.to_path_buf(), Some(name));
+                self.panels[a].go_local(ctx, parent.to_path_buf(), Some(name));
                 true
             }
             Dialog::Robocopy(d) => {
