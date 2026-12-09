@@ -489,8 +489,10 @@ impl Panel {
             // Идущая загрузка списка с сервера больше не нужна: поток доработает сам.
             self.loading = None;
             self.loading_since = None;
+            self.loaded_path = PathBuf::new();
             self.reset_view();
         }
+        self.path_edit = None;
         self.go(ctx, path, select, true);
     }
 
@@ -523,6 +525,8 @@ impl Panel {
             title,
         });
         self.reset_view();
+        self.loaded_path = PathBuf::new();
+        self.path_edit = None;
         self.pending_select = None;
         self.error = None;
         self.reload(ctx);
@@ -532,6 +536,8 @@ impl Panel {
     pub fn leave_remote(&mut self, ctx: &egui::Context) {
         if self.remote.take().is_some() {
             self.loading = None;
+            self.loaded_path = PathBuf::new();
+            self.path_edit = None;
             self.reset_view();
             self.pending_select = None;
             self.error = None;
@@ -937,7 +943,10 @@ impl Panel {
                             let entered = ui.input(|i| i.key_pressed(Key::Enter));
                             let t = text.trim().trim_matches('"').to_string();
                             self.path_edit = None;
-                            if entered && !t.is_empty() && self.remote.is_some() {
+                            let winpath = t.get(1..2) == Some(":") || t.starts_with("\\\\");
+                            if entered && winpath && self.remote.is_some() && crate::app::dir_ok(Path::new(&t)) {
+                                self.go_local(ui.ctx(), PathBuf::from(&t), None);
+                            } else if entered && !t.is_empty() && self.remote.is_some() {
                                 self.navigate_remote(ui.ctx(), t.replace('\\', "/"), None);
                             } else if entered && !t.is_empty() {
                                 let p = PathBuf::from(&t);

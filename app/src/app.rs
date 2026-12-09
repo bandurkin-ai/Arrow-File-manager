@@ -1911,6 +1911,7 @@ impl StrelaApp {
                                 self.drag = Some(Drag { sources });
                             }
                         }
+                        PanelAction::OpenInTab(_) if self.panels[k].is_remote() => {}
                         PanelAction::OpenInTab(p) => {
                             self.active = k;
                             self.new_tab(ui.ctx(), k, p);
