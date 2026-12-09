@@ -43,6 +43,7 @@ pub enum Cmd {
     QuickView,
     Search,
     NewFile,
+    Edit,
     NewTab,
     CloseTab,
     NextTab,
@@ -323,6 +324,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         "Shift+F4",
         "new file touch создать файл"
     ),
+    cmd!(
+        Edit,
+        "Редактировать файл",
+        PENCIL_LINE,
+        "F4",
+        "edit notepad блокнот правка текст редактор notepad++ изменить"
+    ),
     cmd!(NewTab, "Новая вкладка", PLUS, "Ctrl+T", "tab new вкладка"),
     cmd!(CloseTab, "Закрыть вкладку", X, "Ctrl+W", "tab close вкладка"),
     cmd!(NextTab, "Следующая вкладка", TABS, "Ctrl+Tab", "tab next вкладка"),
@@ -348,6 +356,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::SHIFT, Key::F4, Cmd::NewFile),
     (Modifiers::SHIFT, Key::F5, Cmd::Robocopy),
     (Modifiers::NONE, Key::F3, Cmd::QuickView),
+    (Modifiers::NONE, Key::F4, Cmd::Edit),
     (Modifiers::COMMAND, Key::Q, Cmd::QuickView),
     (Modifiers::COMMAND, Key::T, Cmd::NewTab),
     (Modifiers::COMMAND, Key::W, Cmd::CloseTab),

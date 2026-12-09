@@ -3,6 +3,8 @@
 mod app;
 mod commands;
 mod crash;
+mod editor;
+mod highlight;
 #[cfg(windows)]
 mod notify;
 mod ops_ui;
@@ -57,6 +59,8 @@ fn parse_args() -> app::Options {
         delete_dialog: false,
         copy_dialog: false,
         appearance: false,
+        editor: None,
+        editor_find: None,
         connections: false,
         scale: None,
         font: None,
@@ -79,6 +83,8 @@ fn parse_args() -> app::Options {
             "--delete-dialog" => opts.delete_dialog = true,
             "--copy-dialog" => opts.copy_dialog = true,
             "--appearance" => opts.appearance = true,
+            "--editor" => opts.editor = args.next(),
+            "--editor-find" => opts.editor_find = args.next(),
             "--connections" => opts.connections = true,
             "--scale" => opts.scale = args.next().and_then(|v| v.parse().ok()),
             "--font" => opts.font = args.next().and_then(|v| v.parse().ok()),

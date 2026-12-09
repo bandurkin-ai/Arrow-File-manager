@@ -25,6 +25,14 @@ pub struct Palette {
     pub mark_bg: Color32,
     pub input_bg: Color32,
     pub select_bg: Color32,
+    /// Подсветка синтаксиса в редакторе.
+    pub syn_comment: Color32,
+    pub syn_string: Color32,
+    pub syn_number: Color32,
+    pub syn_keyword: Color32,
+    pub syn_type: Color32,
+    pub syn_tag: Color32,
+    pub syn_key: Color32,
 }
 
 const DARK: Palette = Palette {
@@ -46,6 +54,13 @@ const DARK: Palette = Palette {
     mark_bg: Color32::from_rgb(0x35, 0x2E, 0x22),
     input_bg: Color32::from_rgb(0x13, 0x14, 0x18),
     select_bg: Color32::from_rgb(0x2B, 0x4F, 0x91),
+    syn_comment: Color32::from_rgb(0x6A, 0x99, 0x55),
+    syn_string: Color32::from_rgb(0xCE, 0x91, 0x78),
+    syn_number: Color32::from_rgb(0xB5, 0xCE, 0xA8),
+    syn_keyword: Color32::from_rgb(0x56, 0x9C, 0xD6),
+    syn_type: Color32::from_rgb(0x4E, 0xC9, 0xB0),
+    syn_tag: Color32::from_rgb(0xC5, 0x86, 0xC0),
+    syn_key: Color32::from_rgb(0x9C, 0xDC, 0xFE),
 };
 
 const LIGHT: Palette = Palette {
@@ -67,6 +82,13 @@ const LIGHT: Palette = Palette {
     mark_bg: Color32::from_rgb(0xFD, 0xF1, 0xD8),
     input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     select_bg: Color32::from_rgb(0xB7, 0xD0, 0xFF),
+    syn_comment: Color32::from_rgb(0x5A, 0x80, 0x3C),
+    syn_string: Color32::from_rgb(0xA3, 0x48, 0x1F),
+    syn_number: Color32::from_rgb(0x09, 0x86, 0x58),
+    syn_keyword: Color32::from_rgb(0x0B, 0x5B, 0xD3),
+    syn_type: Color32::from_rgb(0x1F, 0x7A, 0x8C),
+    syn_tag: Color32::from_rgb(0x9B, 0x2F, 0x9B),
+    syn_key: Color32::from_rgb(0x1D, 0x6F, 0xA5),
 };
 
 static IS_DARK: AtomicBool = AtomicBool::new(true);
@@ -131,6 +153,27 @@ pub fn cursor_idle() -> Color32 {
 }
 pub fn mark_bg() -> Color32 {
     pal().mark_bg
+}
+pub fn syntax_comment() -> Color32 {
+    pal().syn_comment
+}
+pub fn syntax_string() -> Color32 {
+    pal().syn_string
+}
+pub fn syntax_number() -> Color32 {
+    pal().syn_number
+}
+pub fn syntax_keyword() -> Color32 {
+    pal().syn_keyword
+}
+pub fn syntax_type() -> Color32 {
+    pal().syn_type
+}
+pub fn syntax_tag() -> Color32 {
+    pal().syn_tag
+}
+pub fn syntax_key() -> Color32 {
+    pal().syn_key
 }
 
 /// Какую тему выбрал пользователь.

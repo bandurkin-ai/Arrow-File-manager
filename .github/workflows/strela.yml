@@ -114,6 +114,10 @@ jobs:
             Copy-Item screenshot-main.png (Join-Path $p 'photo_001.png') -Force
             Shot @('--quick-view', '--select', 'photo_001.png') 'screenshot-quick-view-image'
           }
+          # Редактор: настоящий исходник Rust вместо случайных байтов.
+          Copy-Item strela/core/src/util.rs (Join-Path $p 'main.rs') -Force
+          Shot @('--editor', 'main.rs') 'screenshot-editor'
+          Shot @('--editor', 'main.rs', '--editor-find', 'let', '--light') 'screenshot-editor-light'
           Get-ChildItem *.png
 
       - name: Меню Проводника (проверка)

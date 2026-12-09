@@ -225,7 +225,8 @@ impl Preview {
     }
 
     /// Рисует просмотр файла `entry` в прямоугольнике `rect`.
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, entry: Option<&Entry>) {
+    /// Возвращает `true`, если нажата кнопка «Редактировать».
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, entry: Option<&Entry>) -> bool {
         let entry = entry.filter(|e| e.name != "..");
         // Размер папки в отпечаток не входит: панель обновляет его, пока считает.
         let stamp = entry.map(|e| (e.path.clone(), if e.is_dir { 0 } else { e.size }, e.modified));
@@ -255,6 +256,7 @@ impl Preview {
 
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("preview"));
         ui.set_clip_rect(rect);
+        let mut edit = false;
         egui::Frame::new()
             .fill(theme::surface())
             .stroke(Stroke::new(1.0, theme::border()))
@@ -271,10 +273,11 @@ impl Preview {
                     );
                     return;
                 };
-                self.header(ui, e);
+                edit = self.header(ui, e);
                 ui.separator();
                 self.body(ui);
             });
+        edit
     }
 
     fn hint(&self, ui: &mut Ui, title: &str, text: &str) {
@@ -295,7 +298,9 @@ impl Preview {
         );
     }
 
-    fn header(&self, ui: &mut Ui, e: &Entry) {
+    /// Шапка просмотра; `true`, если нажата «Редактировать».
+    fn header(&self, ui: &mut Ui, e: &Entry) -> bool {
+        let mut edit = false;
         ui.horizontal(|ui| {
             let (icon, color) = if e.is_dir {
                 (egui_phosphor::regular::FOLDER, theme::folder())
@@ -336,7 +341,30 @@ impl Preview {
                         .color(theme::text_dim()),
                 );
             });
+            if matches!(self.content, Content::Text { .. }) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let job = theme::icon_job(
+                        egui_phosphor::regular::PENCIL_LINE,
+                        "Редактировать",
+                        theme::fs(12.5),
+                        theme::accent(),
+                        theme::text(),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(job)
+                                .fill(theme::surface_2())
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .on_hover_text("Открыть в редакторе (F4)")
+                        .clicked()
+                    {
+                        edit = true;
+                    }
+                });
+            }
         });
+        edit
     }
 
     fn body(&self, ui: &mut Ui) {

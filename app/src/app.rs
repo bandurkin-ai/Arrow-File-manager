@@ -14,6 +14,7 @@ use strela_core::{
 };
 
 use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
+use crate::editor::{self, Editor};
 use crate::ops_ui::{self, DeleteMode, OpsSettings, RenameDialog};
 use crate::panel::{Panel, PanelAction};
 use crate::preview::Preview;
@@ -51,6 +52,9 @@ struct Saved {
     /// Сохранённые подключения FTP/FTPS/SFTP (пароли — в хранилище Windows).
     connections: Vec<Profile>,
     next_conn: u64,
+    /// Редактор: перенос строк; Tab вставляет символ табуляции.
+    editor_wrap: bool,
+    editor_tab_char: bool,
 }
 
 impl Default for Saved {
@@ -72,6 +76,8 @@ impl Default for Saved {
             rename_rule: Default::default(),
             connections: Vec::new(),
             next_conn: 1,
+            editor_wrap: false,
+            editor_tab_char: false,
         }
     }
 }
@@ -143,6 +149,10 @@ pub struct Options {
     pub copy_dialog: bool,
     /// Окно «Внешний вид» и временные значения для скриншотов (проценты; compact/normal/roomy).
     pub appearance: bool,
+    /// Для скриншотов: открыть редактор на файле с этим именем из левой панели.
+    pub editor: Option<String>,
+    /// С `--editor`: сразу открыть поиск и замену с этим запросом.
+    pub editor_find: Option<String>,
     /// Для скриншотов: окно «Подключения» с примерами.
     pub connections: bool,
     pub scale: Option<f32>,
@@ -320,6 +330,12 @@ pub struct StrelaApp {
     notify_until: Option<f64>,
     /// Демонстрации для скриншотов CI — запускаются, когда загрузится левая панель.
     demo: Option<Options>,
+    /// Встроенный редактор: пока он открыт, он занимает место панелей.
+    editor: Option<Box<Editor>>,
+    editor_prefs: editor::Prefs,
+    /// `--editor`: открыть файл с этим именем, как только загрузится левая панель.
+    editor_on_start: Option<String>,
+    editor_find: Option<String>,
 }
 
 fn home_dir() -> PathBuf {
@@ -458,6 +474,8 @@ impl StrelaApp {
             delete_dialog: opts.delete_dialog,
             copy_dialog: opts.copy_dialog,
             appearance: opts.appearance,
+            editor: None,
+            editor_find: None,
             connections: opts.connections,
             scale: None,
             font: None,
@@ -516,6 +534,13 @@ impl StrelaApp {
             hwnd: None,
             notify_until: None,
             demo: any_demo.then_some(demo),
+            editor: None,
+            editor_prefs: editor::Prefs {
+                wrap: saved.editor_wrap,
+                tab_char: saved.editor_tab_char,
+            },
+            editor_on_start: opts.editor,
+            editor_find: opts.editor_find,
         };
         if !pending.is_empty() {
             app.open_dialog(Dialog::Resume(pending));
@@ -647,6 +672,10 @@ impl StrelaApp {
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
         let a = self.active;
+        if cmd == Cmd::Edit && self.panels[a].is_remote() {
+            self.toast(ctx, "Скачайте файл (F5), потом редактируйте", true);
+            return;
+        }
         if self.panels[a].is_remote() && Self::needs_local(cmd) {
             self.toast(ctx, "Эта команда работает только с папками на диске", true);
             return;
@@ -798,6 +827,7 @@ impl StrelaApp {
             Cmd::MarkMeasure => self.panels[a].mark_and_measure(ctx),
             Cmd::MeasureAll => self.panels[a].measure_all(ctx),
             Cmd::QuickView => self.quick_view = !self.quick_view,
+            Cmd::Edit => self.edit_cursor(ctx),
             Cmd::Search => {
                 let root = self.panels[a].path.clone();
                 self.open_dialog(Dialog::Search {
@@ -876,6 +906,36 @@ impl StrelaApp {
                 theme::set_mode(ctx, self.theme_mode);
                 self.toast(ctx, format!("Тема: {}", self.theme_mode.title()), false);
             }
+        }
+    }
+
+    /// F4: открыть файл под курсором во встроенном редакторе.
+    fn edit_cursor(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.panels[self.active]
+            .cursor_entry()
+            .filter(|e| e.name != "..")
+            .cloned()
+        else {
+            self.toast(ctx, "Выберите файл для редактирования", true);
+            return;
+        };
+        if e.is_dir {
+            self.toast(ctx, "Это папка: редактировать можно только файлы", true);
+            return;
+        }
+        self.edit_file(ctx, &e.path);
+    }
+
+    fn edit_file(&mut self, ctx: &egui::Context, path: &Path) {
+        let prefs = self.editor_prefs;
+        let ed = self.editor.get_or_insert_with(|| Box::new(Editor::new(prefs)));
+        let r = ed.open(path);
+        let empty = ed.is_empty();
+        if let Err(e) = r {
+            if empty {
+                self.editor = None;
+            }
+            self.toast(ctx, e, true);
         }
     }
 
@@ -1552,6 +1612,7 @@ impl StrelaApp {
                     for (key, cmd, label) in [
                         ("F2", Cmd::Rename, "Имя"),
                         ("F3", Cmd::QuickView, "Просмотр"),
+                        ("F4", Cmd::Edit, "Правка"),
                         ("F5", Cmd::Copy, "Копировать"),
                         ("F6", Cmd::Move, "Переместить"),
                         ("Shift+F5", Cmd::Robocopy, "Robocopy"),
@@ -1821,6 +1882,25 @@ impl StrelaApp {
         }
     }
 
+    fn editor_ui(&mut self, ui: &mut Ui) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        let events = ed.show(ui);
+        self.editor_prefs = ed.prefs;
+        let ctx = ui.ctx().clone();
+        for ev in events {
+            match ev {
+                editor::Event2::Leave => {
+                    self.editor = None;
+                    self.reload_all(&ctx);
+                }
+                editor::Event2::Toast(t, err) => self.toast(&ctx, t, err),
+                editor::Event2::Saved => self.refresh_at = Some(ctx.input(|i| i.time) + 0.2),
+            }
+        }
+    }
+
     fn panels_ui(&mut self, ui: &mut Ui) {
         let frame = egui::Frame::new().fill(theme::bg());
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -1855,6 +1935,7 @@ impl StrelaApp {
             let dragging = self.drag.is_some();
             let mut actions = Vec::new();
             let mut visible = Vec::new();
+            let mut edit_requested = false;
             for (k, &w) in widths.iter().enumerate() {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
                 let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
@@ -1865,7 +1946,9 @@ impl StrelaApp {
                     } else {
                         self.panels[self.active].cursor_entry().cloned()
                     };
-                    self.preview.show(ui, r, entry.as_ref());
+                    if self.preview.show(ui, r, entry.as_ref()) {
+                        edit_requested = true;
+                    }
                     continue;
                 }
                 if self.panels.sides[k].tabs.len() > 1 {
@@ -1920,6 +2003,9 @@ impl StrelaApp {
                 }
             }
             self.drag_ui(ui.ctx(), &visible);
+            if edit_requested {
+                self.run(ui.ctx(), Cmd::Edit);
+            }
         });
     }
 
@@ -3232,6 +3318,23 @@ impl eframe::App for StrelaApp {
             self.run(ctx, Cmd::Robocopy);
         }
         self.demo_step(ctx);
+        if self.editor_on_start.is_some() && !self.panels[0].is_loading() {
+            if let Some(name) = self.editor_on_start.take() {
+                self.active = 0;
+                self.panels[0].select_name(&name);
+                self.run(ctx, Cmd::Edit);
+                if let (Some(q), Some(ed)) = (self.editor_find.take(), self.editor.as_mut()) {
+                    ed.demo_find(&q, "let mut");
+                }
+            }
+        }
+        // Окно закрывают, а в редакторе есть несохранённое: не закрываем, а предупреждаем.
+        if ctx.input(|i| i.viewport().close_requested()) && self.screenshot.is_none() {
+            if let Some(ed) = self.editor.as_mut().filter(|e| e.has_unsaved()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ed.note_close_attempt();
+            }
+        }
         // Задание спрашивает про конфликт имён — показать окно (поверх ничего другого).
         if self.dialog.is_none() {
             if let Some((job, q)) = self.jobs.pending_question() {
@@ -3344,7 +3447,7 @@ impl eframe::App for StrelaApp {
         }
 
         // В диалоге работают только Esc (через Modal) и Enter; при перетаскивании Esc его отменяет.
-        if self.palette.is_none() && self.dialog.is_none() && self.drag.is_none() {
+        if self.palette.is_none() && self.dialog.is_none() && self.drag.is_none() && self.editor.is_none() {
             self.handle_keys(ctx);
         }
     }
@@ -3361,11 +3464,18 @@ impl eframe::App for StrelaApp {
         }
         theme::sync(&ctx);
         self.volumes.refresh(&ctx, &self.favorites);
-        self.top_bar(ui);
-        self.favorites_bar(ui);
-        self.bottom_bar(ui);
-        self.jobs_bar(ui);
-        self.panels_ui(ui);
+        if self.editor.is_some() {
+            // Редактор занимает место панелей; шапка (недоступная) и полоса заданий остаются.
+            ui.add_enabled_ui(false, |ui| self.top_bar(ui));
+            self.jobs_bar(ui);
+            self.editor_ui(ui);
+        } else {
+            self.top_bar(ui);
+            self.favorites_bar(ui);
+            self.bottom_bar(ui);
+            self.jobs_bar(ui);
+            self.panels_ui(ui);
+        }
         self.dialog_ui(&ctx);
         self.palette_ui(&ctx);
         self.toasts_ui(&ctx);
@@ -3414,6 +3524,8 @@ impl eframe::App for StrelaApp {
                 rename_rule: self.rename_rule.clone(),
                 connections: self.connections.clone(),
                 next_conn: self.next_conn,
+                editor_wrap: self.editor_prefs.wrap,
+                editor_tab_char: self.editor_prefs.tab_char,
             },
         );
     }
