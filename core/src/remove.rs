@@ -56,7 +56,9 @@ pub fn hide_all(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// Вернуть спрятанное на место (отмена фонового удаления). Если исходное имя занято — «имя (2)».
-pub fn unhide_all(pairs: &[(PathBuf, PathBuf)]) {
+/// Возвращает спрятанное, которое вернуть не удалось (путь, где оно осталось).
+pub fn unhide_all(pairs: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    let mut failed = Vec::new();
     for (hidden, orig) in pairs {
         if hidden == orig || hidden.symlink_metadata().is_err() {
             continue;
@@ -69,8 +71,11 @@ pub fn unhide_all(pairs: &[(PathBuf, PathBuf)]) {
         };
         if move_noreplace(hidden, &target).is_ok() {
             sys::clear_hidden(&target);
+        } else {
+            failed.push(hidden.clone());
         }
     }
+    failed
 }
 
 /// Дерево для удаления: файлы (и ссылки) отдельно, папки — с глубиной.
@@ -197,7 +202,12 @@ pub(crate) fn run_delete(ctx: &Ctx, spec: &JobSpec) -> io::Result<Option<UndoOp>
         }
     }
     // Что не удалилось (отмена, ошибки) — вернуть под прежним именем.
-    unhide_all(&pairs);
+    for p in unhide_all(&pairs) {
+        ctx.error(format!(
+            "Не удалось вернуть прежнее имя: осталось как {} (видно при показе скрытых, Ctrl+H)",
+            p.display()
+        ));
+    }
     Ok(None)
 }
 
@@ -282,6 +292,14 @@ fn wipe_file(ctx: &Ctx, path: &Path, size: u64, passes: u64, rng: &Mutex<XorShif
     if !md.is_file() {
         // Ссылку затирать нельзя — это затёрло бы чужой файл. Удаляем только саму ссылку.
         return remove_entry(path);
+    }
+    // Жёсткая ссылка: содержимое общее с другими именами (возможно, вне удаляемой папки).
+    if sys::file_id(path).is_some_and(|(_, links)| links > 1) {
+        remove_entry(path)?;
+        ctx.update(|p| p.done_bytes += size * passes);
+        return Err(io::Error::other(
+            "у файла есть другие имена (жёсткие ссылки) — содержимое не затёрто, удалено только это имя",
+        ));
     }
     let _ = crate::jobs::clear_readonly(path);
     let mut opts = fs::OpenOptions::new();
@@ -405,7 +423,7 @@ mod tests {
         big_tree(&victim);
         let pairs = hide_all(std::slice::from_ref(&victim));
         assert!(!victim.exists());
-        unhide_all(&pairs);
+        assert!(unhide_all(&pairs).is_empty());
         assert!(victim.join("d3/sub/f7.txt").exists());
     }
 

@@ -241,6 +241,66 @@ pub(crate) fn wide(p: &Path) -> Vec<u16> {
     prefix.iter().copied().chain(s.encode_wide()).chain(Some(0)).collect()
 }
 
+/// Идентичность файла: (том, номер файла) и число жёстких ссылок.
+/// Разные пути (junction, subst, сетевой диск, имя 8.3, ссылка) к одному файлу дают одно и то же.
+pub fn file_id(p: &Path) -> Option<((u64, u64), u64)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let w = wide(p);
+        // SAFETY: строка завершена нулём; открываем только для чтения атрибутов.
+        unsafe {
+            let h = CreateFileW(
+                w.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            let ok = GetFileInformationByHandle(h, &mut info) != 0;
+            CloseHandle(h);
+            ok.then(|| {
+                (
+                    (
+                        info.dwVolumeSerialNumber as u64,
+                        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+                    ),
+                    info.nNumberOfLinks as u64,
+                )
+            })
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok()?;
+        Some(((m.dev(), m.ino()), m.nlink()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// Два пути ведут к одному и тому же файлу или папке.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (file_id(a), file_id(b)) {
+        (Some((x, _)), Some((y, _))) => x == y,
+        _ => false,
+    }
+}
+
 /// Ставит атрибут «скрытый» (Windows); на других системах ничего не делает.
 pub fn set_hidden(p: &Path) {
     #[cfg(windows)]
@@ -405,6 +465,25 @@ mod tests {
         assert!(move_noreplace(&t.path().join("d1"), &t.path().join("d2")).is_err());
         move_noreplace(&t.path().join("d1"), &t.path().join("d3")).unwrap();
         assert!(t.path().join("d3").is_dir());
+    }
+
+    #[test]
+    fn same_file_sees_through_links() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(t.path().join("b"), b"x").unwrap();
+        assert!(same_file(&a, &a));
+        assert!(!same_file(&a, &t.path().join("b")));
+        std::fs::hard_link(&a, t.path().join("h")).unwrap();
+        assert!(same_file(&a, &t.path().join("h")));
+        assert_eq!(file_id(&a).unwrap().1, 2);
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(t.path().join("d")).unwrap();
+            std::os::unix::fs::symlink(t.path().join("d"), t.path().join("j")).unwrap();
+            assert!(same_file(&t.path().join("d"), &t.path().join("j")));
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     for item in fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
-        if crate::util::is_service_name(&name) {
+        if !show_hidden && crate::util::is_service_name(&name) {
             continue;
         }
         let path = item.path();

@@ -69,7 +69,8 @@ pub struct Scheduler {
 struct SchedState {
     waiting: Vec<u64>,
     paused: std::collections::HashSet<u64>,
-    running: usize,
+    /// Идущие задания. Те, что на паузе, место в очереди не занимают.
+    running: std::collections::HashSet<u64>,
     max_parallel: usize,
 }
 
@@ -79,7 +80,7 @@ impl Default for Scheduler {
             st: Mutex::new(SchedState {
                 waiting: Vec::new(),
                 paused: Default::default(),
-                running: 0,
+                running: Default::default(),
                 max_parallel: 1,
             }),
             cv: Condvar::new(),
@@ -103,10 +104,11 @@ impl Scheduler {
                 return false;
             }
             let next = st.waiting.iter().copied().find(|x| !st.paused.contains(x));
-            let my_turn = !st.paused.contains(&id) && (immediate || (st.running < st.max_parallel && next == Some(id)));
+            let busy = st.running.iter().filter(|x| !st.paused.contains(x)).count();
+            let my_turn = !st.paused.contains(&id) && (immediate || (busy < st.max_parallel && next == Some(id)));
             if my_turn {
                 st.waiting.retain(|&x| x != id);
-                st.running += 1;
+                st.running.insert(id);
                 self.cv.notify_all();
                 return true;
             }
@@ -125,9 +127,10 @@ impl Scheduler {
         self.cv.notify_all();
     }
 
-    pub fn release(&self) {
+    pub fn release(&self, id: u64) {
         let mut st = self.st.lock().unwrap();
-        st.running = st.running.saturating_sub(1);
+        st.running.remove(&id);
+        st.paused.remove(&id);
         self.cv.notify_all();
     }
 
@@ -217,12 +220,26 @@ mod tests {
                 assert!(s.acquire(id, false, &no));
                 order.lock().unwrap().push(id);
                 std::thread::sleep(Duration::from_millis(30));
-                s.release();
+                s.release(id);
             }));
         }
         for h in hs {
             h.join().unwrap();
         }
         assert_eq!(*order.lock().unwrap(), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn paused_running_job_frees_its_slot() {
+        let s = Scheduler::default();
+        let no = AtomicBool::new(false);
+        s.enqueue(1);
+        s.enqueue(2);
+        assert!(s.acquire(1, false, &no));
+        s.set_paused(1, true);
+        // Первое задание на паузе — второе не ждёт его.
+        assert!(s.acquire(2, false, &no));
+        s.release(2);
+        s.release(1);
     }
 }

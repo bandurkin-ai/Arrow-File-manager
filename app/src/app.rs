@@ -2460,7 +2460,11 @@ impl StrelaApp {
                 Dialog::Conflict { job, q, all } => match ops_ui::conflict_ui(ui, q, all) {
                     Some(ops_ui::ConflictChoice::Answer(action)) => {
                         if let Some(j) = self.jobs.job(*job) {
-                            j.answer(Answer { action, all: *all });
+                            j.answer(Answer {
+                                question: q.id,
+                                action,
+                                all: *all,
+                            });
                         }
                         keep = false;
                     }

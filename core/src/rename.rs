@@ -400,10 +400,17 @@ pub fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBu
         let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (a, b) in &pairs {
             if let Err(e) = move_noreplace(a, b) {
+                let mut stuck = Vec::new();
                 for (x, y) in done.iter().rev() {
-                    let _ = move_noreplace(x, y);
+                    if move_noreplace(x, y).is_err() {
+                        stuck.push(x.display().to_string());
+                    }
                 }
-                return Err(err(a, b, e));
+                let mut msg = err(a, b, e);
+                if !stuck.is_empty() {
+                    msg.push_str(&format!(". Не удалось вернуть прежние имена: {}", stuck.join(", ")));
+                }
+                return Err(msg);
             }
             done.push((b.clone(), a.clone()));
         }
@@ -437,11 +444,20 @@ pub fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBu
     }
     if let Some(f) = failure {
         // Откат: новые имена → временные → исходные.
+        let mut stuck = Vec::new();
         for i in (0..phase2).rev() {
-            let _ = move_noreplace(&pairs[i].1, &temps[i]);
+            if move_noreplace(&pairs[i].1, &temps[i]).is_err() {
+                stuck.push(pairs[i].1.clone());
+            }
         }
         for i in (0..phase1).rev() {
-            let _ = move_noreplace(&temps[i], &pairs[i].0);
+            if temps[i].symlink_metadata().is_ok() && move_noreplace(&temps[i], &pairs[i].0).is_err() {
+                stuck.push(temps[i].clone());
+            }
+        }
+        if !stuck.is_empty() {
+            let list: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
+            return Err(format!("{f}. Не удалось вернуть прежние имена: {}", list.join(", ")));
         }
         return Err(f);
     }

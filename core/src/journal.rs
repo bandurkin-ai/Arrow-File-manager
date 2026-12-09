@@ -30,17 +30,49 @@ pub struct Pending {
 pub struct Store {
     dir: PathBuf,
     lock: Mutex<()>,
+    /// Номер слота этого окна. Каждое запущенное окно держит свой слот (`instance-N.lock`) и свой
+    /// список незавершённых заданий: второе окно не видит и не продолжает задания первого.
+    slot: usize,
+    _owner: Option<fs::File>,
 }
+
+/// Сколько окон одновременно ведут свои списки незавершённых заданий.
+const SLOTS: usize = 16;
 
 /// Журнал не растёт бесконечно: при превышении остаётся последняя половина.
 const MAX_LOG: u64 = 2 << 20;
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        let mut owner = None;
+        let mut slot = SLOTS;
+        for k in 0..SLOTS {
+            let Ok(f) = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(format!("instance-{k}.lock")))
+            else {
+                continue;
+            };
+            if f.try_lock().is_ok() {
+                owner = Some(f);
+                slot = k;
+                break;
+            }
+        }
         Self {
             dir,
             lock: Mutex::new(()),
+            slot,
+            _owner: owner,
         }
+    }
+
+    /// Слот не достался (открыто слишком много окон) — список заданий не ведётся.
+    fn enabled(&self) -> bool {
+        self.slot < SLOTS
     }
 
     pub fn dir(&self) -> &Path {
@@ -52,7 +84,11 @@ impl Store {
     }
 
     fn pending_path(&self) -> PathBuf {
-        self.dir.join("pending.json")
+        if self.slot == 0 {
+            self.dir.join("pending.json")
+        } else {
+            self.dir.join(format!("pending-{}.json", self.slot))
+        }
     }
 
     pub fn pending(&self) -> Vec<Pending> {
@@ -61,20 +97,37 @@ impl Store {
     }
 
     fn read_pending(&self) -> Vec<Pending> {
-        fs::read(self.pending_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        if !self.enabled() {
+            return Vec::new();
+        }
+        let Ok(bytes) = fs::read(self.pending_path()) else {
+            return Vec::new();
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(_) => {
+                // Испорченный файл не затираем: откладываем для разбора.
+                let mut bad = self.pending_path().into_os_string();
+                bad.push(".bad");
+                let _ = fs::rename(self.pending_path(), bad);
+                Vec::new()
+            }
+        }
     }
 
     fn write_pending(&self, list: &[Pending]) {
+        if !self.enabled() {
+            return;
+        }
         let _ = fs::create_dir_all(&self.dir);
         if list.is_empty() {
             let _ = fs::remove_file(self.pending_path());
             return;
         }
         // Пишем во временный файл и переименовываем: при сбое старый список не портится.
-        let tmp = self.dir.join("pending.json.tmp");
+        let mut tmp = self.pending_path().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
         if let Ok(b) = serde_json::to_vec_pretty(list) {
             if fs::write(&tmp, b).is_ok() {
                 let _ = fs::rename(&tmp, self.pending_path());
@@ -181,10 +234,17 @@ mod tests {
             title: "y".into(),
             spec,
         });
+        // Второе окно при живом первом не видит его задания.
+        let second = Store::new(t.path().join("data"));
+        assert!(second.pending().is_empty());
+        drop(second);
+        drop(s);
+        // После «сбоя» первого окна следующее окно получает его слот и его задания.
         let again = Store::new(t.path().join("data"));
         assert_eq!(again.pending().len(), 2);
         again.remove(1);
-        assert_eq!(s.pending().iter().map(|p| p.key).collect::<Vec<_>>(), [2]);
+        assert_eq!(again.pending().iter().map(|p| p.key).collect::<Vec<_>>(), [2]);
+        let s = again;
         s.log(&["one".into(), "two".into()]);
         s.log(&["three".into()]);
         assert_eq!(s.log_tail(2), ["two", "three"]);

@@ -244,6 +244,8 @@ impl Progress {
 /// Вопрос «файл уже есть — что делать?».
 #[derive(Clone, Debug)]
 pub struct Question {
+    /// Номер вопроса: ответ на устаревший вопрос отбрасывается.
+    pub id: u64,
     pub src: PathBuf,
     pub dst: PathBuf,
     pub is_dir: bool,
@@ -255,6 +257,8 @@ pub struct Question {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
+    /// На какой вопрос (`Question::id`).
+    pub question: u64,
     /// Overwrite, Skip, Rename или OverwriteOlder.
     pub action: Conflict,
     /// Применить ко всем следующим конфликтам этого задания.
@@ -498,7 +502,7 @@ impl JobManager {
         for p in list {
             if p.spec.background {
                 if let Some(pairs) = &p.spec.pairs {
-                    crate::remove::unhide_all(pairs);
+                    let _ = crate::remove::unhide_all(pairs);
                 }
             }
             if let Some(s) = &self.store {
@@ -570,7 +574,9 @@ impl JobManager {
                 let res = if heavy && !sched.acquire(id, spec.opts.immediate, &ctx.cancel) {
                     // Отменено, не дождавшись очереди: спрятанное для удаления — вернуть.
                     if let (true, Some(pairs)) = (spec.background, &spec.pairs) {
-                        crate::remove::unhide_all(pairs);
+                        for p in crate::remove::unhide_all(pairs) {
+                            ctx.error(format!("Не удалось вернуть прежнее имя: осталось как {}", p.display()));
+                        }
                     }
                     Ok(None)
                 } else {
@@ -595,7 +601,7 @@ impl JobManager {
                         JobKind::Robocopy => Err(io::Error::other("Robocopy запускается через start_robocopy")),
                     };
                     if heavy {
-                        sched.release();
+                        sched.release(id);
                     }
                     r
                 };
@@ -916,7 +922,10 @@ impl Ctx {
     }
 
     /// Задать вопрос интерфейсу и ждать ответа. None — задание отменили.
-    fn ask(&self, q: Question) -> Option<Answer> {
+    fn ask(&self, mut q: Question) -> Option<Answer> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        q.id = id;
         *self.asker.answer.lock().unwrap() = None;
         *self.asker.question.lock().unwrap() = Some(q);
         (self.notify)();
@@ -925,13 +934,15 @@ impl Ctx {
             if self.cancelled() {
                 break None;
             }
-            if let Some(x) = a.take() {
-                break Some(x);
+            match a.take() {
+                Some(x) if x.question == id => break Some(x),
+                _ => {}
             }
             a = self.asker.cv.wait_timeout(a, Duration::from_millis(200)).unwrap().0;
         };
-        drop(a);
+        // Вопрос снимается под тем же замком, что и ответ: окно не увидит его после ответа.
         *self.asker.question.lock().unwrap() = None;
+        drop(a);
         res
     }
 }
@@ -963,6 +974,30 @@ pub(crate) fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// `dest` лежит внутри `src` (с учётом других путей к той же папке).
+fn inside_by_identity(src: &Path, dest: &Path) -> bool {
+    let Some((id, _)) = sys::file_id(src) else { return false };
+    dest.ancestors().any(|a| sys::file_id(a).is_some_and(|(x, _)| x == id))
+}
+
+/// Содержимое двух файлов совпадает (xxHash3).
+fn same_content(a: &Path, b: &Path) -> bool {
+    fn hash(p: &Path) -> Option<u128> {
+        use std::io::Read;
+        let mut f = fs::File::open(p).ok()?;
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            match f.read(&mut buf).ok()? {
+                0 => break,
+                n => h.update(&buf[..n]),
+            }
+        }
+        Some(h.digest128())
+    }
+    matches!((hash(a), hash(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Решение по конфликту имён.
@@ -1021,6 +1056,7 @@ impl Ctx {
             return Some(decide(policy, smd, dmd));
         }
         let q = Question {
+            id: 0,
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
             is_dir: smd.is_dir() && dmd.is_dir(),
@@ -1057,6 +1093,7 @@ enum Step {
     /// Уже скопирован (продолжение после сбоя): у перемещения источник можно удалять.
     Done {
         src: PathBuf,
+        dst: PathBuf,
         size: u64,
     },
 }
@@ -1121,9 +1158,21 @@ impl Planner<'_> {
                 }
             }
             Ok(dmd) => {
-                if self.resume && identical(&smd, &dmd) {
+                // Тот же файл под другим путём (junction, subst, сетевой диск): заменять его
+                // самим собой, а потом удалять «источник» — значит потерять его.
+                if sys::same_file(src, &dst) {
+                    self.ctx.error(format!(
+                        "{}: источник и назначение — один и тот же объект",
+                        src.display()
+                    ));
+                    return Ok(());
+                }
+                // Продолжение: такой же файл уже в назначении. У перемещения источник потом удаляется —
+                // поэтому сверяем содержимое, а не только размер и время.
+                if self.resume && identical(&smd, &dmd) && (!self.is_move || same_content(src, &dst)) {
                     self.steps.push(Step::Done {
                         src: src.to_path_buf(),
+                        dst: dst.clone(),
                         size: smd.len(),
                     });
                     return Ok(());
@@ -1260,8 +1309,9 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
                         continue;
                     }
                 };
-                let same_dir = src.parent().map(path_key).as_ref() == Some(&dest_key);
-                if smd.is_dir() && dest_key.starts_with(path_key(src)) {
+                let same_dir = src.parent().map(path_key).as_ref() == Some(&dest_key)
+                    || src.parent().is_some_and(|p| sys::same_file(p, dest));
+                if smd.is_dir() && (dest_key.starts_with(path_key(src)) || inside_by_identity(src, dest)) {
                     ctx.error(format!("Нельзя скопировать «{name}» внутрь самой себя"));
                     continue;
                 }
@@ -1310,12 +1360,15 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
     let verify = ctx.opts.verify;
     let mut files: Vec<(&Path, &Path, u64, bool)> = Vec::new();
     let mut done_bytes = 0u64;
-    let mut done_srcs: Vec<&Path> = Vec::new();
+    let mut done_srcs: Vec<(&Path, &Path)> = Vec::new();
+    // Папки, которые не удалось создать: их источники при перемещении не трогаем.
+    let mut failed_dirs: HashSet<&Path> = HashSet::new();
     for step in &planner.steps {
         match step {
-            Step::Dir { dst, .. } => {
+            Step::Dir { src, dst } => {
                 if let Err(e) = fs::create_dir_all(dst) {
                     ctx.error(format!("{}: {e}", dst.display()));
+                    failed_dirs.insert(src);
                 }
             }
             Step::File {
@@ -1324,9 +1377,9 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
                 size,
                 replace,
             } => files.push((src, dst, *size, *replace)),
-            Step::Done { src, size } => {
+            Step::Done { src, dst, size } => {
                 done_bytes += size;
-                done_srcs.push(src);
+                done_srcs.push((src, dst));
             }
         }
     }
@@ -1349,15 +1402,25 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
 
     // 4. Перемещение: удаляем только то, что точно есть в назначении.
     if is_move {
-        let sources = copied.iter().map(|&i| files[i].0).chain(done_srcs.iter().copied());
-        for src in sources {
+        let sources = copied
+            .iter()
+            .map(|&i| (files[i].0, files[i].1))
+            .chain(done_srcs.iter().copied());
+        for (src, dst) in sources {
+            // Последняя проверка: копия на месте и это не сам источник под другим именем.
+            if dst.symlink_metadata().is_err() || sys::same_file(src, dst) {
+                ctx.error(format!("{}: копия не найдена — источник оставлен", src.display()));
+                continue;
+            }
             if let Err(e) = remove_file_force(src) {
                 ctx.error(format!("Не удалось удалить источник {}: {e}", src.display()));
             }
         }
         for step in planner.steps.iter().rev() {
             if let Step::Dir { src, .. } = step {
-                let _ = fs::remove_dir(src); // только пустые
+                if !failed_dirs.contains(src.as_path()) {
+                    let _ = fs::remove_dir(src); // только пустые
+                }
             }
         }
     }
@@ -1367,10 +1430,12 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
 /// Что откатывать: перенесённое целиком или созданные копии.
 fn undo_for(is_move: bool, pairs: &[(PathBuf, PathBuf)], existed: &[bool]) -> Option<UndoOp> {
     if is_move {
+        // Объединённое с уже существовавшей папкой не возвращаем: ушли бы и чужие файлы.
         let back: Vec<(PathBuf, PathBuf)> = pairs
             .iter()
-            .filter(|(s, t)| s.symlink_metadata().is_err() && t.symlink_metadata().is_ok())
-            .map(|(s, t)| (t.clone(), s.clone()))
+            .zip(existed)
+            .filter(|((s, t), ex)| !**ex && s.symlink_metadata().is_err() && t.symlink_metadata().is_ok())
+            .map(|((s, t), _)| (t.clone(), s.clone()))
             .collect();
         Some(UndoOp::Move(back))
     } else {
@@ -1628,7 +1693,11 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -
 }
 
 pub(crate) fn clear_readonly(p: &Path) -> io::Result<()> {
-    let mut perm = fs::metadata(p)?.permissions();
+    let md = fs::symlink_metadata(p)?;
+    if md.file_type().is_symlink() {
+        return Ok(()); // атрибуты цели ссылки не трогаем
+    }
+    let mut perm = md.permissions();
     if perm.readonly() {
         #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);

@@ -662,6 +662,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = OpsSettings::default();
         let q = Question {
+            id: 1,
             src: "a/x.txt".into(),
             dst: "b/x.txt".into(),
             is_dir: false,

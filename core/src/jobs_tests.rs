@@ -350,11 +350,13 @@ fn ask_conflict_for_all() {
             // Первый — заменить, дальше — пропускать всё.
             let a = if asked == 1 {
                 Answer {
+                    question: q.id,
                     action: Conflict::Overwrite,
                     all: false,
                 }
             } else {
                 Answer {
+                    question: q.id,
                     action: Conflict::Skip,
                     all: true,
                 }
@@ -506,6 +508,13 @@ fn move_merges_into_existing_folder_and_undo_returns_it() {
     let UndoOp::Move(pairs) = &undo[0].1 else { panic!() };
     // Папка объединена с существующей — целиком её не вернуть; файл — да.
     assert!(pairs.contains(&(b.join("solo.txt"), a.join("solo.txt"))));
+    // Отмена не уносит то, что лежало в папке назначения до перемещения.
+    assert!(
+        !pairs
+            .iter()
+            .any(|(d, _)| d == &b.join("docs") || d == &b.join("docs/same.txt") || d == &b.join("docs/other.txt")),
+        "{pairs:?}"
+    );
     let mut back = JobSpec::new(JobKind::Move, vec![], Some(a.clone()), opts(Conflict::Rename));
     back.pairs = Some(pairs.clone());
     m.start_spec(back);
@@ -571,6 +580,7 @@ fn resume_after_crash_finishes_without_duplicates() {
         title: "x".into(),
         spec,
     });
+    drop(store); // окно «упало»: слот свободен
     let mut m = JobManager::new(|| {}).with_store(Store::new(t.path().join("data")));
     let pending = m.pending();
     assert_eq!(pending.len(), 1);
@@ -626,4 +636,75 @@ fn copy_into_hdd_mode_uses_one_worker_and_matches() {
     m.start_spec(JobSpec::new(JobKind::Copy, vec![a.clone()], Some(b.clone()), o));
     wait(&m);
     assert_eq!(files_in(&b.join("a")).len(), 50);
+}
+
+#[cfg(unix)]
+#[test]
+fn move_onto_itself_through_a_link_keeps_the_file() {
+    // Ревью: «Заменить» при перемещении в ту же папку по другому пути удаляло файл.
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    fs::create_dir_all(&a).unwrap();
+    fs::write(a.join("f.txt"), b"precious").unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&a, &link).unwrap();
+    for kind in [JobKind::Move, JobKind::Copy] {
+        let mut m = JobManager::new(|| {});
+        m.start_spec(JobSpec::new(
+            kind,
+            vec![a.join("f.txt")],
+            Some(link.clone()),
+            opts(Conflict::Overwrite),
+        ));
+        wait(&m);
+        assert_eq!(fs::read(a.join("f.txt")).unwrap(), b"precious", "{kind:?}");
+    }
+    // И папка — в саму себя через ссылку.
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::write(a.join("sub/g.txt"), b"g").unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Move,
+        vec![a.join("sub")],
+        Some(link.clone()),
+        opts(Conflict::Overwrite),
+    ));
+    wait(&m);
+    assert_eq!(fs::read(a.join("sub/g.txt")).unwrap(), b"g");
+}
+
+#[test]
+fn resume_move_does_not_trust_size_and_date_alone() {
+    // Ревью: при продолжении файл с тем же размером и датой считался готовым, и источник удалялся.
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    fs::create_dir_all(a.join("set")).unwrap();
+    fs::create_dir_all(b.join("set")).unwrap();
+    let src = a.join("set/f.bin");
+    let dst = b.join("set/f.bin");
+    fs::write(&src, b"AAAA-real").unwrap();
+    fs::write(&dst, b"BBBB-fake").unwrap();
+    let mt = fs::metadata(&src).unwrap().modified().unwrap();
+    File::options()
+        .write(true)
+        .open(&dst)
+        .unwrap()
+        .set_modified(mt)
+        .unwrap();
+    let mut spec = JobSpec::new(
+        JobKind::Move,
+        vec![a.join("set")],
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    );
+    spec.pairs = Some(vec![(a.join("set"), b.join("set"))]);
+    spec.resume = true;
+    let mut m = JobManager::new(|| {});
+    m.start_spec(spec);
+    wait(&m);
+    // Содержимое разное: настоящий файл не потерян — либо перенесён, либо остался в источнике.
+    let mut paths = vec![src.clone()];
+    paths.extend(fs::read_dir(b.join("set")).unwrap().flatten().map(|e| e.path()));
+    let found: Vec<Vec<u8>> = paths.iter().filter_map(|p| fs::read(p).ok()).collect();
+    assert!(found.iter().any(|d| d == b"AAAA-real"), "настоящий файл потерян");
 }
