@@ -7,9 +7,13 @@ license.workspace = true
 [dependencies]
 trash = "5"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+regex = "1"
+kamadak-exif = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
 
 [dev-dependencies]
 tempfile = "3"

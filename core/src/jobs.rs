@@ -1,24 +1,37 @@
-//! Файловые операции в фоновых потоках: копирование, перемещение,
-//! удаление в корзину и навсегда. Прогресс и отмена через общий стейт.
+//! Файловые операции в фоновых потоках: копирование, перемещение, удаление
+//! (в корзину, навсегда в фоне, с затиранием). Очередь с паузой и приоритетом,
+//! ограничение скорости и потоков, проверка копии по xxHash, окно конфликтов,
+//! продолжение после сбоя, журнал и отмена.
+//!
+//! Главное правило: файлы не теряются. Копия пишется во временный файл рядом и только
+//! целиком (и после проверки) получает настоящее имя; существующий файл заменяется
+//! одним переименованием; источник перемещения удаляется только после успешной копии.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
 
-use crate::util::unique_name_with;
+use crate::journal::{Pending, Store};
+use crate::sys::{self, move_noreplace, DiskKind};
+use crate::throttle::{Limiter, Scheduler};
+use crate::undo::UndoOp;
+use crate::util::{format_size, unique_name_with};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobKind {
     Copy,
     Move,
     Trash,
     Delete,
+    /// Удаление с затиранием содержимого.
+    Wipe,
     Robocopy,
 }
 
@@ -29,22 +42,123 @@ impl JobKind {
             JobKind::Move => "Перемещение",
             JobKind::Trash => "В корзину",
             JobKind::Delete => "Удаление",
+            JobKind::Wipe => "Затирание",
             JobKind::Robocopy => "Robocopy",
         }
     }
 }
 
 /// Что делать, если файл с таким именем уже есть.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Conflict {
     Overwrite,
     Skip,
     #[default]
     Rename,
+    /// Заменить, только если копируемый файл новее.
+    OverwriteOlder,
+    /// Спросить (окно с выбором «для всех»).
+    Ask,
+}
+
+impl Conflict {
+    pub fn title(self) -> &'static str {
+        match self {
+            Conflict::Overwrite => "Заменить",
+            Conflict::Skip => "Пропустить",
+            Conflict::Rename => "Сохранить оба",
+            Conflict::OverwriteOlder => "Заменить старые",
+            Conflict::Ask => "Спросить",
+        }
+    }
+}
+
+/// Приоритет ввода-вывода.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IoPriority {
+    #[default]
+    Normal,
+    /// Всегда фоновый (как Windows Update).
+    Low,
+    /// Фоновый, только пока ПК занят: человек работает в другой программе или процессор загружен.
+    Auto,
+}
+
+/// Настройки операции.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopyOptions {
+    pub conflict: Conflict,
+    /// Сверить копию с оригиналом по xxHash3 до того, как она получит настоящее имя.
+    pub verify: bool,
+    /// Байт в секунду на задание; 0 — без ограничения.
+    pub speed_limit: u64,
+    /// Потоков копирования; 0 — по типу диска.
+    pub threads: usize,
+    /// Тип диска вручную; None — определить.
+    pub disk: Option<DiskKind>,
+    /// Файлы от этого размера копируются мимо кеша Windows; 0 — никогда.
+    pub no_cache_from: u64,
+    pub priority: IoPriority,
+    /// Затирание: 1 проход (случайные данные) или 3 (нули, единицы, случайные).
+    pub wipe_passes: u8,
+    /// Сразу, вне очереди.
+    pub immediate: bool,
+}
+
+impl Default for CopyOptions {
+    fn default() -> Self {
+        Self {
+            conflict: Conflict::Rename,
+            verify: false,
+            speed_limit: 0,
+            threads: 0,
+            disk: None,
+            no_cache_from: 1 << 30,
+            priority: IoPriority::Normal,
+            wipe_passes: 1,
+            immediate: false,
+        }
+    }
+}
+
+/// Что сделать: всё, что нужно, чтобы запустить (и перезапустить после сбоя) задание.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub kind: JobKind,
+    pub sources: Vec<PathBuf>,
+    pub dest: Option<PathBuf>,
+    pub opts: CopyOptions,
+    /// Готовые пары (источник, цель). Копирование/перемещение: цели уже выбраны
+    /// (продолжение после сбоя, отмена перемещения). Фоновое удаление: (спрятанное, исходное имя).
+    #[serde(default)]
+    pub pairs: Option<Vec<(PathBuf, PathBuf)>>,
+    /// Продолжение: файл назначения того же размера и времени считается уже скопированным.
+    #[serde(default)]
+    pub resume: bool,
+    /// Удаление навсегда в фоне: объекты сразу прячутся и пропадают из списка.
+    #[serde(default)]
+    pub background: bool,
+}
+
+impl JobSpec {
+    pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, opts: CopyOptions) -> Self {
+        Self {
+            kind,
+            sources,
+            dest,
+            opts,
+            pairs: None,
+            resume: false,
+            background: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum JobState {
+    /// Ждёт своей очереди.
+    Queued,
     #[default]
     Scanning,
     Running,
@@ -55,14 +169,14 @@ pub enum JobState {
 
 impl JobState {
     pub fn is_finished(&self) -> bool {
-        !matches!(self, JobState::Scanning | JobState::Running)
+        !matches!(self, JobState::Queued | JobState::Scanning | JobState::Running)
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     pub state: JobState,
-    /// Когда закончился подсчёт и началась сама работа — от этого момента считается скорость.
+    /// Когда закончился подсчёт и началась сама работа.
     pub running_since: Option<Instant>,
     pub total_bytes: u64,
     pub done_bytes: u64,
@@ -72,15 +186,20 @@ pub struct Progress {
     pub errors: Vec<String>,
     /// Robocopy: процент копирования текущего файла.
     pub file_percent: Option<f32>,
-    /// Итог одной строкой (Robocopy: расшифровка кода возврата).
+    /// Итог одной строкой.
     pub note: String,
+    pub paused: bool,
+    /// Сглаженная скорость, байт/с.
+    speed_bps: f64,
+    sample: Option<(Instant, u64)>,
+    /// Пропущено из-за конфликтов имён.
+    pub skipped: u64,
 }
 
 impl Progress {
-    /// Средняя скорость, байт/с (пока задача идёт и успела что-то скопировать).
+    /// Текущая скорость, байт/с (сглаженная за последние секунды).
     pub fn speed(&self) -> Option<f64> {
-        let secs = self.running_since?.elapsed().as_secs_f64();
-        (self.state == JobState::Running && secs > 0.2 && self.done_bytes > 0).then(|| self.done_bytes as f64 / secs)
+        (self.state == JobState::Running && !self.paused && self.speed_bps > 1.0).then_some(self.speed_bps)
     }
 
     /// Сколько осталось при текущей скорости.
@@ -91,15 +210,75 @@ impl Progress {
 
     pub fn fraction(&self) -> f32 {
         if self.total_bytes > 0 {
-            (self.done_bytes as f64 / self.total_bytes as f64) as f32
+            (self.done_bytes as f64 / self.total_bytes as f64).min(1.0) as f32
         } else if self.total_items > 0 {
-            (self.done_items as f64 / self.total_items as f64) as f32
+            (self.done_items as f64 / self.total_items as f64).min(1.0) as f32
         } else if self.state.is_finished() {
             1.0
         } else {
             0.0
         }
     }
+
+    fn sample_speed(&mut self) {
+        let now = Instant::now();
+        match self.sample {
+            None => self.sample = Some((now, self.done_bytes)),
+            Some((t, b)) => {
+                let dt = now.duration_since(t).as_secs_f64();
+                if dt >= 0.5 {
+                    let v = self.done_bytes.saturating_sub(b) as f64 / dt;
+                    // Первый замер — как есть, дальше сглаживаем.
+                    self.speed_bps = if self.speed_bps <= 0.0 {
+                        v
+                    } else {
+                        self.speed_bps * 0.7 + v * 0.3
+                    };
+                    self.sample = Some((now, self.done_bytes));
+                }
+            }
+        }
+    }
+}
+
+/// Вопрос «файл уже есть — что делать?».
+#[derive(Clone, Debug)]
+pub struct Question {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub is_dir: bool,
+    pub src_size: u64,
+    pub dst_size: u64,
+    pub src_time: Option<SystemTime>,
+    pub dst_time: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// Overwrite, Skip, Rename или OverwriteOlder.
+    pub action: Conflict,
+    /// Применить ко всем следующим конфликтам этого задания.
+    pub all: bool,
+}
+
+#[derive(Default)]
+struct Asker {
+    question: Mutex<Option<Question>>,
+    answer: Mutex<Option<Answer>>,
+    cv: Condvar,
+}
+
+/// Итог завершённого задания — для уведомления.
+#[derive(Clone, Debug)]
+pub struct Finished {
+    pub id: u64,
+    pub kind: JobKind,
+    pub title: String,
+    pub state: JobState,
+    pub errors: usize,
+    pub bytes: u64,
+    pub items: u64,
+    pub duration: Duration,
 }
 
 pub struct Job {
@@ -110,7 +289,12 @@ pub struct Job {
     pub started: Instant,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     log: Arc<Mutex<Vec<String>>>,
+    limiter: Arc<Limiter>,
+    asker: Arc<Asker>,
+    sched: Arc<Scheduler>,
+    undo: Arc<Mutex<Option<UndoOp>>>,
 }
 
 impl Job {
@@ -132,9 +316,39 @@ impl Job {
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        // Разбудить задание, ждущее ответа на вопрос.
+        self.asker.cv.notify_all();
     }
     pub fn is_finished(&self) -> bool {
         self.progress.lock().unwrap().state.is_finished()
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Ordering::Relaxed);
+        self.sched.set_paused(self.id, on);
+        let mut p = self.progress.lock().unwrap();
+        p.paused = on;
+        p.sample = None;
+    }
+    pub fn speed_limit(&self) -> u64 {
+        self.limiter.limit()
+    }
+    pub fn set_speed_limit(&self, bps: u64) {
+        self.limiter.set_limit(bps);
+    }
+    /// Место в очереди (1 — следующее), если ещё ждёт.
+    pub fn queue_position(&self) -> Option<usize> {
+        self.sched.position(self.id)
+    }
+    /// Вопрос о конфликте имён, если задание ждёт ответа.
+    pub fn question(&self) -> Option<Question> {
+        self.asker.question.lock().unwrap().clone()
+    }
+    pub fn answer(&self, a: Answer) {
+        *self.asker.answer.lock().unwrap() = Some(a);
+        self.asker.cv.notify_all();
     }
 }
 
@@ -146,6 +360,9 @@ pub struct JobManager {
     notify: Notify,
     /// Растёт при каждом завершении задачи — GUI по нему обновляет панели.
     finished_gen: Arc<AtomicU64>,
+    sched: Arc<Scheduler>,
+    store: Option<Arc<Store>>,
+    finished: Arc<Mutex<Vec<Finished>>>,
 }
 
 impl JobManager {
@@ -155,11 +372,28 @@ impl JobManager {
             next_id: 1,
             notify: Arc::new(notify),
             finished_gen: Arc::new(AtomicU64::new(0)),
+            sched: Arc::new(Scheduler::default()),
+            store: None,
+            finished: Arc::default(),
         }
+    }
+
+    /// Хранить незавершённые задания и журнал операций в этой папке.
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = Some(Arc::new(store));
+        self
+    }
+
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_deref()
     }
 
     pub fn jobs(&self) -> &[Job] {
         &self.jobs
+    }
+
+    pub fn job(&self, id: u64) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
     }
 
     pub fn finished_generation(&self) -> u64 {
@@ -171,9 +405,47 @@ impl JobManager {
     }
 
     pub fn cancel(&self, id: u64) {
-        if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+        if let Some(j) = self.job(id) {
             j.cancel();
         }
+    }
+
+    pub fn set_paused(&self, id: u64, on: bool) {
+        if let Some(j) = self.job(id) {
+            j.set_paused(on);
+        }
+    }
+
+    pub fn move_first(&self, id: u64) {
+        self.sched.move_first(id);
+    }
+
+    pub fn move_up(&self, id: u64) {
+        self.sched.move_up(id);
+    }
+
+    /// Сколько тяжёлых заданий выполнять одновременно (по умолчанию 1).
+    pub fn set_max_parallel(&self, n: usize) {
+        self.sched.set_max_parallel(n);
+    }
+
+    /// Первое задание, ждущее ответа на вопрос о конфликте.
+    pub fn pending_question(&self) -> Option<(u64, Question)> {
+        self.jobs.iter().find_map(|j| j.question().map(|q| (j.id, q)))
+    }
+
+    /// Действия для отмены из завершившихся заданий (каждое отдаётся один раз).
+    pub fn take_undo(&self) -> Vec<(String, UndoOp)> {
+        self.jobs
+            .iter()
+            .filter(|j| j.is_finished())
+            .filter_map(|j| j.undo.lock().unwrap().take().map(|op| (j.title.clone(), op)))
+            .collect()
+    }
+
+    /// Итоги заданий, завершившихся с прошлого вызова.
+    pub fn take_finished(&self) -> Vec<Finished> {
+        std::mem::take(&mut *self.finished.lock().unwrap())
     }
 
     /// Убирает завершённые без ошибок задачи старше `secs` секунд.
@@ -181,49 +453,182 @@ impl JobManager {
     pub fn prune(&mut self, secs: f32) {
         self.jobs.retain(|j| {
             let p = j.progress();
+            let undo_left = j.undo.lock().unwrap().is_some();
             j.kind == JobKind::Robocopy
+                || undo_left
                 || !(p.state == JobState::Done && p.errors.is_empty() && j.started.elapsed().as_secs_f32() > secs)
         });
     }
 
     pub fn dismiss(&mut self, id: u64) {
-        self.jobs.retain(|j| j.id != id || !j.is_finished());
+        self.jobs
+            .retain(|j| j.id != id || !j.is_finished() || j.undo.lock().unwrap().is_some());
     }
 
+    /// Запуск с настройками по умолчанию.
     pub fn start(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, conflict: Conflict) -> u64 {
+        let opts = CopyOptions {
+            conflict,
+            ..Default::default()
+        };
+        self.start_spec(JobSpec::new(kind, sources, dest, opts))
+    }
+
+    /// Незавершённые задания с прошлого запуска.
+    pub fn pending(&self) -> Vec<Pending> {
+        self.store.as_ref().map(|s| s.pending()).unwrap_or_default()
+    }
+
+    /// Продолжить незавершённые задания.
+    pub fn resume_pending(&mut self, list: Vec<Pending>) {
+        for p in list {
+            if let Some(s) = &self.store {
+                s.remove(p.key);
+            }
+            let mut spec = p.spec;
+            if spec.pairs.is_some() {
+                spec.resume = true;
+            }
+            self.start_spec(spec);
+        }
+    }
+
+    /// Отказаться от незавершённых заданий. Спрятанное для фонового удаления возвращается на место.
+    pub fn discard_pending(&self, list: Vec<Pending>) {
+        for p in list {
+            if p.spec.background {
+                if let Some(pairs) = &p.spec.pairs {
+                    crate::remove::unhide_all(pairs);
+                }
+            }
+            if let Some(s) = &self.store {
+                s.remove(p.key);
+            }
+        }
+    }
+
+    pub fn start_spec(&mut self, mut spec: JobSpec) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let title = describe(kind, &sources, dest.as_deref());
-        let progress = Arc::new(Mutex::new(Progress::default()));
+        let kind = spec.kind;
+        // Фоновое удаление: сразу прячем, чтобы объекты пропали из списка, даже если задание ждёт очереди.
+        if matches!(kind, JobKind::Delete) && spec.background && spec.pairs.is_none() {
+            spec.pairs = Some(crate::remove::hide_all(&spec.sources));
+        }
+        let title = describe(kind, &spec.sources, spec.dest.as_deref());
+        let heavy = kind != JobKind::Trash;
+        let progress = Arc::new(Mutex::new(Progress {
+            state: if heavy { JobState::Queued } else { JobState::Scanning },
+            ..Default::default()
+        }));
         let cancel = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let limiter = Arc::new(Limiter::new(spec.opts.speed_limit));
+        let asker = Arc::new(Asker::default());
+        let undo: Arc<Mutex<Option<UndoOp>>> = Arc::default();
         let ctx = Ctx {
             progress: progress.clone(),
             cancel: cancel.clone(),
+            paused: paused.clone(),
             notify: self.notify.clone(),
             last_notify: Mutex::new(Instant::now()),
+            limiter: limiter.clone(),
+            asker: asker.clone(),
+            conflict: Mutex::new(spec.opts.conflict),
+            opts: spec.opts.clone(),
         };
-        let gen = self.finished_gen.clone();
-        let notify = self.notify.clone();
-        let dest2 = dest.clone();
+        // Ключ записи о незавершённом задании: уникален и между запусками.
+        let key = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ id;
+        let store = self.store.clone();
+        let persist = kind != JobKind::Trash;
+        if let (Some(s), true) = (&store, persist) {
+            s.save(Pending {
+                key,
+                title: title.clone(),
+                spec: spec.clone(),
+            });
+        }
+        if heavy {
+            self.sched.enqueue(id);
+        }
+        let (gen, notify, sched, finished) = (
+            self.finished_gen.clone(),
+            self.notify.clone(),
+            self.sched.clone(),
+            self.finished.clone(),
+        );
+        let (title2, undo2) = (title.clone(), undo.clone());
+        let dest = spec.dest.clone();
         thread::Builder::new()
             .name(format!("job-{id}"))
             .spawn(move || {
-                let res = match kind {
-                    JobKind::Copy => run_copy(&ctx, &sources, dest2.as_deref().unwrap(), conflict, false),
-                    JobKind::Move => run_copy(&ctx, &sources, dest2.as_deref().unwrap(), conflict, true),
-                    JobKind::Trash => run_trash(&ctx, &sources),
-                    JobKind::Delete => run_delete(&ctx, &sources),
-                    JobKind::Robocopy => Err(io::Error::other("Robocopy запускается через start_robocopy")),
+                let started = Instant::now();
+                let res = if heavy && !sched.acquire(id, spec.opts.immediate, &ctx.cancel) {
+                    // Отменено, не дождавшись очереди: спрятанное для удаления — вернуть.
+                    if let (true, Some(pairs)) = (spec.background, &spec.pairs) {
+                        crate::remove::unhide_all(pairs);
+                    }
+                    Ok(None)
+                } else {
+                    ctx.update(|p| p.state = JobState::Scanning);
+                    let save_pairs = |pairs: &[(PathBuf, PathBuf)]| {
+                        if let Some(s) = &store {
+                            let mut sp = spec.clone();
+                            sp.pairs = Some(pairs.to_vec());
+                            sp.resume = true;
+                            s.save(Pending {
+                                key,
+                                title: title2.clone(),
+                                spec: sp,
+                            });
+                        }
+                    };
+                    let r = match kind {
+                        JobKind::Copy | JobKind::Move => run_copy(&ctx, &spec, kind == JobKind::Move, &save_pairs),
+                        JobKind::Trash => crate::remove::run_trash(&ctx, &spec.sources),
+                        JobKind::Delete => crate::remove::run_delete(&ctx, &spec),
+                        JobKind::Wipe => crate::remove::run_wipe(&ctx, &spec.sources),
+                        JobKind::Robocopy => Err(io::Error::other("Robocopy запускается через start_robocopy")),
+                    };
+                    if heavy {
+                        sched.release();
+                    }
+                    r
                 };
-                {
+                let state = {
                     let mut p = ctx.progress.lock().unwrap();
                     p.current.clear();
-                    p.state = match res {
-                        Ok(()) if ctx.cancelled() => JobState::Cancelled,
-                        Ok(()) => JobState::Done,
+                    p.paused = false;
+                    p.state = match &res {
+                        _ if ctx.cancelled() => JobState::Cancelled,
+                        Ok(_) => JobState::Done,
                         Err(e) => JobState::Failed(e.to_string()),
                     };
+                    p.clone()
+                };
+                if let Ok(Some(op)) = res {
+                    if state.state != JobState::Cancelled || matches!(op, UndoOp::Move(_) | UndoOp::Copy(_)) {
+                        *undo2.lock().unwrap() = Some(op);
+                    }
                 }
+                if let Some(s) = &store {
+                    s.remove(key);
+                    s.log(&journal_lines(&title2, &state, started.elapsed()));
+                }
+                finished.lock().unwrap().push(Finished {
+                    id,
+                    kind,
+                    title: title2,
+                    state: state.state.clone(),
+                    errors: state.errors.len(),
+                    bytes: state.done_bytes,
+                    items: state.done_items,
+                    duration: started.elapsed(),
+                });
                 gen.fetch_add(1, Ordering::Relaxed);
                 notify();
             })
@@ -236,7 +641,12 @@ impl JobManager {
             started: Instant::now(),
             progress,
             cancel,
+            paused,
             log: Arc::default(),
+            limiter,
+            asker,
+            sched: self.sched.clone(),
+            undo,
         });
         id
     }
@@ -259,15 +669,26 @@ impl JobManager {
         let ctx = Ctx {
             progress: progress.clone(),
             cancel: cancel.clone(),
+            paused: Arc::default(),
             notify: self.notify.clone(),
             last_notify: Mutex::new(Instant::now()),
+            limiter: Arc::default(),
+            asker: Arc::default(),
+            conflict: Mutex::new(Conflict::Rename),
+            opts: CopyOptions::default(),
         };
-        let gen = self.finished_gen.clone();
-        let notify = self.notify.clone();
+        let (gen, notify, store, finished) = (
+            self.finished_gen.clone(),
+            self.notify.clone(),
+            self.store.clone(),
+            self.finished.clone(),
+        );
         let log2 = log.clone();
+        let title2 = title.clone();
         thread::Builder::new()
             .name(format!("robocopy-{id}"))
             .spawn(move || {
+                let started = Instant::now();
                 let res = robocopy::run(&calls, &ctx.cancel, |e| match e {
                     Event::Started(_) => ctx.update(|p| p.file_percent = None),
                     Event::Percent(pc) => ctx.update(|p| {
@@ -294,7 +715,7 @@ impl JobManager {
                         });
                     }
                 });
-                {
+                let state = {
                     let mut p = ctx.progress.lock().unwrap();
                     p.current.clear();
                     p.file_percent = None;
@@ -310,7 +731,21 @@ impl JobManager {
                         }
                         Err(e) => JobState::Failed(e.to_string()),
                     };
+                    p.clone()
+                };
+                if let Some(s) = &store {
+                    s.log(&journal_lines(&title2, &state, started.elapsed()));
                 }
+                finished.lock().unwrap().push(Finished {
+                    id,
+                    kind: JobKind::Robocopy,
+                    title: title2,
+                    state: state.state.clone(),
+                    errors: state.errors.len(),
+                    bytes: 0,
+                    items: state.done_items,
+                    duration: started.elapsed(),
+                });
                 gen.fetch_add(1, Ordering::Relaxed);
                 notify();
             })
@@ -323,10 +758,52 @@ impl JobManager {
             started: Instant::now(),
             progress,
             cancel,
+            paused: Arc::default(),
             log,
+            limiter: Arc::default(),
+            asker: Arc::default(),
+            sched: self.sched.clone(),
+            undo: Arc::default(),
         });
         id
     }
+}
+
+/// Строки журнала операций для завершённого задания.
+fn journal_lines(title: &str, p: &Progress, took: Duration) -> Vec<String> {
+    let status = match &p.state {
+        JobState::Done if p.errors.is_empty() => "готово".to_string(),
+        JobState::Done => format!("готово, ошибок: {}", p.errors.len()),
+        JobState::Cancelled => "отменено".into(),
+        JobState::Failed(e) => format!("сбой: {e}"),
+        _ => "?".into(),
+    };
+    let mut what = Vec::new();
+    if p.done_bytes > 0 {
+        what.push(format_size(p.done_bytes));
+    }
+    if p.done_items > 0 {
+        what.push(format!("{} шт.", p.done_items));
+    }
+    if p.skipped > 0 {
+        what.push(format!("пропущено {}", p.skipped));
+    }
+    what.push(format!("{:.1} с", took.as_secs_f64()));
+    if !p.note.is_empty() {
+        what.push(p.note.clone());
+    }
+    let mut out = vec![format!(
+        "{} | {title} | {status} | {}",
+        crate::journal::now_stamp(),
+        what.join(" · ")
+    )];
+    for e in p.errors.iter().take(20) {
+        out.push(format!("    ! {e}"));
+    }
+    if p.errors.len() > 20 {
+        out.push(format!("    … и ещё {}", p.errors.len() - 20));
+    }
+    out
 }
 
 fn describe(kind: JobKind, sources: &[PathBuf], dest: Option<&Path>) -> String {
@@ -347,19 +824,51 @@ fn describe(kind: JobKind, sources: &[PathBuf], dest: Option<&Path>) -> String {
     }
 }
 
-struct Ctx {
-    progress: Arc<Mutex<Progress>>,
-    cancel: Arc<AtomicBool>,
-    notify: Notify,
-    last_notify: Mutex<Instant>,
+pub(crate) struct Ctx {
+    pub(crate) progress: Arc<Mutex<Progress>>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) paused: Arc<AtomicBool>,
+    pub(crate) notify: Notify,
+    pub(crate) last_notify: Mutex<Instant>,
+    pub(crate) limiter: Arc<Limiter>,
+    asker: Arc<Asker>,
+    conflict: Mutex<Conflict>,
+    pub(crate) opts: CopyOptions,
+}
+
+thread_local! {
+    /// Текущий поток уже в фоновом режиме ввода-вывода.
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Ctx {
-    fn cancelled(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn for_test(cancel: bool) -> Self {
+        Ctx {
+            progress: Arc::default(),
+            cancel: Arc::new(AtomicBool::new(cancel)),
+            paused: Arc::default(),
+            notify: Arc::new(|| {}),
+            last_notify: Mutex::new(Instant::now()),
+            limiter: Arc::default(),
+            asker: Arc::default(),
+            conflict: Mutex::new(Conflict::Rename),
+            opts: CopyOptions::default(),
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
-    fn update(&self, f: impl FnOnce(&mut Progress)) {
-        f(&mut self.progress.lock().unwrap());
+
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Progress)) {
+        {
+            let mut p = self.progress.lock().unwrap();
+            f(&mut p);
+            if p.state == JobState::Running && !p.paused {
+                p.sample_speed();
+            }
+        }
         // Не чаще ~30 раз в секунду будим GUI.
         let mut last = self.last_notify.lock().unwrap();
         if last.elapsed().as_millis() >= 33 {
@@ -367,23 +876,78 @@ impl Ctx {
             (self.notify)();
         }
     }
-    fn error(&self, msg: String) {
+
+    pub(crate) fn error(&self, msg: String) {
         self.progress.lock().unwrap().errors.push(msg);
+    }
+
+    /// Пауза и отмена: ждёт, пока задание на паузе; ошибка `Interrupted` — если отменено.
+    pub(crate) fn checkpoint(&self) -> io::Result<()> {
+        while self.paused.load(Ordering::Relaxed) && !self.cancelled() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if self.cancelled() {
+            Err(cancelled_err())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Учесть переданные байты: лимит скорости и пауза.
+    pub(crate) fn throttle(&self, n: u64) {
+        self.limiter.consume(n, &self.cancel);
+        while self.paused.load(Ordering::Relaxed) && !self.cancelled() {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Приоритет ввода-вывода текущего потока по настройке.
+    pub(crate) fn apply_priority(&self) {
+        let want = match self.opts.priority {
+            IoPriority::Normal => false,
+            IoPriority::Low => true,
+            IoPriority::Auto => sys::pc_busy(),
+        };
+        BACKGROUND.with(|b| {
+            if b.get() != want && sys::set_background_io(want) {
+                b.set(want);
+            }
+        });
+    }
+
+    /// Задать вопрос интерфейсу и ждать ответа. None — задание отменили.
+    fn ask(&self, q: Question) -> Option<Answer> {
+        *self.asker.answer.lock().unwrap() = None;
+        *self.asker.question.lock().unwrap() = Some(q);
+        (self.notify)();
+        let mut a = self.asker.answer.lock().unwrap();
+        let res = loop {
+            if self.cancelled() {
+                break None;
+            }
+            if let Some(x) = a.take() {
+                break Some(x);
+            }
+            a = self.asker.cv.wait_timeout(a, Duration::from_millis(200)).unwrap().0;
+        };
+        drop(a);
+        *self.asker.question.lock().unwrap() = None;
+        res
     }
 }
 
-fn cancelled_err() -> io::Error {
+/// Сбросить фоновый режим потока (перед выходом из рабочего потока).
+pub(crate) fn reset_priority() {
+    BACKGROUND.with(|b| {
+        if b.get() {
+            sys::set_background_io(false);
+            b.set(false);
+        }
+    });
+}
+
+pub(crate) fn cancelled_err() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "отменено")
-}
-
-/// Один шаг плана копирования.
-enum Step {
-    Dir { src: PathBuf, dst: PathBuf },
-    File { src: PathBuf, dst: PathBuf, size: u64 },
-}
-
-struct Plan {
-    steps: Vec<Step>,
 }
 
 /// Ключ для сравнения путей: в Windows регистр букв не различается.
@@ -395,178 +959,463 @@ fn path_key(p: &Path) -> PathBuf {
     }
 }
 
-fn file_name(p: &Path) -> String {
+pub(crate) fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-fn run_copy(ctx: &Ctx, sources: &[PathBuf], dest: &Path, conflict: Conflict, is_move: bool) -> io::Result<()> {
+/// Решение по конфликту имён.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Заменить файл / объединить папки.
+    Replace,
+    Skip,
+    /// Сохранить оба: новое имя.
+    Rename,
+}
+
+/// Одинаковые ли файлы (размер и время изменения с точностью FAT в 2 с).
+fn identical(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    if a.is_dir() || b.is_dir() || a.len() != b.len() {
+        return false;
+    }
+    match (a.modified(), b.modified()) {
+        (Ok(x), Ok(y)) => {
+            let d = x.duration_since(y).or_else(|_| y.duration_since(x)).unwrap_or_default();
+            d <= Duration::from_secs(2)
+        }
+        _ => false,
+    }
+}
+
+fn decide(c: Conflict, src: &fs::Metadata, dst: &fs::Metadata) -> Action {
+    // Файл и папку друг другом не заменяем никогда.
+    if src.is_dir() != dst.is_dir() {
+        return match c {
+            Conflict::Skip => Action::Skip,
+            _ => Action::Rename,
+        };
+    }
+    match c {
+        Conflict::Overwrite => Action::Replace,
+        Conflict::Skip => Action::Skip,
+        Conflict::Rename | Conflict::Ask => Action::Rename,
+        Conflict::OverwriteOlder => {
+            if src.is_dir() {
+                return Action::Replace; // папки объединяем, решают файлы внутри
+            }
+            match (src.modified(), dst.modified()) {
+                (Ok(s), Ok(d)) if s > d + Duration::from_secs(2) => Action::Replace,
+                _ => Action::Skip,
+            }
+        }
+    }
+}
+
+impl Ctx {
+    /// Что делать с конфликтом: по политике задания или спросить. None — задание отменено.
+    fn resolve(&self, src: &Path, dst: &Path, smd: &fs::Metadata, dmd: &fs::Metadata) -> Option<Action> {
+        let policy = *self.conflict.lock().unwrap();
+        if policy != Conflict::Ask {
+            return Some(decide(policy, smd, dmd));
+        }
+        let q = Question {
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+            is_dir: smd.is_dir() && dmd.is_dir(),
+            src_size: smd.len(),
+            dst_size: dmd.len(),
+            src_time: smd.modified().ok(),
+            dst_time: dmd.modified().ok(),
+        };
+        let a = self.ask(q)?;
+        let action = if a.action == Conflict::Ask {
+            Conflict::Rename
+        } else {
+            a.action
+        };
+        if a.all {
+            *self.conflict.lock().unwrap() = action;
+        }
+        Some(decide(action, smd, dmd))
+    }
+}
+
+/// Один шаг плана копирования.
+enum Step {
+    Dir {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    File {
+        src: PathBuf,
+        dst: PathBuf,
+        size: u64,
+        replace: bool,
+    },
+    /// Уже скопирован (продолжение после сбоя): у перемещения источник можно удалять.
+    Done {
+        src: PathBuf,
+        size: u64,
+    },
+}
+
+struct Planner<'a> {
+    ctx: &'a Ctx,
+    is_move: bool,
+    resume: bool,
+    /// Мгновенный перенос невозможен (другой том) — больше не пробуем.
+    cross: bool,
+    steps: Vec<Step>,
+    /// Имена, уже занятые этим заданием.
+    reserved: HashSet<PathBuf>,
+}
+
+impl Planner<'_> {
+    fn unique(&mut self, dst: &Path) -> PathBuf {
+        let dir = dst.parent().unwrap_or(Path::new(""));
+        let name = file_name(dst);
+        let reserved = &self.reserved;
+        let p = unique_name_with(dir, &name, |p| {
+            p.symlink_metadata().is_ok() || reserved.contains(&path_key(p))
+        });
+        self.reserved.insert(path_key(&p));
+        p
+    }
+
+    /// Мгновенный перенос в пределах тома. true — сделано.
+    fn try_rename(&mut self, src: &Path, dst: &Path) -> bool {
+        if !self.is_move || self.cross {
+            return false;
+        }
+        match move_noreplace(src, dst) {
+            Ok(()) => {
+                self.ctx.update(|p| {
+                    p.done_items += 1;
+                    p.total_items += 1;
+                    p.current = file_name(src);
+                });
+                true
+            }
+            Err(e) => {
+                if sys::is_cross_device(&e) {
+                    self.cross = true;
+                }
+                false
+            }
+        }
+    }
+
+    /// `decided` — конфликт на этом уровне уже решён в пользу замены/объединения.
+    fn scan(&mut self, src: &Path, dst: &Path, decided: bool) -> io::Result<()> {
+        if self.ctx.cancelled() {
+            return Err(cancelled_err());
+        }
+        let smd = fs::symlink_metadata(src)?;
+        let mut dst = dst.to_path_buf();
+        match fs::symlink_metadata(&dst) {
+            Err(_) => {
+                if self.try_rename(src, &dst) {
+                    return Ok(());
+                }
+            }
+            Ok(dmd) => {
+                if self.resume && identical(&smd, &dmd) {
+                    self.steps.push(Step::Done {
+                        src: src.to_path_buf(),
+                        size: smd.len(),
+                    });
+                    return Ok(());
+                }
+                // Вложенные папки при объединении объединяются без вопросов; решают файлы внутри.
+                let action = if decided || (smd.is_dir() && dmd.is_dir()) {
+                    decide(Conflict::Overwrite, &smd, &dmd)
+                } else {
+                    match self.ctx.resolve(src, &dst, &smd, &dmd) {
+                        Some(a) => a,
+                        None => return Err(cancelled_err()),
+                    }
+                };
+                match action {
+                    Action::Skip => {
+                        self.ctx.update(|p| p.skipped += 1);
+                        return Ok(());
+                    }
+                    Action::Rename => {
+                        dst = self.unique(&dst);
+                        if self.try_rename(src, &dst) {
+                            return Ok(());
+                        }
+                    }
+                    Action::Replace => {
+                        if !smd.is_dir() {
+                            self.steps.push(Step::File {
+                                src: src.to_path_buf(),
+                                dst,
+                                size: smd.len(),
+                                replace: true,
+                            });
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        if smd.is_dir() {
+            self.steps.push(Step::Dir {
+                src: src.to_path_buf(),
+                dst: dst.clone(),
+            });
+            let rd = match fs::read_dir(src) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    self.ctx.error(format!("{}: {e}", src.display()));
+                    return Ok(());
+                }
+            };
+            for item in rd {
+                let item = match item {
+                    Ok(i) => i,
+                    Err(e) => {
+                        // Непрочитанный элемент — ошибка, а не молчаливый пропуск: иначе перемещение
+                        // сочло бы папку пустой.
+                        self.ctx.error(format!("{}: {e}", src.display()));
+                        continue;
+                    }
+                };
+                let child = item.path();
+                match self.scan(&child, &dst.join(item.file_name()), false) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                    Err(e) => self.ctx.error(format!("{}: {e}", child.display())),
+                    Ok(()) => {}
+                }
+            }
+            self.ctx.update(|p| p.current = file_name(src));
+        } else {
+            self.steps.push(Step::File {
+                src: src.to_path_buf(),
+                dst,
+                size: smd.len(),
+                replace: false,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Сколько потоков копировать: из настроек или по типу дисков.
+fn workers_for(opts: &CopyOptions, src: Option<&Path>, dest: &Path) -> usize {
+    if opts.threads > 0 {
+        return opts.threads.min(32);
+    }
+    let kind = opts.disk.unwrap_or_else(|| {
+        let s = src.and_then(Path::parent).map(sys::disk_kind).unwrap_or_default();
+        DiskKind::slowest(s, sys::disk_kind(dest))
+    });
+    kind.workers()
+}
+
+/// Сохранить выбранные цели (для продолжения после сбоя).
+type SavePairs<'a> = dyn Fn(&[(PathBuf, PathBuf)]) + 'a;
+
+fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>) -> io::Result<Option<UndoOp>> {
+    let dest = spec
+        .dest
+        .as_deref()
+        .ok_or_else(|| io::Error::other("не указана папка назначения"))?;
     if !dest.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("папка назначения не найдена: {}", dest.display()),
         ));
     }
-    let mut plan = Plan { steps: Vec::new() };
-    // Имена, уже занятые этой задачей: два источника не должны получить одно имя назначения.
-    let mut reserved: HashSet<PathBuf> = HashSet::new();
-    let dest_key = path_key(dest);
-    for src in sources {
-        if ctx.cancelled() {
-            return Ok(());
+    let mut planner = Planner {
+        ctx,
+        is_move,
+        resume: spec.resume,
+        cross: false,
+        steps: Vec::new(),
+        reserved: HashSet::new(),
+    };
+    // 1. Верхний уровень: выбрать цель для каждого источника.
+    let mut decided: HashSet<usize> = HashSet::new();
+    let pairs: Vec<(PathBuf, PathBuf)> = match &spec.pairs {
+        Some(p) => p.clone(),
+        None => {
+            let mut pairs = Vec::new();
+            let dest_key = path_key(dest);
+            for src in &spec.sources {
+                if ctx.cancelled() {
+                    return Ok(None);
+                }
+                let name = file_name(src);
+                if name.is_empty() {
+                    continue;
+                }
+                let smd = match fs::symlink_metadata(src) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        ctx.error(format!("{}: {e}", src.display()));
+                        continue;
+                    }
+                };
+                let same_dir = src.parent().map(path_key).as_ref() == Some(&dest_key);
+                if smd.is_dir() && dest_key.starts_with(path_key(src)) {
+                    ctx.error(format!("Нельзя скопировать «{name}» внутрь самой себя"));
+                    continue;
+                }
+                if is_move && same_dir {
+                    continue; // перемещать в ту же папку нечего
+                }
+                let mut target = dest.join(&name);
+                if same_dir || planner.reserved.contains(&path_key(&target)) {
+                    target = planner.unique(&target);
+                } else if let Ok(dmd) = fs::symlink_metadata(&target) {
+                    match ctx.resolve(src, &target, &smd, &dmd) {
+                        None => return Ok(None),
+                        Some(Action::Skip) => {
+                            ctx.update(|p| p.skipped += 1);
+                            continue;
+                        }
+                        Some(Action::Rename) => target = planner.unique(&target),
+                        Some(Action::Replace) => {
+                            decided.insert(pairs.len());
+                        }
+                    }
+                }
+                planner.reserved.insert(path_key(&target));
+                pairs.push((src.clone(), target));
+            }
+            pairs
         }
-        let name = file_name(src);
-        if name.is_empty() {
-            continue;
-        }
-        let src_dir = src.parent().map(Path::to_path_buf);
-        let same_dir = src_dir.as_deref().map(path_key).as_ref() == Some(&dest_key);
-        if src.is_dir() && dest_key.starts_with(path_key(src)) {
-            ctx.error(format!("Нельзя скопировать «{name}» внутрь самой себя"));
-            continue;
-        }
-        if is_move && same_dir {
-            continue; // перемещать в ту же папку нечего
-        }
-        let mut target = dest.join(&name);
-        let exists = target.exists() || same_dir;
-        if (exists && (conflict == Conflict::Rename || same_dir)) || reserved.contains(&path_key(&target)) {
-            target = unique_name_with(dest, &name, |p| p.exists() || reserved.contains(&path_key(p)));
-        }
-        reserved.insert(path_key(&target));
-        let target_exists = target.exists();
+    };
+    save_pairs(&pairs);
+    let existed: Vec<bool> = pairs.iter().map(|(_, t)| t.symlink_metadata().is_ok()).collect();
 
-        // Быстрый путь перемещения: rename в пределах тома.
-        if is_move && !target_exists {
-            ctx.update(|p| p.current = name.clone());
-            if fs::rename(src, &target).is_ok() {
-                ctx.update(|p| {
-                    p.done_items += 1;
-                    p.total_items += 1;
-                });
-                continue;
-            }
+    // 2. План: что копировать; в пределах тома перемещение — мгновенное переименование.
+    for (i, (src, target)) in pairs.iter().enumerate() {
+        if spec.resume && src.symlink_metadata().is_err() {
+            continue; // уже перенесено до сбоя
         }
-        if !target_exists || src.is_dir() || conflict == Conflict::Overwrite {
-            match scan(ctx, src, &target, conflict, &mut plan) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
-                // Один недоступный источник не срывает всю задачу.
-                Err(e) => ctx.error(format!("{}: {e}", src.display())),
-                Ok(()) => {}
-            }
+        match planner.scan(src, target, decided.contains(&i)) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            // Один недоступный источник не срывает всю задачу.
+            Err(e) => ctx.error(format!("{}: {e}", src.display())),
+            Ok(()) => {}
         }
-        // Иначе файл существует и политика «пропустить».
     }
 
-    let mut files: Vec<(&Path, &Path, u64)> = Vec::new();
-    for step in &plan.steps {
+    // 3. Папки — заранее и по порядку: родитель в плане всегда раньше вложенных.
+    let verify = ctx.opts.verify;
+    let mut files: Vec<(&Path, &Path, u64, bool)> = Vec::new();
+    let mut done_bytes = 0u64;
+    let mut done_srcs: Vec<&Path> = Vec::new();
+    for step in &planner.steps {
         match step {
-            // Папки создаём заранее и по порядку: родитель в плане всегда раньше вложенных.
             Step::Dir { dst, .. } => {
                 if let Err(e) = fs::create_dir_all(dst) {
                     ctx.error(format!("{}: {e}", dst.display()));
                 }
             }
-            Step::File { src, dst, size } => files.push((src, dst, *size)),
+            Step::File {
+                src,
+                dst,
+                size,
+                replace,
+            } => files.push((src, dst, *size, *replace)),
+            Step::Done { src, size } => {
+                done_bytes += size;
+                done_srcs.push(src);
+            }
         }
     }
-    let bytes: u64 = files.iter().map(|f| f.2).sum();
+    let mult = if verify { 2 } else { 1 };
+    let bytes: u64 = files.iter().map(|f| f.2).sum::<u64>() * mult + done_bytes;
     ctx.update(|p| {
         p.state = JobState::Running;
         p.running_since = Some(Instant::now());
         p.total_bytes = bytes;
-        p.total_items += files.len() as u64;
+        p.done_bytes = done_bytes;
+        p.total_items += (files.len() + done_srcs.len()) as u64;
+        p.done_items += done_srcs.len() as u64;
     });
-    let copied = copy_files(ctx, &files);
+    let workers = workers_for(&ctx.opts, pairs.first().map(|p| p.0.as_path()), dest);
+    let copied = copy_files(ctx, &files, workers);
     if ctx.cancelled() {
-        return Ok(());
+        // Уже перенесённое при отмене остаётся перенесённым — его тоже можно вернуть.
+        return Ok(undo_for(is_move, &pairs, &existed));
     }
 
+    // 4. Перемещение: удаляем только то, что точно есть в назначении.
     if is_move {
-        // Удаляем только успешно скопированное; пропущенное и сбойное остаётся.
-        for i in copied {
-            let src = files[i].0;
+        let sources = copied.iter().map(|&i| files[i].0).chain(done_srcs.iter().copied());
+        for src in sources {
             if let Err(e) = remove_file_force(src) {
                 ctx.error(format!("Не удалось удалить источник {}: {e}", src.display()));
             }
         }
-        for step in plan.steps.iter().rev() {
+        for step in planner.steps.iter().rev() {
             if let Step::Dir { src, .. } = step {
                 let _ = fs::remove_dir(src); // только пустые
             }
         }
     }
-    Ok(())
+    Ok(undo_for(is_move, &pairs, &existed))
 }
 
-fn scan(ctx: &Ctx, src: &Path, dst: &Path, conflict: Conflict, plan: &mut Plan) -> io::Result<()> {
-    if ctx.cancelled() {
-        return Err(cancelled_err());
-    }
-    let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
-        plan.steps.push(Step::Dir {
-            src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
-        });
-        let rd = match fs::read_dir(src) {
-            Ok(rd) => rd,
-            Err(e) => {
-                ctx.error(format!("{}: {e}", src.display()));
-                return Ok(());
-            }
-        };
-        for item in rd.flatten() {
-            let child = item.path();
-            match scan(ctx, &child, &dst.join(item.file_name()), conflict, plan) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
-                Err(e) => ctx.error(format!("{}: {e}", child.display())),
-                Ok(()) => {}
-            }
-        }
-        ctx.update(|p| p.current = file_name(src));
+/// Что откатывать: перенесённое целиком или созданные копии.
+fn undo_for(is_move: bool, pairs: &[(PathBuf, PathBuf)], existed: &[bool]) -> Option<UndoOp> {
+    if is_move {
+        let back: Vec<(PathBuf, PathBuf)> = pairs
+            .iter()
+            .filter(|(s, t)| s.symlink_metadata().is_err() && t.symlink_metadata().is_ok())
+            .map(|(s, t)| (t.clone(), s.clone()))
+            .collect();
+        Some(UndoOp::Move(back))
     } else {
-        if dst.exists() && conflict == Conflict::Skip {
-            return Ok(());
-        }
-        plan.steps.push(Step::File {
-            src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
-            size: md.len(),
-        });
+        let created: Vec<PathBuf> = pairs
+            .iter()
+            .zip(existed)
+            .filter(|((_, t), ex)| !**ex && t.symlink_metadata().is_ok())
+            .map(|((_, t), _)| t.clone())
+            .collect();
+        Some(UndoOp::Copy(created))
     }
-    Ok(())
 }
 
 /// Файлы от этого размера копируются по одному: параллельная запись больших файлов диску только мешает.
 const BIG_FILE: u64 = 16 << 20;
-/// Мелкие файлы копируются в несколько потоков — на SSD и по сети это в разы быстрее.
-const MAX_WORKERS: usize = 4;
 
 /// Копирует файлы пулом потоков. Возвращает номера успешно скопированных.
-fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64)]) -> Vec<usize> {
+fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize) -> Vec<usize> {
     let next = AtomicUsize::new(0);
     let big = Mutex::new(());
     let copied = Mutex::new(Vec::with_capacity(files.len()));
-    let worker = || loop {
-        if ctx.cancelled() {
-            break;
-        }
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        let Some(&(src, dst, size)) = files.get(i) else { break };
-        let _one_at_a_time = (size >= BIG_FILE).then(|| big.lock().unwrap());
-        ctx.update(|p| p.current = file_name(src));
-        match copy_file(ctx, src, dst, size) {
-            Ok(()) => {
-                copied.lock().unwrap().push(i);
-                ctx.update(|p| p.done_items += 1);
+    let worker = || {
+        loop {
+            if ctx.checkpoint().is_err() {
+                break;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-            Err(e) => ctx.error(format!("{}: {e}", src.display())),
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(src, dst, size, replace)) = files.get(i) else {
+                break;
+            };
+            let _one_at_a_time = (size >= BIG_FILE).then(|| big.lock().unwrap());
+            ctx.apply_priority();
+            ctx.update(|p| p.current = file_name(src));
+            match copy_file(ctx, src, dst, size, replace) {
+                Ok(()) => {
+                    copied.lock().unwrap().push(i);
+                    ctx.update(|p| p.done_items += 1);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(e) => ctx.error(format!("{}: {e}", src.display())),
+            }
         }
+        reset_priority();
     };
-    let workers = MAX_WORKERS.min(files.len());
+    let workers = workers.max(1).min(files.len());
     if workers <= 1 {
         worker();
     } else {
@@ -579,52 +1428,109 @@ fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64)]) -> Vec<usize> {
     copied.into_inner().unwrap()
 }
 
-/// Копирует один файл, продвигая `done_bytes`. `size` — размер из плана: при ошибке
-/// прогресс всё равно дотягивается до него, чтобы полоса дошла до конца.
+/// Копирует один файл, продвигая `done_bytes`.
 ///
-/// Существующий файл заменяется только целиком: копия пишется во временный файл рядом
-/// и переименовывается поверх старого. Отмена или сбой посреди копии старый файл не трогают.
-fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64) -> io::Result<()> {
-    if ctx.cancelled() {
-        return Err(cancelled_err());
-    }
-    let replace = dst.exists();
-    let target = if replace { temp_sibling(dst) } else { dst.to_path_buf() };
+/// Копия пишется во временный файл рядом (тот же том) и только целиком — и после проверки,
+/// если она включена, — переименовывается в настоящее имя. Существующий файл (`replace`)
+/// заменяется одним переименованием; без `replace` чужой файл, появившийся за время копирования,
+/// не затирается. Отмена, сбой или ошибка проверки оставляют всё как было.
+fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64, replace: bool) -> io::Result<()> {
+    ctx.checkpoint()?;
+    let expect = if ctx.opts.verify { size * 2 } else { size };
+    let temp = temp_sibling(dst);
     let mut done = 0u64;
-    let mut res = copy_file_os(ctx, src, &target, size, &mut done);
-    if res.is_ok() && replace {
-        // Снимаем «только чтение», иначе замена упадёт.
-        let _ = clear_readonly(dst);
-        res = fs::rename(&target, dst);
+    let mut res = copy_file_os(ctx, src, &temp, size, &mut done);
+    if res.is_ok() && ctx.opts.verify {
+        ctx.update(|p| p.current = format!("Проверка: {}", file_name(src)));
+        res = verify_copy(ctx, src, &temp, &mut done);
     }
-    match &res {
-        Ok(()) => {}
-        // Файл с таким именем появился, пока шла задача: он чужой, не удаляем.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => {
-            let _ = remove_file_force(&target);
-        }
+    if res.is_ok() {
+        res = if replace {
+            // Снимаем «только чтение», иначе замена упадёт.
+            let _ = clear_readonly(dst);
+            fs::rename(&temp, dst)
+        } else {
+            move_noreplace(&temp, dst).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "файл с таким именем появился во время копирования — не заменён",
+                    )
+                } else {
+                    e
+                }
+            })
+        };
+    }
+    if res.is_err() {
+        let _ = remove_file_force(&temp);
     }
     if !matches!(&res, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
-        ctx.update(|p| p.done_bytes = (p.done_bytes + size).saturating_sub(done));
+        // При ошибке прогресс всё равно дотягивается до размера файла, чтобы полоса дошла до конца.
+        ctx.update(|p| p.done_bytes = (p.done_bytes + expect).saturating_sub(done));
     }
     res
 }
 
+/// Сверить копию с оригиналом по xxHash3. Несовпадение — ошибка.
+fn verify_copy(ctx: &Ctx, src: &Path, copy: &Path, done: &mut u64) -> io::Result<()> {
+    use std::io::Read;
+    use xxhash_rust::xxh3::Xxh3;
+    let mut a = fs::File::open(src)?;
+    let mut b = fs::File::open(copy)?;
+    let (mut ha, mut hb) = (Xxh3::new(), Xxh3::new());
+    let mut buf_a = vec![0u8; 1 << 20];
+    let mut buf_b = vec![0u8; 1 << 20];
+    loop {
+        ctx.checkpoint()?;
+        let n = read_full(&mut a, &mut buf_a)?;
+        let m = read_full(&mut b, &mut buf_b)?;
+        ha.update(&buf_a[..n]);
+        hb.update(&buf_b[..m]);
+        *done += n as u64;
+        ctx.update(|p| p.done_bytes += n as u64);
+        if n == 0 && m == 0 {
+            break;
+        }
+        if n != m {
+            break;
+        }
+    }
+    fn read_full(f: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+        let mut got = 0;
+        while got < buf.len() {
+            match f.read(&mut buf[got..])? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        Ok(got)
+    }
+    if ha.digest() != hb.digest() || fs::metadata(src)?.len() != fs::metadata(copy)?.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "копия не совпала с оригиналом (xxHash) — файл не записан",
+        ));
+    }
+    Ok(())
+}
+
 /// Имя временного файла рядом с `dst` (на том же томе — чтобы переименование было мгновенным).
+/// Начинается с `.strela-` — в списках не показывается.
 fn temp_sibling(dst: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dst.with_file_name(format!(".{}.strela-{}-{n}.tmp", file_name(dst), std::process::id()))
+    dst.with_file_name(format!(".strela-{}-{n}.tmp", std::process::id()))
 }
 
 fn add_bytes(ctx: &Ctx, done: &mut u64, n: u64) {
     *done += n;
     ctx.update(|p| p.done_bytes += n);
+    ctx.throttle(n);
 }
 
 /// Windows: системный `CopyFileExW` — тот же путь, что у Проводника: крупные блоки,
-/// сохранение дат, атрибутов и потоков NTFS. Очень большие файлы идут мимо кеша.
+/// сохранение дат, атрибутов и потоков NTFS. Большие файлы — мимо кеша.
 #[cfg(windows)]
 fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) -> io::Result<()> {
     use std::ffi::c_void;
@@ -633,7 +1539,6 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
 
     const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
     const COPY_FILE_NO_BUFFERING: u32 = 0x1000;
-    const NO_BUFFERING_FROM: u64 = 256 << 20;
     const PROGRESS_CONTINUE: u32 = 0;
     const PROGRESS_CANCEL: u32 = 1;
 
@@ -658,6 +1563,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
         let transferred = transferred.max(0) as u64;
         if transferred > *st.done {
             let n = transferred - *st.done;
+            // Лимит скорости и пауза — здесь: колбэк вызывается в потоке копирования.
             add_bytes(st.ctx, st.done, n);
         }
         if st.ctx.cancelled() {
@@ -667,12 +1573,13 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
         }
     }
 
-    // Цель — всегда новое имя: существующие файлы заменяются через временный файл.
+    // Цель — всегда новое (временное) имя.
     let mut flags = COPY_FILE_FAIL_IF_EXISTS;
-    if size >= NO_BUFFERING_FROM {
+    let from_cache = ctx.opts.no_cache_from;
+    if from_cache > 0 && size >= from_cache {
         flags |= COPY_FILE_NO_BUFFERING;
     }
-    let (from, to) = (wide_path(src), wide_path(dst));
+    let (from, to) = (sys::wide(src), sys::wide(dst));
     let mut state = State { ctx, done };
     // SAFETY: строки завершены нулём, `state` переживает вызов, колбэк вызывается в этом же потоке.
     let ok = unsafe {
@@ -695,20 +1602,6 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
     Err(err)
 }
 
-/// Путь для Win32 API; длинные абсолютные пути получают префикс `\\?\`, снимающий предел в 260 символов.
-#[cfg(windows)]
-fn wide_path(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    let s = p.as_os_str();
-    let long = s.len() >= 240
-        && p.is_absolute()
-        && !s.to_string_lossy().starts_with("\\\\")
-        && !s.to_string_lossy().contains('/')
-        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
-    let prefix: &[u16] = if long { &[92, 92, 63, 92] } else { &[] };
-    prefix.iter().copied().chain(s.encode_wide()).chain(Some(0)).collect()
-}
-
 #[cfg(not(windows))]
 fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -> io::Result<()> {
     use std::fs::File;
@@ -718,9 +1611,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -
     let mut output = File::create_new(dst)?;
     let mut buf = vec![0u8; md.len().clamp(64 << 10, 4 << 20) as usize];
     loop {
-        if ctx.cancelled() {
-            return Err(cancelled_err());
-        }
+        ctx.checkpoint()?;
         let n = input.read(&mut buf)?;
         if n == 0 {
             break;
@@ -736,7 +1627,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -
     Ok(())
 }
 
-fn clear_readonly(p: &Path) -> io::Result<()> {
+pub(crate) fn clear_readonly(p: &Path) -> io::Result<()> {
     let mut perm = fs::metadata(p)?.permissions();
     if perm.readonly() {
         #[allow(clippy::permissions_set_readonly_false)]
@@ -746,7 +1637,7 @@ fn clear_readonly(p: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_file_force(p: &Path) -> io::Result<()> {
+pub(crate) fn remove_file_force(p: &Path) -> io::Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             clear_readonly(p)?;
@@ -756,341 +1647,6 @@ fn remove_file_force(p: &Path) -> io::Result<()> {
     }
 }
 
-fn run_trash(ctx: &Ctx, sources: &[PathBuf]) -> io::Result<()> {
-    ctx.update(|p| {
-        p.state = JobState::Running;
-        p.total_items = sources.len() as u64;
-    });
-    for src in sources {
-        if ctx.cancelled() {
-            return Ok(());
-        }
-        ctx.update(|p| p.current = file_name(src));
-        if let Err(e) = trash::delete(src) {
-            ctx.error(format!("{}: {e}", src.display()));
-        }
-        ctx.update(|p| p.done_items += 1);
-    }
-    Ok(())
-}
-
-fn run_delete(ctx: &Ctx, sources: &[PathBuf]) -> io::Result<()> {
-    // Сначала считаем, чтобы был честный прогресс.
-    fn count(p: &Path) -> u64 {
-        match fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => {
-                1 + fs::read_dir(p)
-                    .map(|rd| rd.flatten().map(|i| count(&i.path())).sum())
-                    .unwrap_or(0)
-            }
-            Ok(_) => 1,
-            Err(_) => 0,
-        }
-    }
-    let total: u64 = sources.iter().map(|s| count(s)).sum();
-    ctx.update(|p| {
-        p.state = JobState::Running;
-        p.total_items = total;
-    });
-    fn del(ctx: &Ctx, p: &Path) -> io::Result<()> {
-        if ctx.cancelled() {
-            return Err(cancelled_err());
-        }
-        let md = fs::symlink_metadata(p)?;
-        if md.is_dir() {
-            for item in fs::read_dir(p)?.flatten() {
-                if let Err(e) = del(ctx, &item.path()) {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
-                    ctx.error(format!("{}: {e}", item.path().display()));
-                }
-            }
-            fs::remove_dir(p)?;
-        } else {
-            ctx.update(|pr| pr.current = file_name(p));
-            remove_file_force(p)?;
-        }
-        ctx.update(|pr| pr.done_items += 1);
-        Ok(())
-    }
-    for src in sources {
-        match del(ctx, src) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
-            Err(e) => ctx.error(format!("{}: {e}", src.display())),
-            Ok(()) => {}
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs::File;
-
-    fn wait(m: &JobManager) {
-        for _ in 0..3000 {
-            if !m.has_active() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("job timeout");
-    }
-
-    fn tree(root: &Path) {
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::write(root.join("a/x.txt"), b"hello").unwrap();
-        fs::write(root.join("a/b/y.bin"), vec![7u8; 3_000_000]).unwrap();
-    }
-
-    #[test]
-    fn copy_move_delete() {
-        let t = tempfile::tempdir().unwrap();
-        let src = t.path().join("src");
-        let dst = t.path().join("dst");
-        fs::create_dir_all(&dst).unwrap();
-        tree(&src);
-        let mut m = JobManager::new(|| {});
-
-        m.start(JobKind::Copy, vec![src.join("a")], Some(dst.clone()), Conflict::Rename);
-        wait(&m);
-        let p = m.jobs()[0].progress();
-        assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
-        assert_eq!(fs::read(dst.join("a/b/y.bin")).unwrap().len(), 3_000_000);
-        assert_eq!(p.done_bytes, 3_000_005);
-
-        // Повторное копирование с переименованием → «a (2)».
-        m.start(JobKind::Copy, vec![src.join("a")], Some(dst.clone()), Conflict::Rename);
-        wait(&m);
-        assert!(dst.join("a (2)/x.txt").exists());
-
-        // Копия в ту же папку → «x (2).txt».
-        m.start(
-            JobKind::Copy,
-            vec![src.join("a/x.txt")],
-            Some(src.join("a")),
-            Conflict::Overwrite,
-        );
-        wait(&m);
-        assert!(src.join("a/x (2).txt").exists());
-
-        // Внутрь самой себя — ошибка, а не бесконечная рекурсия.
-        m.start(
-            JobKind::Copy,
-            vec![src.join("a")],
-            Some(src.join("a/b")),
-            Conflict::Rename,
-        );
-        wait(&m);
-        assert!(!m.jobs().last().unwrap().progress().errors.is_empty());
-
-        // Перемещение.
-        let moved = t.path().join("moved");
-        fs::create_dir_all(&moved).unwrap();
-        m.start(
-            JobKind::Move,
-            vec![dst.join("a")],
-            Some(moved.clone()),
-            Conflict::Rename,
-        );
-        wait(&m);
-        assert!(moved.join("a/b/y.bin").exists());
-        assert!(!dst.join("a").exists());
-
-        // Удаление навсегда.
-        m.start(JobKind::Delete, vec![moved.join("a")], None, Conflict::Rename);
-        wait(&m);
-        assert!(!moved.join("a").exists());
-        assert!(m.finished_generation() >= 6);
-    }
-
-    #[test]
-    fn skip_existing() {
-        let t = tempfile::tempdir().unwrap();
-        let a = t.path().join("a");
-        let b = t.path().join("b");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("f.txt"), b"new").unwrap();
-        fs::write(b.join("f.txt"), b"old").unwrap();
-        let mut m = JobManager::new(|| {});
-        m.start(JobKind::Copy, vec![a.join("f.txt")], Some(b.clone()), Conflict::Skip);
-        wait(&m);
-        assert_eq!(fs::read(b.join("f.txt")).unwrap(), b"old");
-        m.start(
-            JobKind::Copy,
-            vec![a.join("f.txt")],
-            Some(b.clone()),
-            Conflict::Overwrite,
-        );
-        wait(&m);
-        assert_eq!(fs::read(b.join("f.txt")).unwrap(), b"new");
-    }
-    #[test]
-    fn copies_many_small_and_one_big_file_identically() {
-        let t = tempfile::tempdir().unwrap();
-        let src = t.path().join("src");
-        let dst = t.path().join("dst");
-        fs::create_dir_all(src.join("data/deep/er")).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        let mut total = 0u64;
-        for i in 0..300u32 {
-            let body: Vec<u8> = (0..(i * 37 % 5000)).map(|k| (k ^ i) as u8).collect();
-            total += body.len() as u64;
-            let dir = if i % 3 == 0 { "data/deep/er" } else { "data" };
-            fs::write(src.join(dir).join(format!("f{i}.bin")), body).unwrap();
-        }
-        let big: Vec<u8> = (0..40_000_000u32)
-            .map(|k| (k.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        total += big.len() as u64;
-        fs::write(src.join("data/big.bin"), &big).unwrap();
-
-        let mut m = JobManager::new(|| {});
-        m.start(
-            JobKind::Copy,
-            vec![src.join("data")],
-            Some(dst.clone()),
-            Conflict::Rename,
-        );
-        wait(&m);
-        let p = m.jobs()[0].progress();
-        assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
-        assert!(p.errors.is_empty(), "{:?}", p.errors);
-        assert_eq!((p.done_bytes, p.total_bytes), (total, total));
-        assert_eq!((p.done_items, p.total_items), (301, 301));
-        assert!(fs::read(dst.join("data/big.bin")).unwrap() == big);
-        for i in 0..300u32 {
-            let dir = if i % 3 == 0 { "data/deep/er" } else { "data" };
-            let rel = Path::new(dir).join(format!("f{i}.bin"));
-            assert!(
-                fs::read(src.join(&rel)).unwrap() == fs::read(dst.join(&rel)).unwrap(),
-                "{rel:?}"
-            );
-        }
-    }
-
-    /// Замер: `STRELA_BENCH=<папка-источник> cargo test --release -p strela-core bench -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn bench_copy() {
-        let src = PathBuf::from(std::env::var("STRELA_BENCH").unwrap());
-        let t = tempfile::tempdir_in(src.parent().unwrap()).unwrap();
-        let mut m = JobManager::new(|| {});
-        let start = Instant::now();
-        m.start(JobKind::Copy, vec![src], Some(t.path().to_path_buf()), Conflict::Rename);
-        while m.has_active() {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let p = m.jobs()[0].progress();
-        let secs = start.elapsed().as_secs_f64();
-        println!("BENCH {} files, {} MB in {secs:.2} s", p.done_items, p.done_bytes >> 20);
-    }
-
-    #[test]
-    fn copy_keeps_modification_time() {
-        let t = tempfile::tempdir().unwrap();
-        let (a, b) = (t.path().join("a"), t.path().join("b"));
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("old.txt"), b"x").unwrap();
-        let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-        File::options()
-            .write(true)
-            .open(a.join("old.txt"))
-            .unwrap()
-            .set_modified(stamp)
-            .unwrap();
-        let mut m = JobManager::new(|| {});
-        m.start(
-            JobKind::Copy,
-            vec![a.join("old.txt")],
-            Some(b.clone()),
-            Conflict::Rename,
-        );
-        wait(&m);
-        assert_eq!(fs::metadata(b.join("old.txt")).unwrap().modified().unwrap(), stamp);
-    }
-
-    #[test]
-    fn missing_source_is_reported_but_others_are_copied() {
-        let t = tempfile::tempdir().unwrap();
-        let (a, b) = (t.path().join("a"), t.path().join("b"));
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("ok.txt"), b"ok").unwrap();
-        let mut m = JobManager::new(|| {});
-        m.start(
-            JobKind::Copy,
-            vec![a.join("gone.txt"), a.join("ok.txt")],
-            Some(b.clone()),
-            Conflict::Rename,
-        );
-        wait(&m);
-        let p = m.jobs()[0].progress();
-        assert_eq!(p.state, JobState::Done);
-        assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
-        assert_eq!(fs::read(b.join("ok.txt")).unwrap(), b"ok");
-    }
-
-    #[test]
-    fn cancelled_copy_leaves_no_partial_file() {
-        let t = tempfile::tempdir().unwrap();
-        let src = t.path().join("s.bin");
-        let dst = t.path().join("d.bin");
-        fs::write(&src, vec![1u8; 100_000]).unwrap();
-        let ctx = Ctx {
-            progress: Arc::new(Mutex::new(Progress::default())),
-            cancel: Arc::new(AtomicBool::new(true)),
-            notify: Arc::new(|| {}),
-            last_notify: Mutex::new(Instant::now()),
-        };
-        let err = copy_file(&ctx, &src, &dst, 100_000).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        assert!(!dst.exists());
-    }
-    #[test]
-    fn two_sources_never_share_one_destination_name() {
-        let t = tempfile::tempdir().unwrap();
-        let (a, b) = (t.path().join("a"), t.path().join("b"));
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(b.join("a.txt"), b"old").unwrap();
-        fs::write(a.join("a.txt"), b"AAA").unwrap();
-        fs::write(a.join("a (2).txt"), b"BBB").unwrap();
-        let mut m = JobManager::new(|| {});
-        let sources = vec![a.join("a.txt"), a.join("a (2).txt")];
-        m.start(JobKind::Copy, sources, Some(b.clone()), Conflict::Rename);
-        wait(&m);
-        let mut bodies: Vec<Vec<u8>> = fs::read_dir(&b)
-            .unwrap()
-            .map(|e| fs::read(e.unwrap().path()).unwrap())
-            .collect();
-        bodies.sort();
-        assert_eq!(bodies, [b"AAA".to_vec(), b"BBB".to_vec(), b"old".to_vec()]);
-    }
-
-    #[test]
-    fn cancelled_overwrite_keeps_the_old_file() {
-        let t = tempfile::tempdir().unwrap();
-        let src = t.path().join("s.bin");
-        let dst = t.path().join("d.bin");
-        fs::write(&src, vec![1u8; 12_000_000]).unwrap();
-        fs::write(&dst, b"precious").unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let ctx = Ctx {
-            progress: Arc::new(Mutex::new(Progress::default())),
-            cancel,
-            // Первое же сообщение о прогрессе отменяет задачу — посреди файла.
-            notify: Arc::new(move || flag.store(true, Ordering::Relaxed)),
-            last_notify: Mutex::new(Instant::now() - Duration::from_secs(1)),
-        };
-        let err = copy_file(&ctx, &src, &dst, 12_000_000).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        assert_eq!(fs::read(&dst).unwrap(), b"precious");
-        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2, "временный файл убран");
-    }
-}
+#[path = "jobs_tests.rs"]
+mod tests;

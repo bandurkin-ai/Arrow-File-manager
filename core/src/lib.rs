@@ -4,14 +4,25 @@
 pub mod dirsize;
 pub mod drives;
 pub mod jobs;
+pub mod journal;
 pub mod listing;
+pub mod remove;
+pub mod rename;
 pub mod robocopy;
 pub mod search;
+pub mod sys;
+pub mod throttle;
+pub mod undo;
 pub mod util;
 
 pub use dirsize::{dir_size, DirSize, SizeQueue, SizeUpdate};
 pub use drives::{list_drives, Drive};
-pub use jobs::{Conflict, Job, JobKind, JobManager, JobState};
+pub use jobs::{
+    Answer, Conflict, CopyOptions, Finished, IoPriority, Job, JobKind, JobManager, JobSpec, JobState, Question,
+};
+pub use journal::{Pending, Store};
 pub use listing::{list_dir, Entry, SortKey};
 pub use search::{Found, NameMatcher, Search};
+pub use sys::DiskKind;
+pub use undo::{UndoEntry, UndoOp, UndoStack};
 pub use util::{format_size, format_time, unique_name};

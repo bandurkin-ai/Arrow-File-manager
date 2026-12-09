@@ -35,7 +35,7 @@ pub fn format_time(t: Option<SystemTime>) -> String {
 }
 
 // Алгоритм Говарда Хиннанта: дни с 1970-01-01 → (год, месяц, день).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -67,6 +67,16 @@ fn local_offset_secs() -> i64 {
 #[cfg(not(windows))]
 fn local_offset_secs() -> i64 {
     0
+}
+
+/// Смещение местного времени от UTC, секунды.
+pub(crate) fn local_offset() -> i64 {
+    local_offset_secs()
+}
+
+/// Служебные файлы «Стрелы» (временные копии, папки на фоновом удалении) — в списках не показываются.
+pub fn is_service_name(name: &str) -> bool {
+    name.starts_with(".strela-")
 }
 
 /// Свободное имя в каталоге: «файл.txt» → «файл (2).txt».
