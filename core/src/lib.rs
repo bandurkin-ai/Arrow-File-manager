@@ -7,6 +7,7 @@ pub mod guard;
 pub mod jobs;
 pub mod journal;
 pub mod listing;
+pub mod remote;
 pub mod remove;
 pub mod rename;
 pub mod robocopy;

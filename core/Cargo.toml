@@ -11,9 +11,24 @@ serde_json = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 regex = "1"
 kamadak-exif = "0.6"
+suppaftp = { version = "13", features = ["rustls-ring"] }
+webpki-roots = "1"
+rustls-native-certs = "0.8"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
 
 [dev-dependencies]
 tempfile = "3"
+libunftp = "0.26"
+unftp-sbe-fs = "0.4"
+rcgen = "0.14"
+rand = "0.10"
+async-trait = "0.1"
+unftp-core = "0.1"
+tokio = { version = "1", features = ["full"] }

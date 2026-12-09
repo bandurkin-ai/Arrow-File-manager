@@ -33,6 +33,8 @@ pub enum JobKind {
     /// Удаление с затиранием содержимого.
     Wipe,
     Robocopy,
+    /// Передача по FTP/SFTP (скачивание, загрузка, удаление на сервере).
+    Remote,
 }
 
 impl JobKind {
@@ -44,6 +46,7 @@ impl JobKind {
             JobKind::Delete => "Удаление",
             JobKind::Wipe => "Затирание",
             JobKind::Robocopy => "Robocopy",
+            JobKind::Remote => "Передача",
         }
     }
 }
@@ -598,7 +601,9 @@ impl JobManager {
                         JobKind::Trash => crate::remove::run_trash(&ctx, &spec.sources),
                         JobKind::Delete => crate::remove::run_delete(&ctx, &spec),
                         JobKind::Wipe => crate::remove::run_wipe(&ctx, &spec.sources),
-                        JobKind::Robocopy => Err(io::Error::other("Robocopy запускается через start_robocopy")),
+                        JobKind::Robocopy | JobKind::Remote => {
+                            Err(io::Error::other("Это задание запускается отдельным вызовом"))
+                        }
                     };
                     if heavy {
                         sched.release(id);
@@ -653,6 +658,96 @@ impl JobManager {
             asker,
             sched: self.sched.clone(),
             undo,
+        });
+        id
+    }
+
+    /// Запускает произвольную работу в своём потоке (передача по сети): пауза, отмена, скорость и
+    /// журнал — как у остальных заданий. Очередь копирования её не задерживает.
+    pub(crate) fn start_custom(
+        &mut self,
+        kind: JobKind,
+        title: String,
+        dest: Option<PathBuf>,
+        opts: CopyOptions,
+        run: impl FnOnce(&Ctx) -> io::Result<()> + Send + 'static,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let progress = Arc::new(Mutex::new(Progress {
+            state: JobState::Running,
+            running_since: Some(Instant::now()),
+            ..Default::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let paused: Arc<AtomicBool> = Arc::default();
+        let limiter = Arc::new(Limiter::new(opts.speed_limit));
+        let ctx = Ctx {
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            paused: paused.clone(),
+            notify: self.notify.clone(),
+            last_notify: Mutex::new(Instant::now()),
+            limiter: limiter.clone(),
+            asker: Arc::default(),
+            conflict: Mutex::new(opts.conflict),
+            opts,
+        };
+        let (gen, notify, store, finished) = (
+            self.finished_gen.clone(),
+            self.notify.clone(),
+            self.store.clone(),
+            self.finished.clone(),
+        );
+        let title2 = title.clone();
+        thread::Builder::new()
+            .name(format!("remote-{id}"))
+            .spawn(move || {
+                let started = Instant::now();
+                // Паника в сетевом коде не должна ронять окно: задание просто завершается сбоем.
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&ctx)))
+                    .unwrap_or_else(|_| Err(io::Error::other("Внутренняя ошибка при передаче")));
+                let state = {
+                    let mut p = ctx.progress.lock().unwrap();
+                    p.current.clear();
+                    p.state = match res {
+                        _ if ctx.cancelled() => JobState::Cancelled,
+                        Ok(()) => JobState::Done,
+                        Err(e) => JobState::Failed(e.to_string()),
+                    };
+                    p.clone()
+                };
+                if let Some(s) = &store {
+                    s.log(&journal_lines(&title2, &state, started.elapsed()));
+                }
+                finished.lock().unwrap().push(Finished {
+                    id,
+                    kind,
+                    title: title2,
+                    state: state.state.clone(),
+                    errors: state.errors.len(),
+                    bytes: state.done_bytes,
+                    items: state.done_items,
+                    duration: started.elapsed(),
+                });
+                gen.fetch_add(1, Ordering::Relaxed);
+                notify();
+            })
+            .expect("spawn remote thread");
+        self.jobs.push(Job {
+            id,
+            kind,
+            title,
+            dest,
+            started: Instant::now(),
+            progress,
+            cancel,
+            paused,
+            log: Arc::default(),
+            limiter,
+            asker: Arc::default(),
+            sched: self.sched.clone(),
+            undo: Arc::default(),
         });
         id
     }

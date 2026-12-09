@@ -48,6 +48,13 @@ jobs:
             exit 1
           }
 
+      - name: Скорость на 100 тысячах файлов
+        working-directory: strela
+        run: |
+          cargo test --release --workspace -- --ignored --nocapture bench_listing huge_folder 2>&1 | Tee-Object ../perf.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Select-String -Path ../perf.log -Pattern 'list_dir|sort |кадр|загрузка' | ForEach-Object { Write-Output $_.Line }
+
       - name: Сборка .exe
         working-directory: strela
         run: |
