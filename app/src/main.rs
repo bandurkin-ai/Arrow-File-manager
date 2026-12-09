@@ -15,6 +15,7 @@ mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
 mod theme;
+mod tools_ui;
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,7 @@ fn parse_args() -> app::Options {
         select: None,
         measure: false,
         robocopy: false,
+        tools: None,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -76,6 +78,7 @@ fn parse_args() -> app::Options {
             "--quick-view" => opts.quick_view = true,
             "--measure" => opts.measure = true,
             "--robocopy" => opts.robocopy = true,
+            "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,

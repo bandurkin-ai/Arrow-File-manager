@@ -56,6 +56,7 @@ pub enum Cmd {
     Journal,
     Connections,
     Disconnect,
+    Tools,
 }
 
 pub struct CmdInfo {
@@ -124,6 +125,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         TEXT_AA,
         "Ctrl+Shift+,",
         "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
+    ),
+    cmd!(
+        Tools,
+        "Инструменты: ссылки, суммы, упрямое удаление, диски, Robocopy",
+        WRENCH,
+        "F10",
+        "tools инструменты утилиты ссылки mklink hash сумма удаление принудительно unlocker теневая vss chkdsk defrag attrib icacls takeown junction ads поток robocopy"
     ),
     cmd!(
         Connections,
@@ -362,6 +370,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND, Key::W, Cmd::CloseTab),
     (Modifiers::COMMAND, Key::Tab, Cmd::NextTab),
     (Modifiers::NONE, Key::F9, Cmd::Theme),
+    (Modifiers::NONE, Key::F10, Cmd::Tools),
     (Modifiers::SHIFT, Key::Delete, Cmd::Delete),
     (Modifiers::NONE, Key::Delete, Cmd::Trash),
     (Modifiers::NONE, Key::F8, Cmd::Trash),

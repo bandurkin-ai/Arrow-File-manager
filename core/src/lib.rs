@@ -15,6 +15,7 @@ pub mod search;
 pub mod sys;
 pub mod textfile;
 pub mod throttle;
+pub mod tools;
 pub mod undo;
 pub mod util;
 

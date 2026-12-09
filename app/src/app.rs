@@ -22,6 +22,7 @@ use crate::remote_ui::{self, ConnDialog};
 use crate::robo_ui::{self, RoboDialog};
 use crate::theme;
 use crate::theme::ThemeMode;
+use crate::tools_ui::{self, ToolsDialog};
 use egui_phosphor::regular as ic;
 use strela_core::remote::{self, Profile};
 use strela_core::robocopy::RoboOptions;
@@ -140,6 +141,8 @@ pub struct Options {
     pub measure: bool,
     /// Сразу открыть диалог Robocopy.
     pub robocopy: bool,
+    /// Открыть «Инструменты» на инструменте с этим номером (для скриншотов).
+    pub tools: Option<usize>,
     /// Для скриншотов: очередь заданий, массовое переименование, настройки, конфликт, удаление.
     pub demo_queue: bool,
     pub mass_rename: bool,
@@ -216,6 +219,7 @@ enum Dialog {
     Shortcuts,
     Connections(Box<ConnDialog>),
     Robocopy(Box<RoboDialog>),
+    Tools(Box<ToolsDialog>),
     /// Журнал задачи Robocopy с этим номером.
     RoboLog(u64),
 }
@@ -319,6 +323,8 @@ pub struct StrelaApp {
     robo_opts: RoboOptions,
     /// `--robocopy`: открыть диалог, как только загрузится левая панель.
     robo_on_start: bool,
+    /// `--tools N`: открыть окно «Инструменты».
+    tools_on_start: Option<usize>,
     ops: OpsSettings,
     rename_rule: strela_core::rename::RenameRule,
     connections: Vec<Profile>,
@@ -467,6 +473,7 @@ impl StrelaApp {
             select: None,
             measure: false,
             robocopy: false,
+            tools: None,
             demo_queue: opts.demo_queue,
             mass_rename: opts.mass_rename,
             settings: opts.settings,
@@ -494,6 +501,7 @@ impl StrelaApp {
             measure_on_start: opts.measure,
             robo_opts: saved.robocopy.clone().unwrap_or_else(|| RoboOptions::preset("Копия")),
             robo_on_start: opts.robocopy,
+            tools_on_start: opts.tools,
             active: if opts.select.is_some() || opts.measure {
                 0
             } else {
@@ -593,6 +601,7 @@ impl StrelaApp {
         matches!(
             cmd,
             Cmd::Robocopy
+                | Cmd::Tools
                 | Cmd::MassRename
                 | Cmd::Undo
                 | Cmd::Explorer
@@ -896,6 +905,12 @@ impl StrelaApp {
                 } else {
                     self.toast(ctx, "Сервер в этой панели не открыт", false);
                 }
+            }
+            Cmd::Tools => {
+                let sel = self.panels[a].targets();
+                let dir = self.panels[a].path.clone();
+                let other = self.panels[self.other()].path.clone();
+                self.open_dialog(Dialog::Tools(Box::new(ToolsDialog::new(sel, dir, other))));
             }
             Cmd::Journal => {
                 let lines = self.jobs.store().map(|s| s.log_tail(1000)).unwrap_or_default();
@@ -1615,7 +1630,7 @@ impl StrelaApp {
                         ("F4", Cmd::Edit, "Правка"),
                         ("F5", Cmd::Copy, "Копировать"),
                         ("F6", Cmd::Move, "Переместить"),
-                        ("Shift+F5", Cmd::Robocopy, "Robocopy"),
+                        ("F10", Cmd::Tools, "Инструменты"),
                         ("F7", Cmd::MkDir, "Папка"),
                         ("F8", Cmd::Trash, "В корзину"),
                         ("Space", Cmd::MarkMeasure, "Размер папки"),
@@ -2500,6 +2515,7 @@ impl StrelaApp {
         let fresh = std::mem::take(&mut self.dialog_fresh);
         let mut keep = true;
         let mut confirm = false;
+        let mut open_robo = false;
 
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .backdrop_color(Color32::from_black_alpha(110))
@@ -2516,6 +2532,7 @@ impl StrelaApp {
             ui.set_width(match dialog {
                 Dialog::Search { .. } => 680.0,
                 Dialog::Robocopy(_) => 800.0,
+                Dialog::Tools(_) => 900.0,
                 Dialog::Connections(_) => 720.0,
                 Dialog::RoboLog(_) => 860.0,
                 Dialog::MassRename(_) => 760.0,
@@ -2849,6 +2866,14 @@ impl StrelaApp {
                         robo_ui::Outcome::Stay => {}
                     }
                 }
+                Dialog::Tools(d) => match d.ui(ui) {
+                    tools_ui::Outcome::Close => keep = false,
+                    tools_ui::Outcome::Robocopy => {
+                        keep = false;
+                        open_robo = true;
+                    }
+                    tools_ui::Outcome::Stay => {}
+                },
                 Dialog::RoboLog(id) => match self.jobs.jobs().iter().find(|j| j.id == *id) {
                     Some(job) => {
                         if robo_ui::log_ui(ui, job) {
@@ -2973,6 +2998,7 @@ impl StrelaApp {
                 dialog,
                 Dialog::Shortcuts
                     | Dialog::Robocopy(_)
+                    | Dialog::Tools(_)
                     | Dialog::RoboLog(_)
                     | Dialog::Settings(_)
                     | Dialog::Appearance { .. }
@@ -3007,8 +3033,16 @@ impl StrelaApp {
         if confirm {
             keep = !self.apply_dialog(ctx, &mut dialog);
         }
+        if !keep {
+            if let Dialog::Tools(d) = &dialog {
+                d.cancel();
+            }
+        }
         if keep {
             self.dialog = Some(dialog);
+        }
+        if open_robo {
+            self.run(ctx, Cmd::Robocopy);
         }
     }
 
@@ -3063,7 +3097,7 @@ impl StrelaApp {
             return done;
         }
         match dialog {
-            Dialog::Connections(_) => true,
+            Dialog::Connections(_) | Dialog::Tools(_) => true,
             Dialog::Transfer {
                 kind,
                 sources,
@@ -3312,6 +3346,15 @@ impl eframe::App for StrelaApp {
             // Первый вызов включает сортировку по размеру, второй разворачивает: крупные сверху.
             self.panels[0].resort(SortKey::Size);
             self.panels[0].resort(SortKey::Size);
+        }
+        if let Some(n) = self.tools_on_start {
+            if !self.panels[0].is_loading() {
+                self.tools_on_start = None;
+                self.run(ctx, Cmd::Tools);
+                if let Some(Dialog::Tools(d)) = &mut self.dialog {
+                    d.pick(tools_ui::Tool::by_index(n));
+                }
+            }
         }
         if self.robo_on_start && !self.panels[0].is_loading() {
             self.robo_on_start = false;
