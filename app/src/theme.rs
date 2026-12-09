@@ -1,7 +1,8 @@
 //! Тёмная и светлая темы в духе Windows 11, шрифты.
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Stroke};
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Цвета интерфейса для одной темы.
@@ -173,7 +174,109 @@ pub fn sync(ctx: &egui::Context) {
     IS_DARK.store(ctx.theme() == egui::Theme::Dark, Ordering::Relaxed);
 }
 
-pub const ROW_H: f32 = 26.0;
+/// Плотность списков: высота строки при обычном шрифте — 22 / 26 / 32 пикселя.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Density {
+    Compact,
+    #[default]
+    Normal,
+    Roomy,
+}
+
+impl Density {
+    pub const ALL: [Density; 3] = [Density::Compact, Density::Normal, Density::Roomy];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Density::Compact => "Компактная",
+            Density::Normal => "Обычная",
+            Density::Roomy => "Просторная",
+        }
+    }
+
+    /// Запас над высотой текста (13,5 пикселя при обычном шрифте).
+    fn pad(self) -> f32 {
+        match self {
+            Density::Compact => 8.5,
+            Density::Normal => 12.5,
+            Density::Roomy => 18.5,
+        }
+    }
+
+    fn index(self) -> u32 {
+        match self {
+            Density::Compact => 0,
+            Density::Normal => 1,
+            Density::Roomy => 2,
+        }
+    }
+}
+
+pub const FONT_MIN: f32 = 0.8;
+pub const FONT_MAX: f32 = 1.6;
+
+/// Размер шрифта и плотность: общие для всех окон, меняются в «Внешнем виде».
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    /// Множитель размера шрифта (1,0 = 13,5 пикселя).
+    pub font: f32,
+    pub density: Density,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            font: 1.0,
+            density: Density::Normal,
+        }
+    }
+}
+
+impl View {
+    /// Приводит значения из файла настроек к допустимым.
+    pub fn sane(mut self) -> Self {
+        self.font = if self.font.is_finite() {
+            self.font.clamp(FONT_MIN, FONT_MAX)
+        } else {
+            1.0
+        };
+        self
+    }
+}
+
+static FONT_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+static DENSITY: AtomicU32 = AtomicU32::new(1);
+
+fn font_scale() -> f32 {
+    f32::from_bits(FONT_SCALE.load(Ordering::Relaxed))
+}
+
+fn density() -> Density {
+    match DENSITY.load(Ordering::Relaxed) {
+        0 => Density::Compact,
+        2 => Density::Roomy,
+        _ => Density::Normal,
+    }
+}
+
+/// Размер шрифта с учётом настройки.
+pub fn fs(base: f32) -> f32 {
+    base * font_scale()
+}
+
+/// Высота строки списка.
+pub fn row_h() -> f32 {
+    13.5 * font_scale() + density().pad()
+}
+
+/// Применяет размер шрифта и плотность ко всем окнам.
+pub fn set_view(ctx: &egui::Context, v: View) {
+    let v = v.sane();
+    FONT_SCALE.store(v.font.to_bits(), Ordering::Relaxed);
+    DENSITY.store(v.density.index(), Ordering::Relaxed);
+    apply(ctx);
+}
 
 pub fn fill_family() -> FontFamily {
     FontFamily::Name("phosphor-fill".into())
@@ -302,18 +405,18 @@ fn style_for(style: &mut egui::Style, p: &Palette, dark: bool) {
     {
         use egui::{FontId, TextStyle};
         style.text_styles = [
-            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(13.5, FontFamily::Proportional)),
-            (TextStyle::Heading, FontId::new(18.0, semibold())),
-            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(fs(11.5), FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(fs(13.5), FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(fs(13.5), FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(fs(18.0), semibold())),
+            (TextStyle::Monospace, FontId::new(fs(13.0), FontFamily::Monospace)),
         ]
         .into();
 
         let s = &mut style.spacing;
         s.item_spacing = egui::vec2(8.0, 6.0);
         s.button_padding = egui::vec2(10.0, 5.0);
-        s.interact_size.y = 28.0;
+        s.interact_size.y = (28.0 * font_scale().max(1.0)).round();
         s.window_margin = Margin::same(16);
         s.menu_margin = Margin::same(6);
         s.scroll.bar_width = 8.0;
@@ -410,5 +513,50 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
         "exe" | "msi" | "dll" | "sys" | "appx" | "msix" => (i::APP_WINDOW, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
         "lnk" | "url" => (i::ARROW_SQUARE_OUT, Color32::from_rgb(0x9A, 0xA5, 0xB1)),
         _ => (i::FILE, text_dim()),
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn view_is_clamped_and_old_settings_still_load() {
+        let v = View {
+            font: f32::NAN,
+            density: Density::Roomy,
+        }
+        .sane();
+        assert_eq!(v.font, 1.0);
+        assert_eq!(
+            View {
+                font: 9.0,
+                ..Default::default()
+            }
+            .sane()
+            .font,
+            FONT_MAX
+        );
+        assert_eq!(
+            View {
+                font: 0.1,
+                ..Default::default()
+            }
+            .sane()
+            .font,
+            FONT_MIN
+        );
+        // Файл настроек прошлых версий не знает про `view`.
+        let back: View = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, View::default());
+        let back: View = serde_json::from_str(r#"{"font":1.25,"density":"Compact"}"#).unwrap();
+        assert_eq!((back.font, back.density), (1.25, Density::Compact));
+    }
+
+    #[test]
+    fn density_changes_row_height_but_normal_stays_26() {
+        assert_eq!(13.5 + Density::Normal.pad(), 26.0);
+        assert!(Density::Compact.pad() < Density::Normal.pad());
+        assert!(Density::Normal.pad() < Density::Roomy.pad());
     }
 }

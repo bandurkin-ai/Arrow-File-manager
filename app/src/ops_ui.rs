@@ -105,7 +105,7 @@ fn section(ui: &mut Ui, icon: &str, title: &str) {
 }
 
 fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(theme::text_faint()));
+    ui.label(RichText::new(text).size(theme::fs(11.5)).color(theme::text_faint()));
 }
 
 /// Настройки операций.
@@ -237,6 +237,80 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
     out
 }
 
+/// «Внешний вид»: масштаб, размер шрифта, плотность. Изменения видны сразу.
+pub fn appearance_ui(ui: &mut Ui, zoom: &mut f32, view: &mut theme::View) -> Outcome {
+    let mut out = Outcome::Stay;
+    crate::app::heading_pub(ui, ic::TEXT_AA, "Внешний вид", theme::accent());
+    egui::Grid::new("look-grid")
+        .num_columns(2)
+        .spacing([16.0, 12.0])
+        .show(ui, |ui| {
+            ui.label("Масштаб интерфейса");
+            let mut pct = (*zoom * 100.0).round();
+            if ui
+                .add(egui::Slider::new(&mut pct, 60.0..=250.0).suffix(" %").step_by(5.0))
+                .changed()
+            {
+                *zoom = pct / 100.0;
+            }
+            ui.end_row();
+            ui.label("Размер шрифта");
+            let mut pct = (view.font * 100.0).round();
+            if ui
+                .add(
+                    egui::Slider::new(&mut pct, theme::FONT_MIN * 100.0..=theme::FONT_MAX * 100.0)
+                        .suffix(" %")
+                        .step_by(5.0),
+                )
+                .changed()
+            {
+                view.font = pct / 100.0;
+            }
+            ui.end_row();
+            ui.label("Плотность списков");
+            ui.horizontal(|ui| {
+                for d in theme::Density::ALL {
+                    ui.radio_value(&mut view.density, d, d.title());
+                }
+            });
+            ui.end_row();
+        });
+    hint(
+        ui,
+        "Масштаб меняет всё окно, шрифт — только текст, плотность — высоту строк. Ctrl+колесо и Ctrl +/− тоже меняют масштаб.",
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("По умолчанию").clicked() {
+            *zoom = 1.0;
+            *view = theme::View::default();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Сохранить")
+                            .color(Color32::WHITE)
+                            .family(theme::semibold()),
+                    )
+                    .fill(theme::accent())
+                    .min_size(egui::vec2(110.0, 32.0)),
+                )
+                .clicked()
+            {
+                out = Outcome::Run;
+            }
+            if ui
+                .add(egui::Button::new("Отмена").min_size(egui::vec2(90.0, 32.0)))
+                .clicked()
+            {
+                out = Outcome::Close;
+            }
+        });
+    });
+    out
+}
+
 /// Ответ в окне конфликта.
 pub enum ConflictChoice {
     Answer(Conflict),
@@ -253,14 +327,21 @@ pub fn conflict_ui(ui: &mut Ui, q: &Question, all: &mut bool) -> Option<Conflict
         .unwrap_or_default();
     let what = if q.is_dir { "Папка" } else { "Файл" };
     crate::app::heading_pub(ui, ic::WARNING, &format!("{what} уже существует"), theme::mark());
-    ui.add(egui::Label::new(RichText::new(format!("«{name}»")).color(theme::text()).size(14.5)).truncate());
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("«{name}»"))
+                .color(theme::text())
+                .size(theme::fs(14.5)),
+        )
+        .truncate(),
+    );
     ui.add(
         egui::Label::new(
             RichText::new(format!(
                 "в {}",
                 q.dst.parent().map(|p| p.display().to_string()).unwrap_or_default()
             ))
-            .size(12.0)
+            .size(theme::fs(12.0))
             .color(theme::text_dim()),
         )
         .truncate(),
@@ -289,7 +370,7 @@ pub fn conflict_ui(ui: &mut Ui, q: &Question, all: &mut bool) -> Option<Conflict
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format_time(time)).color(theme::text_dim()));
                         if newer {
-                            ui.label(RichText::new("новее").size(11.5).color(theme::success()));
+                            ui.label(RichText::new("новее").size(theme::fs(11.5)).color(theme::success()));
                         }
                     });
                 });
@@ -396,7 +477,7 @@ impl RenameDialog {
                     for (tok, tip) in rename::TOKENS {
                         let first = tok.split(' ').next().unwrap_or(tok);
                         if ui
-                            .add(egui::Button::new(RichText::new(*tok).size(11.5)).small())
+                            .add(egui::Button::new(RichText::new(*tok).size(theme::fs(11.5))).small())
                             .on_hover_text(*tip)
                             .clicked()
                         {
@@ -484,7 +565,7 @@ impl RenameDialog {
         } else {
             RichText::new(format!("Будет переименовано: {changed} · отменить — Ctrl+Z")).color(theme::text_dim())
         };
-        ui.label(status.size(12.0));
+        ui.label(status.size(theme::fs(12.0)));
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = bad == 0 && changed > 0 && self.error.is_none();
@@ -522,7 +603,7 @@ pub fn journal_ui(ui: &mut Ui, lines: &[String], path: Option<&std::path::Path>)
     if let Some(p) = path {
         ui.label(
             RichText::new(p.display().to_string())
-                .size(11.5)
+                .size(theme::fs(11.5))
                 .color(theme::text_faint()),
         );
     }
@@ -547,7 +628,7 @@ pub fn journal_ui(ui: &mut Ui, lines: &[String], path: Option<&std::path::Path>)
                         } else {
                             theme::text()
                         };
-                        ui.label(RichText::new(l).monospace().size(12.0).color(color));
+                        ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(color));
                     }
                 });
         });

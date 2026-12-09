@@ -283,14 +283,14 @@ impl Preview {
             r.center() - egui::vec2(0.0, 12.0),
             Align2::CENTER_CENTER,
             title,
-            FontId::new(16.0, theme::semibold()),
+            FontId::new(theme::fs(16.0), theme::semibold()),
             theme::text_dim(),
         );
         ui.painter().text(
             r.center() + egui::vec2(0.0, 12.0),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional(12.5),
+            FontId::proportional(theme::fs(12.5)),
             theme::text_faint(),
         );
     }
@@ -302,14 +302,14 @@ impl Preview {
             } else {
                 theme::file_icon(&e.ext)
             };
-            ui.label(theme::icon(icon).size(22.0).color(color));
+            ui.label(theme::icon(icon).size(theme::fs(22.0)).color(color));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(
                         RichText::new(&e.name)
                             .family(theme::semibold())
-                            .size(14.5)
+                            .size(theme::fs(14.5))
                             .color(theme::text()),
                     )
                     .truncate(),
@@ -330,7 +330,11 @@ impl Preview {
                     facts.push((*encoding).into());
                 }
                 facts.push(format_time(e.modified));
-                ui.label(RichText::new(facts.join("  ·  ")).size(12.0).color(theme::text_dim()));
+                ui.label(
+                    RichText::new(facts.join("  ·  "))
+                        .size(theme::fs(12.0))
+                        .color(theme::text_dim()),
+                );
             });
         });
     }
@@ -342,9 +346,14 @@ impl Preview {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(text).monospace().size(12.5).color(theme::text()))
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .selectable(true),
+                        egui::Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(theme::fs(12.5))
+                                .color(theme::text()),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(true),
                     );
                 });
         };
@@ -352,7 +361,7 @@ impl Preview {
             Content::Empty => {}
             Content::Loading => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add(egui::Spinner::new().size(theme::fs(14.0)));
                     ui.label(RichText::new("Читаю…").color(theme::text_dim()));
                 });
             }
@@ -363,7 +372,7 @@ impl Preview {
                             "Показано начало файла — первые {}",
                             format_size(TEXT_LIMIT as u64)
                         ))
-                        .size(12.0)
+                        .size(theme::fs(12.0))
                         .color(theme::mark()),
                     );
                 }
@@ -376,7 +385,7 @@ impl Preview {
             Content::Binary(dump) => {
                 ui.label(
                     RichText::new("Двоичный файл — показаны первые байты")
-                        .size(12.0)
+                        .size(theme::fs(12.0))
                         .color(theme::text_dim()),
                 );
                 mono(ui, dump);

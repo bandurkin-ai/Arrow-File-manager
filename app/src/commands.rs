@@ -51,6 +51,7 @@ pub enum Cmd {
     Undo,
     MassRename,
     OpsSettings,
+    Appearance,
     Journal,
 }
 
@@ -113,6 +114,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         GEAR_SIX,
         "Ctrl+,",
         "settings options настройки скорость потоки очередь hdd ssd xxhash приоритет затирание"
+    ),
+    cmd!(
+        Appearance,
+        "Внешний вид: масштаб, шрифт, плотность",
+        TEXT_AA,
+        "Ctrl+Shift+,",
+        "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
     ),
     cmd!(
         Journal,
@@ -335,6 +343,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::NONE, Key::F2, Cmd::Rename),
     (Modifiers::COMMAND, Key::M, Cmd::MassRename),
     (Modifiers::COMMAND, Key::Z, Cmd::Undo),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Comma, Cmd::Appearance),
     (Modifiers::COMMAND, Key::Comma, Cmd::OpsSettings),
     (Modifiers::COMMAND, Key::J, Cmd::Journal),
     (Modifiers::COMMAND, Key::F3, Cmd::SortName),

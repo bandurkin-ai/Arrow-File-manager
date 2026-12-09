@@ -10,7 +10,7 @@ use strela_core::listing::sort_entries;
 use strela_core::{drives, format_size, format_time, list_dir, DirSize, Entry, SizeQueue, SortKey};
 
 use crate::commands::Cmd;
-use crate::theme::{self, ROW_H};
+use crate::theme;
 
 type LoadResult = (PathBuf, std::io::Result<Vec<Entry>>, (Option<u64>, Option<u64>));
 
@@ -630,7 +630,7 @@ impl Panel {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let small = |ui: &mut Ui, icon: &str, tip: &str| {
                         ui.add(
-                            egui::Button::new(theme::icon(icon).size(15.0).color(theme::text_dim()))
+                            egui::Button::new(theme::icon(icon).size(theme::fs(15.0)).color(theme::text_dim()))
                                 .frame(false)
                                 .min_size(egui::vec2(26.0, 26.0)),
                         )
@@ -682,7 +682,7 @@ impl Panel {
                     let avail = ui.available_width() - 58.0;
                     let mut shown: Vec<PathBuf> = Vec::new();
                     let mut width = 0.0;
-                    let font = FontId::proportional(13.5);
+                    let font = FontId::proportional(theme::fs(13.5));
                     for p in &crumbs {
                         let label = crumb_label(p);
                         let w = ui.fonts_mut(|f| f.layout_no_wrap(label, font.clone(), Color32::WHITE).size().x) + 22.0;
@@ -711,7 +711,11 @@ impl Panel {
                             }
                         }
                         if !last {
-                            ui.label(theme::icon(ic::CARET_RIGHT).size(11.0).color(theme::text_faint()));
+                            ui.label(
+                                theme::icon(ic::CARET_RIGHT)
+                                    .size(theme::fs(11.0))
+                                    .color(theme::text_faint()),
+                            );
                         }
                     }
                     // Пустое место справа — клик открывает ввод пути.
@@ -727,9 +731,12 @@ impl Panel {
                         (ic::STAR, theme::text_faint(), "Добавить в избранное (Ctrl+B)")
                     };
                     let text = if self.is_favorite {
-                        RichText::new(star).family(theme::fill_family()).size(15.0).color(color)
+                        RichText::new(star)
+                            .family(theme::fill_family())
+                            .size(theme::fs(15.0))
+                            .color(color)
                     } else {
-                        theme::icon(star).size(15.0).color(color)
+                        theme::icon(star).size(theme::fs(15.0)).color(color)
                     };
                     let b = egui::Button::new(text).frame(false).min_size(egui::vec2(26.0, 26.0));
                     if ui.add(b).on_hover_text(tip).clicked() {
@@ -750,7 +757,7 @@ impl Panel {
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0, theme::border()),
         );
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(theme::fs(12.0));
         let mut header = |r: Rect, label: &str, key: SortKey, align: Align2| {
             if r.width() < 1.0 {
                 return;
@@ -827,7 +834,7 @@ impl Panel {
             .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                ui.set_height(ROW_H * total as f32);
+                ui.set_height(theme::row_h() * total as f32);
                 // Фон списка (под строками): правый щелчок — меню папки.
                 // Только в пределах своей панели: clip_rect по горизонтали не обрезан, и фон
                 // правой панели перехватывал бы щелчки по левой.
@@ -839,14 +846,19 @@ impl Panel {
                 let left = ui.min_rect().left();
                 let width = ui.available_width().max(ui.min_rect().width());
                 if let Some(c) = scroll_to {
-                    let r = Rect::from_min_size(egui::pos2(left, top + c as f32 * ROW_H), egui::vec2(width, ROW_H));
+                    let r = Rect::from_min_size(
+                        egui::pos2(left, top + c as f32 * theme::row_h()),
+                        egui::vec2(width, theme::row_h()),
+                    );
                     ui.scroll_to_rect(r, None);
                 }
-                let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
-                let last = ((viewport.max.y / ROW_H).ceil() as usize + 1).min(total);
+                let first = (viewport.min.y / theme::row_h()).floor().max(0.0) as usize;
+                let last = ((viewport.max.y / theme::row_h()).ceil() as usize + 1).min(total);
                 for row in first..last {
-                    let rect =
-                        Rect::from_min_size(egui::pos2(left, top + row as f32 * ROW_H), egui::vec2(width, ROW_H));
+                    let rect = Rect::from_min_size(
+                        egui::pos2(left, top + row as f32 * theme::row_h()),
+                        egui::vec2(width, theme::row_h()),
+                    );
                     let resp = ui.interact(rect, ui.scope_id().with(row), Sense::click_and_drag());
                     let e = &self.entries[self.view[row]];
                     let is_parent = e.name == "..";
@@ -1007,18 +1019,22 @@ impl Panel {
                         format!("Папок: {dirs} · Файлов: {files}")
                     };
                     let color = if marked > 0 { theme::mark() } else { theme::text_dim() };
-                    ui.label(RichText::new(t).size(12.0).color(color));
+                    ui.label(RichText::new(t).size(theme::fs(12.0)).color(color));
                     if self.is_loading() {
-                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.add(egui::Spinner::new().size(theme::fs(12.0)));
                     }
                     if self.sizes_pending() > 0 {
-                        ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(RichText::new("считаю размер папок…").size(12.0).color(theme::accent()));
+                        ui.add(egui::Spinner::new().size(theme::fs(12.0)));
+                        ui.label(
+                            RichText::new("считаю размер папок…")
+                                .size(theme::fs(12.0))
+                                .color(theme::accent()),
+                        );
                     }
                     if !self.filter.is_empty() && !self.filter_open {
                         ui.label(
                             RichText::new(format!("· фильтр «{}»", self.filter))
-                                .size(12.0)
+                                .size(theme::fs(12.0))
                                 .color(theme::accent()),
                         );
                     }
@@ -1034,7 +1050,7 @@ impl Panel {
                             ui.painter().rect_filled(filled, 2.0, fill);
                             ui.label(
                                 RichText::new(format!("Свободно {} из {}", format_size(free), format_size(total)))
-                                    .size(12.0)
+                                    .size(theme::fs(12.0))
                                     .color(theme::text_dim()),
                             );
                         }
@@ -1184,7 +1200,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
     } else {
         theme::text()
     };
-    let font = FontId::proportional(13.5);
+    let font = FontId::proportional(theme::fs(13.5));
     let y = rect.center().y;
 
     // Иконка.
@@ -1194,7 +1210,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
             icon_pos,
             Align2::CENTER_CENTER,
             egui_phosphor::regular::ARROW_BEND_LEFT_UP,
-            FontId::new(16.0, theme::icons()),
+            FontId::new(theme::fs(16.0), theme::icons()),
             theme::text_dim(),
         );
     } else if e.is_dir {
@@ -1207,7 +1223,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
             icon_pos,
             Align2::CENTER_CENTER,
             egui_phosphor::fill::FOLDER,
-            FontId::new(17.0, theme::fill_family()),
+            FontId::new(theme::fs(17.0), theme::fill_family()),
             c,
         );
     } else {
@@ -1217,7 +1233,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
             icon_pos,
             Align2::CENTER_CENTER,
             icon,
-            FontId::new(16.0, theme::icons()),
+            FontId::new(theme::fs(16.0), theme::icons()),
             c,
         );
     }
@@ -1248,7 +1264,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
     } else {
         theme::text_dim()
     };
-    let small = FontId::proportional(12.5);
+    let small = FontId::proportional(theme::fs(12.5));
     if !e.is_dir && !e.ext.is_empty() && cols.ext.width() >= 1.0 {
         let g = truncated(ui, &e.ext, small.clone(), dim, cols.ext.width() - 14.0);
         painter.galley(egui::pos2(cols.ext.left() + 10.0, y - g.size().y / 2.0), g, dim);
@@ -1365,7 +1381,7 @@ mod tests {
 
     /// Середина строки `row` списка в панели `k` (шапка пути 40 + заголовок 24).
     fn row_pos(k: usize, row: usize) -> Pos2 {
-        egui::pos2(k as f32 * W / 2.0 + 150.0, 64.0 + ROW_H * (row as f32 + 0.5))
+        egui::pos2(k as f32 * W / 2.0 + 150.0, 64.0 + theme::row_h() * (row as f32 + 0.5))
     }
 
     #[test]

@@ -3138,6 +3138,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "strela-core",
  "tempfile",
  "trash",

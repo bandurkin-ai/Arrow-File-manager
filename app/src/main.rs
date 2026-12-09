@@ -54,6 +54,10 @@ fn parse_args() -> app::Options {
         conflict: false,
         delete_dialog: false,
         copy_dialog: false,
+        appearance: false,
+        scale: None,
+        font: None,
+        density: None,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -71,6 +75,10 @@ fn parse_args() -> app::Options {
             "--conflict" => opts.conflict = true,
             "--delete-dialog" => opts.delete_dialog = true,
             "--copy-dialog" => opts.copy_dialog = true,
+            "--appearance" => opts.appearance = true,
+            "--scale" => opts.scale = args.next().and_then(|v| v.parse().ok()),
+            "--font" => opts.font = args.next().and_then(|v| v.parse().ok()),
+            "--density" => opts.density = args.next(),
             "--select" => opts.select = args.next(),
             _ => positional.push(PathBuf::from(a)),
         }

@@ -95,11 +95,15 @@ impl RoboDialog {
     pub fn ui(&mut self, ui: &mut Ui, fresh: bool) -> Outcome {
         let mut outcome = Outcome::Stay;
         ui.horizontal(|ui| {
-            ui.label(theme::icon(ic::ROCKET_LAUNCH).size(20.0).color(theme::accent()));
+            ui.label(
+                theme::icon(ic::ROCKET_LAUNCH)
+                    .size(theme::fs(20.0))
+                    .color(theme::accent()),
+            );
             ui.label(
                 RichText::new("Копирование через Robocopy")
                     .family(theme::semibold())
-                    .size(17.0)
+                    .size(theme::fs(17.0))
                     .color(theme::text()),
             );
         });
@@ -251,8 +255,13 @@ impl RoboDialog {
                     .max_height(58.0)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(&command).monospace().size(12.0).color(theme::text()))
-                                .wrap(),
+                            egui::Label::new(
+                                RichText::new(&command)
+                                    .monospace()
+                                    .size(theme::fs(12.0))
+                                    .color(theme::text()),
+                            )
+                            .wrap(),
                         );
                     });
             });
@@ -288,14 +297,18 @@ impl RoboDialog {
                 let all: Vec<String> = calls.iter().map(|c| robocopy::display(c)).collect();
                 ui.ctx().copy_text(all.join("\r\n"));
             }
-            ui.label(RichText::new("Esc — отмена").size(11.5).color(theme::text_faint()));
+            ui.label(
+                RichText::new("Esc — отмена")
+                    .size(theme::fs(11.5))
+                    .color(theme::text_faint()),
+            );
         });
         outcome
     }
 }
 
 fn dim(text: &str) -> RichText {
-    RichText::new(text).size(12.5).color(theme::text_dim())
+    RichText::new(text).size(theme::fs(12.5)).color(theme::text_dim())
 }
 
 /// Длинное имя — с многоточием в конце.
@@ -324,7 +337,7 @@ fn switch_row(ui: &mut Ui, opts: &mut RoboOptions, s: &Switch) {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_min_width(124.0);
-                let label = RichText::new(s.key).monospace().size(12.5).color(key_color);
+                let label = RichText::new(s.key).monospace().size(theme::fs(12.5)).color(key_color);
                 if ui.checkbox(&mut on, label).changed() {
                     opts.set(s, on);
                 }
@@ -356,7 +369,7 @@ fn switch_row(ui: &mut Ui, opts: &mut RoboOptions, s: &Switch) {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for ch in all.chars() {
                     let has = v.contains(ch);
-                    let label = RichText::new(ch.to_string()).monospace().size(12.5);
+                    let label = RichText::new(ch.to_string()).monospace().size(theme::fs(12.5));
                     if ui
                         .selectable_label(has, label)
                         .on_hover_text(robocopy::letter_title(s.key, ch))
@@ -412,7 +425,7 @@ fn switch_row(ui: &mut Ui, opts: &mut RoboOptions, s: &Switch) {
         } else {
             theme::text_dim()
         };
-        ui.add(egui::Label::new(RichText::new(s.title).size(12.5).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(s.title).size(theme::fs(12.5)).color(color)).wrap());
     });
 }
 
@@ -420,12 +433,16 @@ fn switch_row(ui: &mut Ui, opts: &mut RoboOptions, s: &Switch) {
 pub fn log_ui(ui: &mut Ui, job: &Job) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.label(theme::icon(ic::LIST_BULLETS).size(20.0).color(theme::accent()));
+        ui.label(
+            theme::icon(ic::LIST_BULLETS)
+                .size(theme::fs(20.0))
+                .color(theme::accent()),
+        );
         ui.add(
             egui::Label::new(
                 RichText::new(&job.title)
                     .family(theme::semibold())
-                    .size(15.0)
+                    .size(theme::fs(15.0))
                     .color(theme::text()),
             )
             .truncate(),
@@ -441,7 +458,7 @@ pub fn log_ui(ui: &mut Ui, job: &Job) -> bool {
         ui.label(RichText::new(&p.note).color(color));
     }
     let n = job.log_len();
-    let row_h = ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(12.0)));
+    let row_h = ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(theme::fs(12.0))));
     let height = (ui.ctx().content_rect().height() - 260.0).clamp(160.0, 520.0);
     egui::Frame::new()
         .fill(theme::bg())
@@ -459,7 +476,7 @@ pub fn log_ui(ui: &mut Ui, job: &Job) -> bool {
                     for line in job.log_lines(range) {
                         let text = RichText::new(line.replace('\t', "    "))
                             .monospace()
-                            .size(12.0)
+                            .size(theme::fs(12.0))
                             .color(theme::text());
                         ui.add(egui::Label::new(text).extend());
                     }
@@ -480,7 +497,7 @@ pub fn log_ui(ui: &mut Ui, job: &Job) -> bool {
         }
         ui.label(
             RichText::new(format!("строк: {n}"))
-                .size(11.5)
+                .size(theme::fs(11.5))
                 .color(theme::text_faint()),
         );
     });
