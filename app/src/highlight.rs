@@ -750,7 +750,9 @@ fn generic_line(lang: Lang, line: &str, st: &mut State, out: &mut Out) {
     }
     if lang == Lang::Bat && st.block == 0 {
         let t = &line[lead..];
-        if t.len() >= 3 && t[..3].eq_ignore_ascii_case("rem") && (t.len() == 3 || t[3..].starts_with([' ', '\t'])) {
+        if t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("rem"))
+            && (t.len() == 3 || t.get(3..).is_some_and(|r| r.starts_with([' ', '\t'])))
+        {
             out.push(0, n, TokenKind::Comment);
             return;
         }
@@ -967,6 +969,13 @@ pub fn build_job(lang: Lang, text: &str, font: FontId, wrap_width: f32, overlay:
     let mut st = State::default();
     let mut mi = 0;
     let mut base = 0;
+    // Совпадения могли быть найдены в прежнем тексте (набор букв в этом же кадре): лишние отбрасываем.
+    let ms: Vec<std::ops::Range<usize>> = overlay
+        .matches
+        .iter()
+        .filter(|m| m.end <= text.len() && text.is_char_boundary(m.start) && text.is_char_boundary(m.end))
+        .cloned()
+        .collect();
     let lines: Vec<&str> = text.split('\n').collect();
     for (n, line) in lines.iter().enumerate() {
         let mut toks = tokenize_line(lang, line, &mut st);
@@ -976,10 +985,10 @@ pub fn build_job(lang: Lang, text: &str, font: FontId, wrap_width: f32, overlay:
         for (r, kind) in toks {
             let (mut pos, end) = (base + r.start, base + r.end);
             while pos < end {
-                while mi < overlay.matches.len() && overlay.matches[mi].end <= pos {
+                while mi < ms.len() && ms[mi].end <= pos {
                     mi += 1;
                 }
-                let m = overlay.matches.get(mi);
+                let m = ms.get(mi);
                 let (seg_end, hit) = match m {
                     Some(m) if m.start <= pos => (end.min(m.end), true),
                     Some(m) if m.start < end => (m.start, false),
@@ -1202,5 +1211,31 @@ mod tests {
             .sections
             .iter()
             .all(|s| text.is_char_boundary(usize::from(s.byte_range.start))));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn stale_matches_do_not_panic() {
+        // Совпадение посчитано по старому тексту и попадает внутрь «ё».
+        let text = "aёёё кот";
+        let m = vec![1..2, 3..9, 50..60];
+        let ov = Overlay {
+            matches: &m,
+            current: None,
+        };
+        let job = build_job(Lang::Plain, text, egui::FontId::monospace(12.0), f32::INFINITY, &ov);
+        assert_eq!(job.text, text);
+    }
+
+    #[test]
+    fn bat_line_starting_with_cyrillic_does_not_panic() {
+        for l in ["ёж", "r>ж", "reж", "rem", "rem x", "Rem\tx"] {
+            let mut st = State::default();
+            let _ = tokenize_line(Lang::Bat, l, &mut st);
+        }
     }
 }

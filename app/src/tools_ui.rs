@@ -277,6 +277,11 @@ pub struct ToolsDialog {
     /// Действие, чей ход идёт на экране.
     running: Option<String>,
     confirmed: bool,
+    /// Для какого действия поставлена галочка: смена поля сбрасывает согласие.
+    confirm_desc: String,
+    /// Сколько строк хода уже взято из `Sink` и сколько отброшено сверху.
+    seen: usize,
+    dropped: usize,
     error: String,
 }
 
@@ -318,6 +323,9 @@ impl ToolsDialog {
             log: Vec::new(),
             running: None,
             confirmed: false,
+            confirm_desc: String::new(),
+            seen: 0,
+            dropped: 0,
             error: String::new(),
         };
         d.pick(Tool::Robocopy);
@@ -331,6 +339,8 @@ impl ToolsDialog {
         }
         self.tool = tool;
         self.confirmed = false;
+        self.seen = 0;
+        self.dropped = 0;
         self.error.clear();
         self.log.clear();
         self.running = None;
@@ -666,6 +676,8 @@ impl ToolsDialog {
             Ok(a) => {
                 self.error.clear();
                 self.log.clear();
+                self.seen = 0;
+                self.dropped = 0;
                 self.running = Some(a.describe());
                 self.sink = Some(tools::start(a));
                 self.confirmed = false;
@@ -675,8 +687,15 @@ impl ToolsDialog {
 
     fn poll(&mut self) {
         if let Some(s) = &self.sink {
-            let n = self.log.len();
-            self.log.extend(s.lines_from(n));
+            let new = s.lines_from(self.seen);
+            self.seen += new.len();
+            self.log.extend(new);
+            // Журнал большой работы не должен подвесить окно: показываем хвост.
+            if self.log.len() > 3000 {
+                let cut = self.log.len() - 2000;
+                self.log.drain(..cut);
+                self.dropped += cut;
+            }
         }
     }
 
@@ -778,6 +797,11 @@ impl ToolsDialog {
         }
         let action = self.action(false).ok();
         let danger = action.as_ref().map(Action::danger).unwrap_or(Danger::Safe);
+        let desc = action.as_ref().map(Action::describe).unwrap_or_default();
+        if self.confirm_desc != desc {
+            self.confirm_desc = desc;
+            self.confirmed = false;
+        }
         if let Some(a) = &action {
             if a.needs_admin() {
                 ui.label(
@@ -1065,6 +1089,12 @@ impl ToolsDialog {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if self.dropped > 0 {
+                            ui.label(
+                                RichText::new(format!("… ещё {} строк выше скрыто", self.dropped))
+                                    .color(theme::text_faint()),
+                            );
+                        }
                         if self.log.is_empty() {
                             ui.label(RichText::new("Здесь будет ход работы").color(theme::text_faint()));
                         }

@@ -273,10 +273,11 @@ pub struct Filter {
 impl Filter {
     /// Задано ли хоть одно условие (иначе «удалить всё» — опасная ошибка).
     pub fn is_restrictive(&self) -> bool {
-        !self.mask.trim().is_empty()
-            || self.older_days.is_some()
+        // «*», «*.*» и нули не ограничивают ничего: это «удалить всё».
+        self.masks().iter().any(|m| !matches!(m.as_str(), "*" | "*.*"))
+            || self.older_days.is_some_and(|d| d > 0)
             || self.newer_days.is_some()
-            || self.min_size.is_some()
+            || self.min_size.is_some_and(|s| s > 0)
             || self.max_size.is_some()
     }
 

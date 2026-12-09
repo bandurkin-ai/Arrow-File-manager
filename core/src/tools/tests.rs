@@ -368,3 +368,39 @@ fn start_runs_in_background_and_finishes() {
     assert!(s.is_done());
     assert!(s.text().contains("900150983cd24fb0d6963f7d28e17f72"), "{}", s.text());
 }
+
+#[test]
+fn restrictive_filter_ignores_fake_conditions() {
+    let f = |mask: &str| Filter {
+        mask: mask.into(),
+        recurse: true,
+        ..Default::default()
+    };
+    for m in ["", " ", ";", ", ;", "*", "*.*", " * ; *.* "] {
+        assert!(!f(m).is_restrictive(), "{m:?}");
+    }
+    assert!(f("*.tmp").is_restrictive());
+    assert!(!Filter {
+        older_days: Some(0),
+        ..Default::default()
+    }
+    .is_restrictive());
+    assert!(!Filter {
+        min_size: Some(0),
+        ..Default::default()
+    }
+    .is_restrictive());
+    assert!(Filter {
+        older_days: Some(30),
+        ..Default::default()
+    }
+    .is_restrictive());
+}
+
+#[test]
+fn cmd_metacharacters_are_rejected() {
+    for p in ["a&calc", "a|b", "100%", "x^y", "a(b)", "q\"q"] {
+        assert!(super::win::cmd_unsafe(Path::new(p)), "{p}");
+    }
+    assert!(!super::win::cmd_unsafe(Path::new("C:\\Папка 1\\ссылка")));
+}

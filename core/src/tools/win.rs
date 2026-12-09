@@ -80,6 +80,7 @@ pub(crate) fn takeown_args(path: &Path) -> [Vec<String>; 2] {
             "/setowner".into(),
             ADMINS.into(),
             "/T".into(),
+            "/L".into(),
             "/C".into(),
             "/Q".into(),
         ],
@@ -88,6 +89,7 @@ pub(crate) fn takeown_args(path: &Path) -> [Vec<String>; 2] {
             "/grant".into(),
             format!("{ADMINS}:F"),
             "/T".into(),
+            "/L".into(),
             "/C".into(),
             "/Q".into(),
         ],
@@ -99,6 +101,7 @@ pub(crate) fn reset_acl_args(path: &Path) -> Vec<String> {
         path.display().to_string(),
         "/reset".into(),
         "/T".into(),
+        "/L".into(),
         "/C".into(),
         "/Q".into(),
     ]
@@ -155,6 +158,13 @@ pub(crate) fn sparse_args(path: &Path, on: bool) -> Vec<String> {
         path.display().to_string(),
         if on { "1".into() } else { "0".into() },
     ]
+}
+
+/// cmd разбирает строку сам: эти знаки превратили бы имя папки в команду.
+pub(crate) fn cmd_unsafe(p: &Path) -> bool {
+    p.display()
+        .to_string()
+        .contains(['&', '|', '<', '>', '^', '%', '"', '(', ')', '!', '\n', '\r'])
 }
 
 pub(crate) fn mklink_junction_args(link: &Path, target: &Path) -> Vec<String> {
@@ -216,6 +226,19 @@ pub fn extended_path(p: &Path) -> PathBuf {
     }
 }
 
+/// Папка по атрибутам (junction и ссылки на папки Rust не всегда считает папками).
+fn is_dir_attr(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        md.file_attributes() & 0x10 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        md.is_dir()
+    }
+}
+
 fn is_reparse(md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -261,14 +284,15 @@ pub fn remove_tree_force(p: &Path, cancel: &dyn Fn() -> bool, depth: usize) -> i
     }
     if is_reparse(&md) || !md.is_dir() {
         // Ссылка на папку на Windows снимается как папка, на других системах — как файл.
-        let r = if md.is_dir() {
+        let as_dir = is_dir_attr(&md);
+        let r = if as_dir {
             fs::remove_dir(&ep)
         } else {
             fs::remove_file(&ep)
         };
         if r.is_err() {
             clear_readonly(&ep);
-            if md.is_dir() {
+            if as_dir {
                 fs::remove_dir(&ep)?
             } else {
                 fs::remove_file(&ep)?
@@ -293,6 +317,24 @@ pub fn remove_tree_force(p: &Path, cancel: &dyn Fn() -> bool, depth: usize) -> i
     Ok(n + 1)
 }
 
+/// Отказ для корня диска, `.`/`..` и относительных путей.
+fn guard_path(p: &Path) -> io::Result<()> {
+    use std::path::Component;
+    let bad = |m: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, m.to_string()));
+    if !p.is_absolute() {
+        return bad("Нужен полный путь");
+    }
+    if p.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return bad("В пути не должно быть «.» и «..»");
+    }
+    if p.parent().is_none() {
+        return bad("Корень диска так удалять нельзя");
+    }
+    Ok(())
+}
+
 fn force_delete(paths: &[PathBuf], take_ownership: bool, sink: &Sink) -> io::Result<()> {
     let cancel = || sink.cancelled();
     let (mut ok, mut failed) = (0u64, 0usize);
@@ -301,9 +343,17 @@ fn force_delete(paths: &[PathBuf], take_ownership: bool, sink: &Sink) -> io::Res
             sink.line("Отменено");
             break;
         }
+        if let Err(e) = guard_path(p) {
+            failed += 1;
+            sink.line(format!("{}: {e}", p.display()));
+            continue;
+        }
         let mut res = remove_tree_force(p, &cancel, 0);
+        let is_link = fs::symlink_metadata(extended_path(p))
+            .map(|m| is_reparse(&m))
+            .unwrap_or(false);
         if let Err(e) = &res {
-            if e.kind() == io::ErrorKind::PermissionDenied && take_ownership {
+            if e.kind() == io::ErrorKind::PermissionDenied && take_ownership && !is_link {
                 sink.line(format!("{}: нет доступа, забираю права владельца…", p.display()));
                 for args in takeown_args(&extended_path(p)) {
                     let _ = exec(sink, "icacls", &args);
@@ -338,16 +388,15 @@ fn fast_delete(path: &Path, sink: &Sink) -> io::Result<()> {
             "Нужна обычная папка (не ссылка)",
         ));
     }
-    if path.parent().is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Корень диска так удалять нельзя",
-        ));
-    }
+    guard_path(path)?;
     #[cfg(windows)]
     {
-        let empty = std::env::temp_dir().join(format!("strela-empty-{}", std::process::id()));
-        fs::create_dir_all(&empty)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let empty = std::env::temp_dir().join(format!("strela-empty-{}-{stamp}", std::process::id()));
+        fs::create_dir(&empty)?;
         let code = exec(sink, "robocopy", &fast_delete_args(&empty, path));
         let _ = fs::remove_dir(&empty);
         let code = code?;
@@ -433,6 +482,12 @@ fn create_link(kind: LinkKind, link: &Path, target: &Path, sink: &Sink) -> io::R
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "Соединение делается только на папку",
+                    ));
+                }
+                if cmd_unsafe(link) || cmd_unsafe(target) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "В путях для соединения папок не должно быть знаков & | < > ^ % \" ( ) !",
                     ));
                 }
                 let code = exec(sink, "cmd", &mklink_junction_args(link, target))?;

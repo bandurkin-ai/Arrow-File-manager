@@ -65,6 +65,8 @@ struct Tab {
     mixed_eol: bool,
     /// Кодировку или окончания меняли — файл нужно записать заново, даже если текст прежний.
     meta_dirty: bool,
+    /// Файл прочитан с потерями (символы-замены): поверх оригинала не пишем.
+    lossy: bool,
     dirty: bool,
     mtime: Option<SystemTime>,
     lang: Lang,
@@ -349,6 +351,7 @@ impl Editor {
             eol: file.eol,
             mixed_eol: file.mixed_eol,
             meta_dirty: file.mixed_eol,
+            lossy: file.lossy,
             dirty: false,
             rev: 0,
             matches: Vec::new(),
@@ -384,6 +387,13 @@ impl Editor {
     /// Сохраняет вкладку. Если файл изменили снаружи и `force` нет — просит подтверждения.
     fn save_tab(&mut self, idx: usize, force: bool) -> Saved {
         let path = self.tabs[idx].path.clone();
+        if self.tabs[idx].lossy {
+            self.toast(
+                "Файл прочитан с потерями (не та кодировка): поверх оригинала не сохраняем. Выберите кодировку или «Сохранить как…»",
+                true,
+            );
+            return Saved::Failed;
+        }
         if !force {
             let known = self.tabs[idx].mtime;
             if let (Some(known), Some(now)) = (known, mtime(&path)) {
@@ -414,6 +424,7 @@ impl Editor {
         match self.write(idx, &path) {
             Ok(()) => {
                 let t = &mut self.tabs[idx];
+                t.lossy = false;
                 t.lang = if t.text.len() > HL_LIMIT {
                     Lang::Plain
                 } else {
@@ -486,6 +497,7 @@ impl Editor {
                 t.eol = f.eol;
                 t.mixed_eol = f.mixed_eol;
                 t.meta_dirty = false;
+                t.lossy = f.lossy;
                 t.mtime = mtime(&path);
                 t.touched();
                 t.hl_ver += 1;
@@ -759,6 +771,10 @@ impl Editor {
         self.ensure_matches();
         self.toolbar(ui);
         self.tab_strip(ui);
+        if self.tabs.is_empty() {
+            return std::mem::take(&mut self.events);
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
         self.find_bar(ui, &ctx);
         self.goto_bar(ui, &ctx);
         self.status_bar(ui);
@@ -1163,6 +1179,9 @@ impl Editor {
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
         let (line, col) = self.tabs[self.active].line_col();
         let (chars, _) = self.tabs[self.active].stats();
         let t = &self.tabs[self.active];
@@ -1421,7 +1440,8 @@ impl Editor {
                     let mut ok = false;
                     let mut cancel = false;
                     dialog_buttons(ui, label, label == "Заменить", &mut ok, &mut cancel);
-                    ok |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    // Enter не перезаписывает чужой файл: для «Заменить» нужен щелчок по кнопке.
+                    ok |= label != "Заменить" && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if ok && check.is_ok() {
                         keep = false;
                         let a = self.active;
