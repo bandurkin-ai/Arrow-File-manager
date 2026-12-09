@@ -48,6 +48,10 @@ pub enum Cmd {
     NextTab,
     Theme,
     Robocopy,
+    Undo,
+    MassRename,
+    OpsSettings,
+    Journal,
 }
 
 pub struct CmdInfo {
@@ -89,6 +93,34 @@ pub const COMMANDS: &[CmdInfo] = &[
         "robocopy mirror sync зеркало синхронизация резервная копия backup"
     ),
     cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
+    cmd!(
+        MassRename,
+        "Массовое переименование",
+        TEXT_AA,
+        "Ctrl+M",
+        "multi rename batch маска счётчик exif регулярка переименовать много"
+    ),
+    cmd!(
+        Undo,
+        "Отменить последнее действие",
+        ARROW_COUNTER_CLOCKWISE,
+        "Ctrl+Z",
+        "undo отмена вернуть назад"
+    ),
+    cmd!(
+        OpsSettings,
+        "Настройки операций",
+        GEAR_SIX,
+        "Ctrl+,",
+        "settings options настройки скорость потоки очередь hdd ssd xxhash приоритет затирание"
+    ),
+    cmd!(
+        Journal,
+        "Журнал операций",
+        CLOCK_COUNTER_CLOCKWISE,
+        "Ctrl+J",
+        "log journal history журнал история итоги ошибки"
+    ),
     cmd!(
         MkDir,
         "Новая папка",
@@ -301,6 +333,10 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::NONE, Key::Delete, Cmd::Trash),
     (Modifiers::NONE, Key::F8, Cmd::Trash),
     (Modifiers::NONE, Key::F2, Cmd::Rename),
+    (Modifiers::COMMAND, Key::M, Cmd::MassRename),
+    (Modifiers::COMMAND, Key::Z, Cmd::Undo),
+    (Modifiers::COMMAND, Key::Comma, Cmd::OpsSettings),
+    (Modifiers::COMMAND, Key::J, Cmd::Journal),
     (Modifiers::COMMAND, Key::F3, Cmd::SortName),
     (Modifiers::COMMAND, Key::F4, Cmd::SortExt),
     (Modifiers::COMMAND, Key::F5, Cmd::SortTime),

@@ -2,6 +2,9 @@
 
 mod app;
 mod commands;
+#[cfg(windows)]
+mod notify;
+mod ops_ui;
 mod panel;
 mod preview;
 mod robo_ui;
@@ -45,6 +48,12 @@ fn parse_args() -> app::Options {
         select: None,
         measure: false,
         robocopy: false,
+        demo_queue: false,
+        mass_rename: false,
+        settings: false,
+        conflict: false,
+        delete_dialog: false,
+        copy_dialog: false,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -56,6 +65,12 @@ fn parse_args() -> app::Options {
             "--quick-view" => opts.quick_view = true,
             "--measure" => opts.measure = true,
             "--robocopy" => opts.robocopy = true,
+            "--demo-queue" => opts.demo_queue = true,
+            "--mass-rename" => opts.mass_rename = true,
+            "--settings" => opts.settings = true,
+            "--conflict" => opts.conflict = true,
+            "--delete-dialog" => opts.delete_dialog = true,
+            "--copy-dialog" => opts.copy_dialog = true,
             "--select" => opts.select = args.next(),
             _ => positional.push(PathBuf::from(a)),
         }

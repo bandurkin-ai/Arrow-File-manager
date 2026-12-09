@@ -92,6 +92,14 @@ jobs:
           Shot @('--light', '--measure') 'screenshot-light-sizes'
           Shot @('--quick-view', '--select', 'README.md') 'screenshot-quick-view'
           Shot @('--robocopy', '--select', 'Фото 2026') 'screenshot-robocopy'
+          Shot @('--demo-queue') 'screenshot-queue'
+          Shot @('--mass-rename') 'screenshot-mass-rename'
+          Shot @('--settings') 'screenshot-settings'
+          Shot @('--copy-dialog', '--select', 'notes.txt') 'screenshot-copy'
+          Shot @('--delete-dialog', '--select', 'strela') 'screenshot-delete'
+          # Конфликт: такой же файл уже лежит справа.
+          Copy-Item (Join-Path $p 'notes.txt') (Join-Path $l 'notes.txt') -Force
+          Shot @('--conflict', '--select', 'notes.txt') 'screenshot-conflict'
           # Картинка для просмотра — только что снятый скриншот.
           if (Test-Path screenshot-main.png) {
             Copy-Item screenshot-main.png (Join-Path $p 'photo_001.png') -Force
@@ -137,6 +145,11 @@ jobs:
             | Размер папки | **Пробел** на папке (все папки — **Alt+Shift+Enter**) |
             | Копировать / переместить | **F5** / **F6** или перетащить мышью (с **Shift** — переместить) |
             | Robocopy со всеми ключами | **Shift+F5**: флажки и поля для всех 96 ключей, готовые наборы, журнал |
+            | Очередь, пауза, лимит скорости | кнопки на полосе задания; «сразу, вне очереди» в окне копирования |
+            | Массовое переименование | **Ctrl+M**: маска, счётчик, регулярки, дата из EXIF, предпросмотр |
+            | Отмена | **Ctrl+Z**: переименование, перемещение, копирование, корзина |
+            | Журнал операций / настройки | **Ctrl+J** / **Ctrl+,** |
+            | Удалить навсегда | **Shift+Del**: в фоне в 8 потоков или с затиранием |
             | Быстрый просмотр | **Ctrl+Q** или **F3**: текст, картинки, папки |
             | Поиск файлов | **Alt+F7**, маски `*.jpg` |
             | Вкладки | **Ctrl+T**, **Ctrl+W**, **Ctrl+Tab**, средняя кнопка по папке |

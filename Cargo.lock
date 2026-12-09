@@ -3140,6 +3140,7 @@ dependencies = [
  "serde",
  "strela-core",
  "tempfile",
+ "trash",
  "windows",
  "winresource",
 ]
