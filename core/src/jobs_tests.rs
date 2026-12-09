@@ -708,3 +708,259 @@ fn resume_move_does_not_trust_size_and_date_alone() {
     let found: Vec<Vec<u8>> = paths.iter().filter_map(|p| fs::read(p).ok()).collect();
     assert!(found.iter().any(|d| d == b"AAAA-real"), "настоящий файл потерян");
 }
+
+// ---------- «злые» сценарии ----------
+
+/// Права доступа не действуют на root (так бывает в контейнерах): такие проверки пропускаем.
+#[cfg(unix)]
+fn permissions_enforced(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = dir.join("probe-dir");
+    fs::create_dir_all(&probe).unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o555)).unwrap();
+    let denied = fs::write(probe.join("x"), b"x").is_err();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    denied
+}
+
+#[test]
+fn very_long_paths_copy_move_and_delete() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let mut deep = a.clone();
+    for i in 0..12 {
+        deep = deep.join(format!("папка-с-длинным-именем-{i:02}-{}", "я".repeat(20)));
+    }
+    assert!(deep.to_string_lossy().chars().count() > 300);
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("файл.txt"), b"deep").unwrap();
+    let b = t.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Copy,
+        vec![a.clone()],
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    assert!(
+        m.jobs()[0].progress().errors.is_empty(),
+        "{:?}",
+        m.jobs()[0].progress().errors
+    );
+    let copied = b.join(deep.strip_prefix(t.path()).unwrap());
+    assert_eq!(fs::read(copied.join("файл.txt")).unwrap(), b"deep");
+    // Перемещение и удаление длинного дерева.
+    let c = t.path().join("c");
+    fs::create_dir_all(&c).unwrap();
+    m.start_spec(JobSpec::new(
+        JobKind::Move,
+        vec![b.join("a")],
+        Some(c.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    assert!(!b.join("a").exists());
+    m.start_spec(JobSpec::new(
+        JobKind::Delete,
+        vec![c.join("a")],
+        None,
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    assert!(!c.join("a").exists());
+    assert!(a.exists(), "исходное дерево цело");
+}
+
+#[test]
+fn odd_file_names_survive_a_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let names = [
+        "пробелы   и точки.",
+        "100% [готово] {x} #1 & 2.txt",
+        "日本語のファイル.txt",
+        "emoji 😀.bin",
+        "  лидирующий пробел",
+    ];
+    for (i, n) in names.iter().enumerate() {
+        if fs::write(a.join(n), vec![i as u8; 100 + i]).is_err() {
+            return; // файловая система не умеет такие имена
+        }
+    }
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Copy,
+        names.iter().map(|n| a.join(n)).collect(),
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    assert!(
+        m.jobs()[0].progress().errors.is_empty(),
+        "{:?}",
+        m.jobs()[0].progress().errors
+    );
+    for (i, n) in names.iter().enumerate() {
+        assert_eq!(fs::read(b.join(n)).unwrap(), vec![i as u8; 100 + i], "{n}");
+    }
+}
+
+#[test]
+fn destination_that_is_a_file_is_an_error_and_nothing_is_lost() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    fs::create_dir_all(&a).unwrap();
+    fs::write(a.join("f.txt"), b"data").unwrap();
+    let not_dir = t.path().join("файл-вместо-папки");
+    fs::write(&not_dir, b"keep").unwrap();
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let mut m = JobManager::new(|| {});
+        m.start_spec(JobSpec::new(
+            kind,
+            vec![a.join("f.txt")],
+            Some(not_dir.clone()),
+            opts(Conflict::Overwrite),
+        ));
+        wait(&m);
+        assert_eq!(fs::read(a.join("f.txt")).unwrap(), b"data", "{kind:?}: источник цел");
+        assert_eq!(fs::read(&not_dir).unwrap(), b"keep", "{kind:?}: чужой файл цел");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_file_and_read_only_destination_report_errors_and_keep_everything() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    if !permissions_enforced(t.path()) {
+        return;
+    }
+    let (a, b, ro) = (t.path().join("a"), t.path().join("b"), t.path().join("ro"));
+    for d in [&a, &b, &ro] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(a.join("good.txt"), b"good").unwrap();
+    fs::write(a.join("secret.txt"), b"secret").unwrap();
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Move,
+        vec![a.join("secret.txt"), a.join("good.txt")],
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    // Недоступный файл остаётся на месте, остальное перенесено.
+    assert!(a.join("secret.txt").exists());
+    assert!(!m.jobs()[0].progress().errors.is_empty());
+    assert_eq!(fs::read(b.join("good.txt")).unwrap(), b"good");
+    // Папка только для чтения: ошибка, источник цел.
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::write(a.join("more.txt"), b"more").unwrap();
+    m.start_spec(JobSpec::new(
+        JobKind::Move,
+        vec![a.join("more.txt")],
+        Some(ro.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    assert_eq!(fs::read(a.join("more.txt")).unwrap(), b"more");
+    assert!(!m.jobs().last().unwrap().progress().errors.is_empty());
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn source_vanishing_during_a_big_job_does_not_stop_the_rest() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    fs::create_dir_all(a.join("d")).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    for i in 0..30 {
+        fs::write(a.join(format!("d/{i}.bin")), vec![i as u8; 50_000]).unwrap();
+    }
+    let mut m = JobManager::new(|| {});
+    let mut o = opts(Conflict::Rename);
+    o.speed_limit = 2_000_000; // чтобы успеть вмешаться
+    m.start_spec(JobSpec::new(JobKind::Copy, vec![a.join("d")], Some(b.clone()), o));
+    std::thread::sleep(Duration::from_millis(150));
+    for i in (0..30).step_by(3) {
+        let _ = fs::remove_file(a.join(format!("d/{i}.bin")));
+    }
+    wait(&m);
+    let p = m.jobs()[0].progress();
+    assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
+    let copied = fs::read_dir(b.join("d")).unwrap().count();
+    assert!(copied >= 20, "скопировано {copied}");
+}
+
+#[test]
+fn random_bytes_never_break_the_robocopy_decoder() {
+    use crate::robocopy::Decoder;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for _ in 0..300 {
+        let len = (next() % 600) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| (next() >> 24) as u8).collect();
+        let mut d = Decoder::new();
+        let mut ev = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let n = 1 + (next() % 9) as usize;
+            let end = (i + n).min(bytes.len());
+            d.feed(&bytes[i..end], &mut ev);
+            i = end;
+        }
+        d.finish(&mut ev);
+    }
+}
+
+#[test]
+fn random_rename_rules_never_panic() {
+    use crate::rename::{plan, Case, Item, RenameRule};
+    let t = tempfile::tempdir().unwrap();
+    for n in ["a.txt", "Фото 1.JPG", "x", ".hidden", "a.b.c"] {
+        fs::write(t.path().join(n), b"1").unwrap();
+    }
+    let items: Vec<Item> = fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| Item::new(e.unwrap().path()))
+        .collect();
+    let alphabet: Vec<char> = "[]NCEDdnTt{}()\\$^.*+?|/:0123456789 абв-_#".chars().collect();
+    let mut x = 0x1234_5678_9ABC_DEF1u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let s = |len: u64, next: &mut dyn FnMut() -> u64| -> String {
+        (0..next() % len)
+            .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+            .collect()
+    };
+    for _ in 0..400 {
+        let rule = RenameRule {
+            mask: s(12, &mut next),
+            find: s(6, &mut next),
+            replace: s(6, &mut next),
+            regex: next() % 2 == 0,
+            ignore_case: next() % 2 == 0,
+            case: [Case::Keep, Case::Lower, Case::Upper][(next() % 3) as usize],
+            start: (next() % 2000) as i64 - 1000,
+            step: (next() % 20) as i64 - 10,
+            width: (next() % 8) as usize,
+        };
+        // Допустим любой исход, кроме паники.
+        let _ = plan(&items, &rule);
+    }
+}

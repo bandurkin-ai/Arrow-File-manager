@@ -315,8 +315,20 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
 }
 
+/// Сколько ждём ответа от пути, прежде чем счесть его недоступным.
+const PROBE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Папка ли это. Зависший сетевой путь не вешает окно: он просто «недоступен».
+pub(crate) fn dir_ok(p: &Path) -> bool {
+    strela_core::guard::is_dir(p, PROBE).unwrap_or(false)
+}
+
+fn path_exists(p: &Path) -> bool {
+    strela_core::guard::exists(p, PROBE).unwrap_or(false)
+}
+
 fn valid_dir(p: Option<PathBuf>) -> Option<PathBuf> {
-    p.filter(|p| p.is_dir())
+    p.filter(|p| dir_ok(p))
 }
 
 impl StrelaApp {
@@ -336,7 +348,7 @@ impl StrelaApp {
             .or_else(|| valid_dir(saved.right))
             .unwrap_or_else(|| {
                 let dl = home.join("Downloads");
-                if dl.is_dir() {
+                if dir_ok(&dl) {
                     dl
                 } else {
                     home.clone()
@@ -380,7 +392,15 @@ impl StrelaApp {
             let mut paths: Vec<PathBuf> = if from_args {
                 Vec::new()
             } else {
-                saved_tabs.into_iter().filter(|p| p.is_dir()).collect()
+                {
+                    let alive = strela_core::guard::dirs_exist(&saved_tabs, PROBE);
+                    saved_tabs
+                        .into_iter()
+                        .zip(alive)
+                        .filter(|(_, ok)| *ok)
+                        .map(|(p, _)| p)
+                        .collect()
+                }
             };
             let cur = paths.iter().position(|p| *p == current).unwrap_or_else(|| {
                 paths.push(current);
@@ -479,6 +499,19 @@ impl StrelaApp {
         };
         if !pending.is_empty() {
             app.open_dialog(Dialog::Resume(pending));
+        }
+        if app.screenshot.is_none() {
+            if let Some(report) = strela_core::journal::data_dir().and_then(|d| crate::crash::take_report(&d)) {
+                let ctx = cc.egui_ctx.clone();
+                app.toast(
+                    &ctx,
+                    format!(
+                        "Прошлый запуск завершился сбоем. Вкладки восстановлены. Отчёт: {}",
+                        report.display()
+                    ),
+                    true,
+                );
+            }
         }
         app
     }
@@ -950,7 +983,7 @@ impl StrelaApp {
             own.push(item(11, "Переместить в другую панель\tF6"));
             own.push(item(12, "Переименовать\tF2"));
             own.push(item(13, "Копировать путь\tCtrl+Shift+C"));
-            if targets.len() == 1 && targets[0].is_dir() {
+            if targets.len() == 1 && dir_ok(&targets[0]) {
                 let in_fav = self.favorites.contains(&targets[0]);
                 own.push(item(
                     14,
@@ -1308,7 +1341,7 @@ impl StrelaApp {
         let ctx = ui.ctx().clone();
         match act {
             Some(Act::Go(k, p)) => {
-                if p.is_dir() {
+                if dir_ok(&p) {
                     self.panels[k].navigate(&ctx, p, None);
                 } else {
                     self.toast(&ctx, format!("Папка недоступна: {}", p.display()), true);
@@ -1934,7 +1967,7 @@ impl StrelaApp {
         // Ввод пути.
         if !q.is_empty() {
             let p = PathBuf::from(q.trim_matches('"'));
-            if p.is_absolute() && p.is_dir() {
+            if p.is_absolute() && dir_ok(&p) {
                 items.push((
                     i64::MAX,
                     PItem::Go(p.clone()),
@@ -2221,7 +2254,7 @@ impl StrelaApp {
                         let d = PathBuf::from(dest.trim());
                         *conflicts = sources
                             .iter()
-                            .filter(|s| s.file_name().is_some_and(|n| d.join(n).exists()))
+                            .filter(|s| s.file_name().is_some_and(|n| path_exists(&d.join(n))))
                             .count();
                         *disks = disks_line(sources, &d, opts);
                     }
@@ -2678,8 +2711,8 @@ impl StrelaApp {
                 ..
             } => {
                 let d = PathBuf::from(dest.trim().trim_matches('"'));
-                if !d.is_dir() {
-                    self.toast(ctx, format!("Папка не найдена: {}", d.display()), true);
+                if !dir_ok(&d) {
+                    self.toast(ctx, format!("Папка не найдена или не отвечает: {}", d.display()), true);
                     return false;
                 }
                 // Выбор в окне (кроме «вне очереди») запоминается как настройка по умолчанию.
@@ -2732,7 +2765,7 @@ impl StrelaApp {
                     return true;
                 }
                 let case_only = target.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
-                if target.exists() && !case_only {
+                if path_exists(&target) && !case_only {
                     self.toast(ctx, format!("«{name}» уже существует"), true);
                     return false;
                 }
@@ -2903,6 +2936,11 @@ impl StrelaApp {
 }
 
 impl eframe::App for StrelaApp {
+    /// Вкладки и настройки сохраняются часто: при сбое теряются секунды, а не сеанс.
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for p in self.panels.all_mut() {
             p.poll();
@@ -3145,7 +3183,7 @@ fn kbd_label(ui: &mut Ui, text: &str) {
 /// «SSD → HDD · 1 поток» — чем будет копироваться.
 fn disks_line(sources: &[PathBuf], dest: &Path, opts: &CopyOptions) -> String {
     use strela_core::sys::{disk_kind, DiskKind};
-    if !dest.is_dir() {
+    if !dir_ok(dest) {
         return String::new();
     }
     let src = sources

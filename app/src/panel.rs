@@ -30,6 +30,9 @@ pub struct Panel {
     hist_pos: usize,
     pub error: Option<String>,
     loading: Option<Receiver<LoadResult>>,
+    /// Когда началась текущая загрузка и какая папка показана на экране сейчас.
+    loading_since: Option<std::time::Instant>,
+    loaded_path: PathBuf,
     pending_select: Option<String>,
     scroll_to_cursor: bool,
     typeahead: String,
@@ -98,6 +101,8 @@ impl Panel {
             hist_pos: 0,
             error: None,
             loading: None,
+            loading_since: None,
+            loaded_path: PathBuf::new(),
             pending_select: None,
             scroll_to_cursor: true,
             typeahead: String::new(),
@@ -135,6 +140,17 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
         let hidden = self.show_hidden;
+        // Том недавно не отвечал: не плодим зависшие потоки, отвечаем сразу.
+        if strela_core::guard::is_hung(&strela_core::guard::volume_key(&path)) {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Путь не отвечает. Повторите позже (F5 или Ctrl+R)",
+            );
+            let _ = tx.send((path, Err(err), (None, None)));
+            self.loading = Some(rx);
+            self.loading_since = Some(std::time::Instant::now());
+            return;
+        }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let r = list_dir(&path, hidden);
@@ -143,6 +159,26 @@ impl Panel {
             ctx.request_repaint();
         });
         self.loading = Some(rx);
+        self.loading_since = Some(std::time::Instant::now());
+    }
+
+    /// Загрузка идёт дольше трёх секунд — вероятно, сеть не отвечает.
+    pub fn load_is_slow(&self) -> bool {
+        self.loading.is_some() && self.loading_since.is_some_and(|t| t.elapsed().as_secs_f32() > 3.0)
+    }
+
+    /// Отменить долгую загрузку и вернуться к показанной папке; путь помечается не отвечающим.
+    pub fn cancel_load(&mut self) {
+        if self.loading.take().is_none() {
+            return;
+        }
+        self.loading_since = None;
+        strela_core::guard::report_hung(&strela_core::guard::volume_key(&self.path));
+        if !self.loaded_path.as_os_str().is_empty() {
+            self.path = self.loaded_path.clone();
+        }
+        self.pending_select = None;
+        self.error = Some("Загрузка отменена: путь не отвечает".into());
     }
 
     /// Забирает результаты фоновой работы: чтение каталога и размеры папок.
@@ -153,9 +189,11 @@ impl Panel {
             return;
         };
         self.loading = None;
+        self.loading_since = None;
         if path != self.path {
             return;
         }
+        self.loaded_path = path.clone();
         self.space = space;
         match result {
             Ok(mut list) => {
@@ -486,6 +524,7 @@ impl Panel {
     /// Навигационные клавиши. Вызывается только для активной панели без фокуса ввода.
     pub fn handle_keys(&mut self, ctx: &egui::Context, page: usize) -> Option<Cmd> {
         let mut cmd = None;
+        let mut cancel = false;
         let page = page.max(1) as isize;
         ctx.input_mut(|i| {
             let shift = i.modifiers.shift;
@@ -518,7 +557,9 @@ impl Panel {
                 cmd = Some(Cmd::MarkMeasure);
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                if !self.filter.is_empty() || self.filter_open {
+                if self.load_is_slow() {
+                    cancel = true;
+                } else if !self.filter.is_empty() || self.filter_open {
                     self.filter_open = false;
                     self.set_filter(String::new());
                 } else {
@@ -544,6 +585,9 @@ impl Panel {
                 self.jump_typeahead();
             }
         });
+        if cancel {
+            self.cancel_load();
+        }
         cmd
     }
 
@@ -662,7 +706,7 @@ impl Panel {
                             self.path_edit = None;
                             if entered && !t.is_empty() {
                                 let p = PathBuf::from(&t);
-                                if p.is_dir() {
+                                if crate::app::dir_ok(&p) {
                                     self.navigate(ui.ctx(), p, None);
                                 } else if p.is_file() {
                                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -1022,6 +1066,13 @@ impl Panel {
                     ui.label(RichText::new(t).size(theme::fs(12.0)).color(color));
                     if self.is_loading() {
                         ui.add(egui::Spinner::new().size(theme::fs(12.0)));
+                    }
+                    if self.load_is_slow() {
+                        ui.label(
+                            RichText::new("не отвечает… Esc — отмена")
+                                .size(theme::fs(12.0))
+                                .color(theme::mark()),
+                        );
                     }
                     if self.sizes_pending() > 0 {
                         ui.add(egui::Spinner::new().size(theme::fs(12.0)));

@@ -2,6 +2,7 @@
 
 mod app;
 mod commands;
+mod crash;
 #[cfg(windows)]
 mod notify;
 mod ops_ui;
@@ -126,6 +127,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let opts = parse_args();
+    if opts.screenshot.is_none() {
+        if let Some(dir) = strela_core::journal::data_dir() {
+            crash::install(dir);
+        }
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Стрела")

@@ -3,6 +3,7 @@
 
 pub mod dirsize;
 pub mod drives;
+pub mod guard;
 pub mod jobs;
 pub mod journal;
 pub mod listing;
