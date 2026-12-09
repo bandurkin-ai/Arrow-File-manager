@@ -897,9 +897,6 @@ pub struct Decoder {
     units: Vec<u16>,
     /// Сейчас идёт участок UTF-16.
     wide: bool,
-    /// С начала потока всё было в UTF-16 (или была метка BOM): тогда любые пары байтов — UTF-16,
-    /// включая иероглифы, у которых старший байт похож на букву.
-    pure: Option<bool>,
     line: String,
 }
 
@@ -918,18 +915,15 @@ impl Decoder {
                 // Последний байт может оказаться половиной знака UTF-16 — ждём следующую порцию.
                 break;
             };
-            if self.pure.is_none() {
-                if b == 0xFF && next == 0xFE {
-                    self.pure = Some(true);
-                    self.wide = true;
-                    i += 2;
-                    continue;
-                }
-                self.pure = Some(b != 0 && next == 0);
+            if b == 0xFF && next == 0xFE {
+                // Метка BOM.
+                i += 2;
+                continue;
             }
-            let pure = self.pure == Some(true);
+            // Иероглифы (старший байт как у буквы ASCII) от текста OEM не отличить: поддерживаем
+            // латиницу, кириллицу и суррогатные пары (эмодзи и прочее).
             let is_unit = if self.wide {
-                pure || matches!(next, 0x00 | 0x04 | 0xD8..=0xDF) && !(b == 0 && next == 0)
+                matches!(next, 0x00 | 0x04 | 0xD8..=0xDF) && !(b == 0 && next == 0)
             } else {
                 b != 0 && matches!(next, 0x00 | 0x04)
             };
@@ -943,7 +937,6 @@ impl Decoder {
             if self.wide {
                 self.flush_units(out, true);
                 self.wide = false;
-                self.pure = Some(false);
             }
             if b != 0 {
                 self.oem.push(b);
@@ -1366,6 +1359,42 @@ mod tests {
                 "порции по {chunk}"
             );
             assert!(ev.contains(&Event::Percent(100.0)));
+        }
+    }
+
+    #[test]
+    fn decoder_reads_real_robocopy_unicode_mt_output() {
+        // Настоящий вывод `robocopy ... /MT:8 /UNICODE` с Windows (CI), из-за которого журнал шёл
+        // иероглифами: начинается с "\r" в UTF-16, дальше OEM, параметры — снова UTF-16.
+        let bytes = include_bytes!("../testdata/robocopy-unicode-mt.bin");
+        for chunk in [1, 3, 4096] {
+            let mut d = Decoder::new();
+            let mut ev = Vec::new();
+            for part in bytes.chunks(chunk) {
+                d.feed(part, &mut ev);
+            }
+            d.finish(&mut ev);
+            let all: Vec<String> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Line(l) => Some(l.clone()),
+                    _ => None,
+                })
+                .collect();
+            let all = all.join("\n");
+            for want in [
+                "ROBOCOPY",
+                "Robust File Copy for Windows",
+                "/UNICODE /S /E /DCOPY:DAT",
+                "New File",
+                "Total",
+            ] {
+                assert!(all.contains(want), "нет «{want}»:\n{all}");
+            }
+            assert!(
+                !all.chars().any(|c| ('\u{2C00}'..='\u{D7FF}').contains(&c)),
+                "иероглифы:\n{all}"
+            );
         }
     }
 
