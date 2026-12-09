@@ -103,41 +103,65 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// Нижний регистр одного знака. Кириллица — без обращения к таблицам Юникода: русские имена
+/// сравниваются миллионы раз.
+fn lower(c: char) -> char {
+    match c {
+        '\u{0430}'..='\u{045F}' => c,
+        '\u{0410}'..='\u{042F}' => char::from_u32(c as u32 + 0x20).unwrap_or(c),
+        '\u{0400}'..='\u{040F}' => char::from_u32(c as u32 + 0x50).unwrap_or(c),
+        _ if c.is_ascii() => c.to_ascii_lowercase(),
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
 /// Естественное сравнение строк без учёта регистра: «file2» < «file10».
+/// Без выделений памяти: на папке в сто тысяч файлов сравнений миллионы.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
+        match (ab.get(i), bb.get(j)) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(&c) = ai.peek().filter(|c| c.is_ascii_digit()) {
-                    na.push(c);
-                    ai.next();
-                }
-                let mut nb = String::new();
-                while let Some(&c) = bi.peek().filter(|c| c.is_ascii_digit()) {
-                    nb.push(c);
-                    bi.next();
-                }
-                let ta = na.trim_start_matches('0');
-                let tb = nb.trim_start_matches('0');
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            (Some(&x), Some(&y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let ei = ab[i..]
+                    .iter()
+                    .position(|c| !c.is_ascii_digit())
+                    .map_or(ab.len(), |k| i + k);
+                let ej = bb[j..]
+                    .iter()
+                    .position(|c| !c.is_ascii_digit())
+                    .map_or(bb.len(), |k| j + k);
+                let (na, nb) = (&ab[i..ei], &bb[j..ej]);
+                let na = &na[na.iter().position(|&c| c != b'0').unwrap_or(na.len())..];
+                let nb = &nb[nb.iter().position(|&c| c != b'0').unwrap_or(nb.len())..];
+                let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                i = ei;
+                j = ej;
             }
-            (Some(ca), Some(cb)) => {
-                let la = ca.to_lowercase().next().unwrap_or(ca);
-                let lb = cb.to_lowercase().next().unwrap_or(cb);
+            (Some(&x), Some(&y)) if x.is_ascii() && y.is_ascii() => {
+                let (lx, ly) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+                if lx != ly {
+                    return lx.cmp(&ly);
+                }
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                // Хотя бы один знак не ASCII: сравниваем по символам Юникода.
+                let ca = a[i..].chars().next().unwrap_or('\0');
+                let cb = b[j..].chars().next().unwrap_or('\0');
+                let (la, lb) = (lower(ca), lower(cb));
                 if la != lb {
                     return la.cmp(&lb);
                 }
-                ai.next();
-                bi.next();
+                i += ca.len_utf8();
+                j += cb.len_utf8();
             }
         }
     }
@@ -173,5 +197,69 @@ mod tests {
         assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
         assert_eq!(natural_cmp("Abc", "abd"), Ordering::Less);
         assert_eq!(natural_cmp("Фото 9", "фото 10"), Ordering::Less);
+        assert_eq!(natural_cmp("a007", "a7"), Ordering::Equal);
+        assert_eq!(natural_cmp("a007b", "a7c"), Ordering::Less);
+        assert_eq!(natural_cmp("x", "x1"), Ordering::Less);
+        assert_eq!(natural_cmp("", ""), Ordering::Equal);
+        assert_eq!(natural_cmp("é1", "É01"), Ordering::Equal);
+        assert_eq!(natural_cmp("Ёж", "ёж"), Ordering::Equal);
+        assert_eq!(natural_cmp("ЯБЛОКО", "яблоко"), Ordering::Equal);
+        assert_eq!(natural_cmp("a1", "аб"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_order_is_a_total_order_on_random_names() {
+        // Сортировка паникует, если сравнение противоречит само себе.
+        let mut x = 0xDEAD_BEEFu64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let alphabet: Vec<char> = "aAbB0123456789 .-_яЯéÉ".chars().collect();
+        let mut names: Vec<String> = (0..2000)
+            .map(|_| {
+                (0..(next() % 9))
+                    .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                    .collect()
+            })
+            .collect();
+        names.sort_by(|a, b| natural_cmp(a, b));
+        for w in names.windows(2) {
+            assert_ne!(natural_cmp(&w[0], &w[1]), Ordering::Greater, "{:?} {:?}", w[0], w[1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// `cargo test --release -p strela-core -- --ignored --nocapture bench_listing`
+    #[test]
+    #[ignore]
+    fn bench_listing() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..100_000 {
+            std::fs::write(t.path().join(format!("файл {i:06} отчёт.txt")), b"").unwrap();
+        }
+        let s = Instant::now();
+        let mut v = list_dir(t.path(), false).unwrap();
+        let listed = s.elapsed();
+        eprintln!("list_dir 100k: {listed:?}");
+        // Запас в разы: на медленном раннере CI цель — поймать провал в десятки раз, а не дрожание.
+        assert!(listed < std::time::Duration::from_secs(5), "чтение каталога {listed:?}");
+        for key in [SortKey::Name, SortKey::Ext, SortKey::Size, SortKey::Modified] {
+            let s = Instant::now();
+            sort_entries(&mut v, key, false);
+            eprintln!("sort {key:?}: {:?}", s.elapsed());
+            assert!(
+                s.elapsed() < std::time::Duration::from_secs(2),
+                "сортировка {key:?} {:?}",
+                s.elapsed()
+            );
+        }
     }
 }

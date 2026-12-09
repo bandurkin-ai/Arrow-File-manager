@@ -32,6 +32,8 @@ pub struct Panel {
     loading: Option<Receiver<LoadResult>>,
     /// Когда началась текущая загрузка и какая папка показана на экране сейчас.
     loading_since: Option<std::time::Instant>,
+    /// Порядок, в котором фоновая загрузка уже отсортировала список.
+    load_sort: (SortKey, bool),
     loaded_path: PathBuf,
     pending_select: Option<String>,
     scroll_to_cursor: bool,
@@ -102,6 +104,7 @@ impl Panel {
             error: None,
             loading: None,
             loading_since: None,
+            load_sort: (SortKey::Name, false),
             loaded_path: PathBuf::new(),
             pending_select: None,
             scroll_to_cursor: true,
@@ -140,6 +143,8 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
         let hidden = self.show_hidden;
+        let (sort, desc) = (self.sort, self.desc);
+        self.load_sort = (sort, desc);
         // Том недавно не отвечал: не плодим зависшие потоки, отвечаем сразу.
         if strela_core::guard::is_hung(&strela_core::guard::volume_key(&path)) {
             let err = std::io::Error::new(
@@ -153,7 +158,11 @@ impl Panel {
         }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = list_dir(&path, hidden);
+            // Сортировка тоже в фоне: на ста тысячах файлов это десятки миллисекунд.
+            let r = list_dir(&path, hidden).map(|mut v| {
+                sort_entries(&mut v, sort, desc);
+                v
+            });
             let sp = drives::space(&path);
             let _ = tx.send((path, r, sp));
             ctx.request_repaint();
@@ -199,12 +208,17 @@ impl Panel {
             Ok(mut list) => {
                 self.error = None;
                 // Посчитанные размеры папок переживают перечитывание — и участвуют в сортировке.
+                let mut resize = false;
                 for e in list.iter_mut().filter(|e| e.is_dir) {
                     if let Some((s, _)) = self.sizes.get(&e.path) {
                         e.size = s.bytes;
+                        resize = true;
                     }
                 }
-                sort_entries(&mut list, self.sort, self.desc);
+                // Порядок могли сменить, пока список читался; или поменялись размеры папок.
+                if (resize && self.sort == SortKey::Size) || self.load_sort != (self.sort, self.desc) {
+                    sort_entries(&mut list, self.sort, self.desc);
+                }
                 if let Some(parent) = self.path.parent() {
                     list.insert(0, parent_entry(parent));
                 }
@@ -1510,5 +1524,49 @@ mod tests {
         let back = |a: &Vec<PanelAction>| a.iter().any(|a| matches!(a, PanelAction::Cmd(Cmd::Back)));
         assert!(back(&acts[1]) || back(&acts[3]), "правая панель получает «Назад»");
         assert!(!back(&acts[0]) && !back(&acts[2]), "левая панель не затронута");
+    }
+
+    /// Сто тысяч файлов: кадр не должен зависеть от размера папки (рисуются только видимые строки).
+    /// Для замера: `cargo test --release -p strela -- --ignored --nocapture huge_folder`.
+    #[test]
+    #[ignore]
+    fn huge_folder_frame_time_stays_small() {
+        use std::time::Instant;
+        let t = tempfile::tempdir().unwrap();
+        let big = t.path().join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..100_000 {
+            std::fs::write(big.join(format!("файл {i:06}.txt")), b"").unwrap();
+        }
+        let ctx = egui::Context::default();
+        theme::setup_fonts(&ctx);
+        theme::apply(&ctx);
+        let load = Instant::now();
+        let mut panels = [Panel::new(&ctx, big.clone(), false), Panel::new(&ctx, big, false)];
+        while panels.iter().any(|p| p.is_loading()) {
+            panels.iter_mut().for_each(Panel::poll);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!("загрузка двух панелей по 100k: {:?}", load.elapsed());
+        for _ in 0..3 {
+            frame(&ctx, &mut panels, vec![]);
+        }
+        let s = Instant::now();
+        for _ in 0..20 {
+            frame(
+                &ctx,
+                &mut panels,
+                vec![Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        let per = s.elapsed() / 20;
+        eprintln!("кадр с 100k файлов: {per:?}");
+        assert!(per < std::time::Duration::from_millis(40), "кадр {per:?}");
     }
 }
