@@ -913,19 +913,33 @@ impl Decoder {
             let b = data[i];
             let Some(&next) = data.get(i + 1) else {
                 // Последний байт может оказаться половиной знака UTF-16 — ждём следующую порцию.
+                // Но конец строки в OEM отдаём сразу, иначе журнал отстаёт на одну запись.
+                if !self.wide && matches!(b, b'\r' | b'\n') {
+                    self.oem.push(b);
+                    i += 1;
+                }
                 break;
             };
+            if !self.wide && b != 0 && matches!(next, 0xD8..=0xDB) && data.len() < i + 4 {
+                break; // ждём вторую половину суррогатной пары
+            }
             if b == 0xFF && next == 0xFE {
                 // Метка BOM.
                 i += 2;
                 continue;
             }
-            // Иероглифы (старший байт как у буквы ASCII) от текста OEM не отличить: поддерживаем
-            // латиницу, кириллицу и суррогатные пары (эмодзи и прочее).
             let is_unit = if self.wide {
-                matches!(next, 0x00 | 0x04 | 0xD8..=0xDF) && !(b == 0 && next == 0)
+                // Внутри участка UTF-16 принимаем любой знак (№, тире, польские буквы, NFD…),
+                // пока пара байтов не похожа на два знака ASCII — так Robocopy возвращается к OEM.
+                // Цена: часть иероглифов CJK неотличима от ASCII и читается как OEM.
+                let ascii = |x: u8| matches!(x, b'\t' | b'\n' | b'\r' | 0x20..=0x7E);
+                !(b == 0 && next == 0) && !(ascii(b) && ascii(next) && next != 0)
             } else {
-                b != 0 && matches!(next, 0x00 | 0x04)
+                // Начало участка UTF-16: латиница и кириллица (старший байт 00…05) или
+                // суррогатная пара (эмодзи). В тексте OEM таких сочетаний не бывает.
+                let surrogate =
+                    matches!(next, 0xD8..=0xDB) && data.get(i + 3).is_some_and(|h| matches!(h, 0xDC..=0xDF));
+                b != 0 && (next <= 0x05 || surrogate)
             };
             if is_unit {
                 self.flush_oem(out, true);
@@ -1001,11 +1015,19 @@ impl Decoder {
         if t.is_empty() {
             return;
         }
-        if let Some(num) = t.strip_suffix('%') {
-            if let Ok(p) = num.trim().replace(',', ".").parse::<f32>() {
+        // С /MT в одной строке бывает несколько процентов: «  6%  12%».
+        let pcts: Option<Vec<f32>> = t
+            .split_whitespace()
+            .map(|w| {
+                w.strip_suffix('%')
+                    .and_then(|n| n.replace(',', ".").parse::<f32>().ok())
+            })
+            .collect();
+        if let Some(pcts) = pcts {
+            for p in pcts {
                 out.push(Event::Percent(p.clamp(0.0, 100.0)));
-                return;
             }
+            return;
         }
         out.push(Event::Line(line.trim_end().to_string()));
     }
@@ -1396,6 +1418,58 @@ mod tests {
                 "иероглифы:\n{all}"
             );
         }
+    }
+
+    fn lines_of(bytes: &[u8], chunk: usize) -> (Vec<String>, Vec<f32>) {
+        let mut d = Decoder::new();
+        let mut ev = Vec::new();
+        for part in bytes.chunks(chunk) {
+            d.feed(part, &mut ev);
+        }
+        d.finish(&mut ev);
+        let mut lines = Vec::new();
+        let mut pcts = Vec::new();
+        for e in ev {
+            match e {
+                Event::Line(l) => lines.push(l),
+                Event::Percent(p) => pcts.push(p),
+                Event::Started(_) => {}
+            }
+        }
+        (lines, pcts)
+    }
+
+    #[test]
+    fn decoder_keeps_any_char_inside_utf16_run() {
+        // Ревью: №, тире, польские буквы, NFD и эмодзи в начале участка UTF-16 портились.
+        let mut bytes = b"  Dest : ".to_vec();
+        let name = "😀 №5 — zażółć й\u{306}.txt";
+        bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.extend(b"\r\n".iter().flat_map(|&b| [b, 0]));
+        bytes.extend_from_slice(b"------\r\n");
+        for chunk in [1, 2, 3, 4, 5, 4096] {
+            let (lines, _) = lines_of(&bytes, chunk);
+            assert_eq!(
+                lines,
+                [format!("  Dest : {name}"), "------".into()],
+                "порции по {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_reads_several_percents_and_does_not_lag() {
+        // С /MT в одной строке несколько процентов; строка отдаётся сразу, без ожидания.
+        let (lines, pcts) = lines_of(b"\tNew File\t 5\ta.zip\r  0%  \r  6%  12%  \r 95%  \r100%  \n", 4096);
+        assert_eq!(lines, ["\tNew File\t 5\ta.zip"]);
+        assert_eq!(pcts, [0.0, 6.0, 12.0, 95.0, 100.0]);
+        let mut d = Decoder::new();
+        let mut ev = Vec::new();
+        d.feed(b"\tNew File\t 5\ta.zip\r", &mut ev);
+        assert_eq!(ev, [Event::Line("\tNew File\t 5\ta.zip".into())]);
+        ev.clear();
+        d.feed(b" 50%  \r", &mut ev);
+        assert_eq!(ev, [Event::Percent(50.0)]);
     }
 
     #[test]
