@@ -9,13 +9,25 @@ use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText
 use strela_core::listing::sort_entries;
 use strela_core::{drives, format_size, format_time, list_dir, DirSize, Entry, SizeQueue, SortKey};
 
+use strela_core::remote::{self, Pool, RemoteItem};
+
 use crate::commands::Cmd;
 use crate::theme;
 
 type LoadResult = (PathBuf, std::io::Result<Vec<Entry>>, (Option<u64>, Option<u64>));
 
+/// Панель показывает папку на сервере (FTP/FTPS/SFTP), а не на диске.
+#[derive(Clone)]
+pub struct RemoteLoc {
+    pub pool: Pool,
+    pub rpath: String,
+    pub title: String,
+}
+
 pub struct Panel {
+    /// Папка на диске. Пока открыт сервер, тут остаётся последняя папка диска.
     pub path: PathBuf,
+    pub remote: Option<RemoteLoc>,
     entries: Vec<Entry>,
     /// Индексы `entries`, видимые после фильтра. Индекс 0 может быть «..».
     view: Vec<usize>,
@@ -90,6 +102,7 @@ impl Panel {
     pub fn new(ctx: &egui::Context, path: PathBuf, show_hidden: bool) -> Self {
         let mut p = Self {
             path: path.clone(),
+            remote: None,
             entries: Vec::new(),
             view: Vec::new(),
             cursor: 0,
@@ -141,10 +154,48 @@ impl Panel {
             self.pending_select = self.cursor_entry().map(|e| e.name.clone());
         }
         let (tx, rx) = mpsc::channel();
-        let path = self.path.clone();
+        let path = self.cur();
         let hidden = self.show_hidden;
         let (sort, desc) = (self.sort, self.desc);
         self.load_sort = (sort, desc);
+        if let Some(r) = &self.remote {
+            let (pool, rpath) = (r.pool.clone(), r.rpath.clone());
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut sess = pool.take();
+                let listed = sess.list(&rpath);
+                pool.give(sess);
+                let res = listed.map(|list| {
+                    let mut v: Vec<Entry> = list
+                        .into_iter()
+                        .filter(|e| hidden || !e.name.starts_with('.'))
+                        .map(|e| Entry {
+                            path: PathBuf::from(remote::join(&rpath, &e.name)),
+                            is_dir: e.is_dir,
+                            size: e.size,
+                            modified: e.modified,
+                            hidden: e.name.starts_with('.'),
+                            ext: if e.is_dir {
+                                String::new()
+                            } else {
+                                Path::new(&e.name)
+                                    .extension()
+                                    .map(|x| x.to_string_lossy().to_lowercase())
+                                    .unwrap_or_default()
+                            },
+                            name: e.name,
+                        })
+                        .collect();
+                    sort_entries(&mut v, sort, desc);
+                    v
+                });
+                let _ = tx.send((PathBuf::from(&rpath), res, (None, None)));
+                ctx.request_repaint();
+            });
+            self.loading = Some(rx);
+            self.loading_since = Some(std::time::Instant::now());
+            return;
+        }
         // Том недавно не отвечал: не плодим зависшие потоки, отвечаем сразу.
         if strela_core::guard::is_hung(&strela_core::guard::volume_key(&path)) {
             let err = std::io::Error::new(
@@ -182,6 +233,14 @@ impl Panel {
             return;
         }
         self.loading_since = None;
+        if let Some(r) = &mut self.remote {
+            if !self.loaded_path.as_os_str().is_empty() {
+                r.rpath = remote_str(&self.loaded_path);
+            }
+            self.pending_select = None;
+            self.error = Some("Загрузка отменена: сервер не отвечает".into());
+            return;
+        }
         strela_core::guard::report_hung(&strela_core::guard::volume_key(&self.path));
         if !self.loaded_path.as_os_str().is_empty() {
             self.path = self.loaded_path.clone();
@@ -199,7 +258,7 @@ impl Panel {
         };
         self.loading = None;
         self.loading_since = None;
-        if path != self.path {
+        if path != self.cur() {
             return;
         }
         self.loaded_path = path.clone();
@@ -219,8 +278,8 @@ impl Panel {
                 if (resize && self.sort == SortKey::Size) || self.load_sort != (self.sort, self.desc) {
                     sort_entries(&mut list, self.sort, self.desc);
                 }
-                if let Some(parent) = self.path.parent() {
-                    list.insert(0, parent_entry(parent));
+                if let Some(parent) = self.parent_of_cur() {
+                    list.insert(0, parent_entry(&parent));
                 }
                 self.entries = list;
                 let alive: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
@@ -228,7 +287,7 @@ impl Panel {
             }
             Err(e) => {
                 self.error = Some(e.to_string());
-                self.entries = self.path.parent().map(|p| vec![parent_entry(p)]).unwrap_or_default();
+                self.entries = self.parent_of_cur().map(|p| vec![parent_entry(&p)]).unwrap_or_default();
                 self.marked.clear();
             }
         }
@@ -277,7 +336,8 @@ impl Panel {
     }
 
     fn request_size(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.sizes.contains_key(&path) {
+        // Размер папки на сервере не считаем: это сотни запросов по сети.
+        if self.remote.is_some() || self.sizes.contains_key(&path) {
             return;
         }
         self.sizes.insert(path.clone(), (DirSize::default(), false));
@@ -411,7 +471,105 @@ impl Panel {
     // ---------- навигация ----------
 
     pub fn navigate(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>) {
+        if self.remote.is_some() {
+            // Выход из корня сервера (строка «..» с пустым путём) — назад на диск.
+            if path.as_os_str().is_empty() {
+                self.leave_remote(ctx);
+            } else {
+                self.navigate_remote(ctx, remote_str(&path), select);
+            }
+            return;
+        }
         self.go(ctx, path, select, true);
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Куда смотрит панель: путь на диске или на сервере.
+    pub fn cur(&self) -> PathBuf {
+        match &self.remote {
+            Some(r) => PathBuf::from(&r.rpath),
+            None => self.path.clone(),
+        }
+    }
+
+    /// Папка выше текущей; на сервере у корня «родитель» пустой — это выход с сервера.
+    fn parent_of_cur(&self) -> Option<PathBuf> {
+        match &self.remote {
+            Some(r) if r.rpath.trim_matches('/').is_empty() => Some(PathBuf::new()),
+            Some(r) => Some(PathBuf::from(remote::parent(&r.rpath))),
+            None => self.path.parent().map(Path::to_path_buf),
+        }
+    }
+
+    /// Открыть сервер в этой панели.
+    pub fn connect_remote(&mut self, ctx: &egui::Context, pool: Pool, start: String, title: String) {
+        self.remote = Some(RemoteLoc {
+            pool,
+            rpath: start,
+            title,
+        });
+        self.reset_view();
+        self.pending_select = None;
+        self.error = None;
+        self.reload(ctx);
+    }
+
+    /// Закрыть сервер и вернуться к папке на диске.
+    pub fn leave_remote(&mut self, ctx: &egui::Context) {
+        if self.remote.take().is_some() {
+            self.loading = None;
+            self.reset_view();
+            self.pending_select = None;
+            self.error = None;
+            self.reload(ctx);
+        }
+    }
+
+    pub fn navigate_remote(&mut self, ctx: &egui::Context, rpath: String, select: Option<String>) {
+        let Some(r) = &mut self.remote else { return };
+        if r.rpath != rpath {
+            r.rpath = rpath;
+            self.reset_view();
+        }
+        self.pending_select = select;
+        self.error = None;
+        self.reload(ctx);
+    }
+
+    fn reset_view(&mut self) {
+        self.sizes.clear();
+        self.size_queue = None;
+        self.marked.clear();
+        self.filter.clear();
+        self.filter_open = false;
+        self.cursor = 0;
+        self.entries.clear();
+        self.view.clear();
+    }
+
+    /// Выделенное (или под курсором) на сервере, со свойствами для передачи.
+    pub fn remote_items(&self) -> Vec<RemoteItem> {
+        let pick = |e: &Entry| RemoteItem {
+            path: remote_str(&e.path),
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.modified,
+        };
+        if !self.marked.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|e| self.marked.contains(&e.path))
+                .map(pick)
+                .collect();
+        }
+        self.cursor_entry()
+            .filter(|e| e.name != "..")
+            .map(|e| vec![pick(e)])
+            .unwrap_or_default()
     }
 
     fn go(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>, record: bool) {
@@ -437,6 +595,9 @@ impl Panel {
     }
 
     pub fn back(&mut self, ctx: &egui::Context) {
+        if self.remote.is_some() {
+            return self.up(ctx);
+        }
         if self.hist_pos > 0 {
             self.hist_pos -= 1;
             let p = self.history[self.hist_pos].clone();
@@ -445,6 +606,9 @@ impl Panel {
     }
 
     pub fn forward(&mut self, ctx: &egui::Context) {
+        if self.remote.is_some() {
+            return;
+        }
         if self.hist_pos + 1 < self.history.len() {
             self.hist_pos += 1;
             let p = self.history[self.hist_pos].clone();
@@ -453,6 +617,14 @@ impl Panel {
     }
 
     pub fn up(&mut self, ctx: &egui::Context) {
+        if let Some(r) = &self.remote {
+            if r.rpath.trim_matches('/').is_empty() {
+                return self.leave_remote(ctx);
+            }
+            let name = remote::file_name(&r.rpath).to_string();
+            let parent = remote::parent(&r.rpath);
+            return self.navigate_remote(ctx, parent, Some(name));
+        }
         if let Some(parent) = self.path.parent().map(Path::to_path_buf) {
             let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned());
             self.navigate(ctx, parent, name);
@@ -468,6 +640,8 @@ impl Panel {
             self.up(ctx);
         } else if e.is_dir {
             self.navigate(ctx, e.path, None);
+        } else if self.remote.is_some() {
+            return Err(format!("«{}» лежит на сервере: F5 — скачать в другую панель", e.name));
         } else {
             open::that_detached(&e.path).map_err(|err| format!("Не удалось открыть «{}»: {err}", e.name))?;
         }
@@ -531,7 +705,10 @@ impl Panel {
     }
 
     pub fn open_path_edit(&mut self) {
-        self.path_edit = Some(self.path.display().to_string());
+        self.path_edit = Some(match &self.remote {
+            Some(r) => r.rpath.clone(),
+            None => self.path.display().to_string(),
+        });
         self.focus_path = true;
     }
 
@@ -718,7 +895,9 @@ impl Panel {
                             let entered = ui.input(|i| i.key_pressed(Key::Enter));
                             let t = text.trim().trim_matches('"').to_string();
                             self.path_edit = None;
-                            if entered && !t.is_empty() {
+                            if entered && !t.is_empty() && self.remote.is_some() {
+                                self.navigate_remote(ui.ctx(), t.replace('\\', "/"), None);
+                            } else if entered && !t.is_empty() {
                                 let p = PathBuf::from(&t);
                                 if crate::app::dir_ok(&p) {
                                     self.navigate(ui.ctx(), p, None);
@@ -736,13 +915,14 @@ impl Panel {
                     }
 
                     // Хлебные крошки.
-                    let crumbs: Vec<PathBuf> = self.path.ancestors().map(Path::to_path_buf).collect();
+                    let crumbs: Vec<PathBuf> = self.cur().ancestors().map(Path::to_path_buf).collect();
+                    let server = self.remote.as_ref().map(|r| r.title.clone());
                     let avail = ui.available_width() - 58.0;
                     let mut shown: Vec<PathBuf> = Vec::new();
                     let mut width = 0.0;
                     let font = FontId::proportional(theme::fs(13.5));
                     for p in &crumbs {
-                        let label = crumb_label(p);
+                        let label = crumb_label(p, server.as_deref());
                         let w = ui.fonts_mut(|f| f.layout_no_wrap(label, font.clone(), Color32::WHITE).size().x) + 22.0;
                         if width + w > avail && !shown.is_empty() {
                             break;
@@ -757,8 +937,11 @@ impl Panel {
                     let n = shown.len();
                     for (k, p) in shown.into_iter().rev().enumerate() {
                         let last = k + 1 == n;
-                        let text =
-                            RichText::new(crumb_label(&p)).color(if last { theme::text() } else { theme::text_dim() });
+                        let text = RichText::new(crumb_label(&p, server.as_deref())).color(if last {
+                            theme::text()
+                        } else {
+                            theme::text_dim()
+                        });
                         let text = if last { text.family(theme::semibold()) } else { text };
                         let r = ui.add(egui::Button::new(text).frame(false));
                         if r.clicked() {
@@ -1155,7 +1338,22 @@ fn context_items(ui: &mut Ui, actions: &mut Vec<PanelAction>) {
     }
 }
 
-fn crumb_label(p: &Path) -> String {
+/// Путь на сервере как строка с «/» (в `PathBuf` на Windows могут оказаться «\\»).
+fn remote_str(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.is_empty() {
+        "/".into()
+    } else {
+        s
+    }
+}
+
+fn crumb_label(p: &Path, server: Option<&str>) -> String {
+    if let Some(title) = server {
+        if p.file_name().is_none() {
+            return format!("{} {title}", egui_phosphor::regular::CLOUD);
+        }
+    }
     match p.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
         None => {
@@ -1447,6 +1645,107 @@ mod tests {
     /// Середина строки `row` списка в панели `k` (шапка пути 40 + заголовок 24).
     fn row_pos(k: usize, row: usize) -> Pos2 {
         egui::pos2(k as f32 * W / 2.0 + 150.0, 64.0 + theme::row_h() * (row as f32 + 0.5))
+    }
+
+    fn settle(panels: &mut [Panel; 2]) {
+        for _ in 0..1000 {
+            panels.iter_mut().for_each(Panel::poll);
+            if panels.iter().all(|p| !p.is_loading()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("панель не загрузилась");
+    }
+
+    fn names(p: &Panel) -> Vec<String> {
+        p.view.iter().map(|&i| p.entries[i].name.clone()).collect()
+    }
+
+    /// Сервер открывается в панели как обычная папка: вход, выход, «..», выход на диск.
+    #[test]
+    fn remote_folder_behaves_like_a_folder() {
+        use strela_core::remote::testserver::{sftp_server, PASS};
+        let srv = sftp_server();
+        std::fs::create_dir_all(srv.root.path().join("docs/deep")).unwrap();
+        std::fs::write(srv.root.path().join("docs/a.txt"), b"hello").unwrap();
+        std::fs::write(srv.root.path().join("top.txt"), b"x").unwrap();
+        let (_t, ctx, mut panels) = setup();
+        let local = panels[0].path.clone();
+        let pool = Pool::new(srv.profile(), PASS.into());
+        panels[0].connect_remote(&ctx, pool, "/".into(), "Тест".into());
+        settle(&mut panels);
+        assert!(panels[0].is_remote());
+        assert_eq!(panels[0].error, None);
+        let n = names(&panels[0]);
+        assert_eq!(n, vec!["..", "docs", "top.txt"], "{n:?}");
+        frame(&ctx, &mut panels, vec![]);
+
+        // Войти в «docs».
+        panels[0].cursor = 1;
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert_eq!(panels[0].remote.as_ref().unwrap().rpath, "/docs");
+        assert_eq!(names(&panels[0]), vec!["..", "deep", "a.txt"]);
+        let items = panels[0].remote_items();
+        assert!(items.is_empty() || items[0].path.starts_with("/docs"), "{items:?}");
+
+        // Выбранный файл — это путь на сервере со слэшами.
+        panels[0].cursor = 2;
+        let items = panels[0].remote_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "/docs/a.txt");
+        assert_eq!(items[0].size, 5);
+        // Файл «открывается» подсказкой, а не системной программой.
+        assert!(panels[0].open_cursor(&ctx).is_err());
+
+        // Вверх — курсор встаёт на папку, из которой вышли.
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert_eq!(panels[0].remote.as_ref().unwrap().rpath, "/");
+        assert_eq!(panels[0].cursor_entry().unwrap().name, "docs");
+
+        // «..» в корне сервера возвращает на диск, в ту же папку.
+        panels[0].cursor = 0;
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert!(!panels[0].is_remote());
+        assert_eq!(panels[0].path, local);
+        assert!(names(&panels[0]).contains(&"sub".to_string()));
+        frame(&ctx, &mut panels, vec![]);
+    }
+
+    /// Сервер не отвечает: панель показывает ошибку, не виснет и умеет вернуться на диск.
+    #[test]
+    fn dead_remote_shows_error_and_can_leave() {
+        let (_t, ctx, mut panels) = setup();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let profile = strela_core::remote::Profile {
+            protocol: strela_core::remote::Protocol::Ftp,
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            timeout_secs: 3,
+            ..Default::default()
+        };
+        panels[0].connect_remote(&ctx, Pool::new(profile, "x".into()), "/".into(), "Мёртвый".into());
+        for _ in 0..4000 {
+            panels[0].poll();
+            if !panels[0].is_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(panels[0].error.is_some(), "должна быть ошибка");
+        assert_eq!(names(&panels[0]), vec![".."]);
+        frame(&ctx, &mut panels, vec![]);
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert!(!panels[0].is_remote());
     }
 
     #[test]

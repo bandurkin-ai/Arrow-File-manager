@@ -8,6 +8,7 @@ mod notify;
 mod ops_ui;
 mod panel;
 mod preview;
+mod remote_ui;
 mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
@@ -56,6 +57,7 @@ fn parse_args() -> app::Options {
         delete_dialog: false,
         copy_dialog: false,
         appearance: false,
+        connections: false,
         scale: None,
         font: None,
         density: None,
@@ -77,6 +79,7 @@ fn parse_args() -> app::Options {
             "--delete-dialog" => opts.delete_dialog = true,
             "--copy-dialog" => opts.copy_dialog = true,
             "--appearance" => opts.appearance = true,
+            "--connections" => opts.connections = true,
             "--scale" => opts.scale = args.next().and_then(|v| v.parse().ok()),
             "--font" => opts.font = args.next().and_then(|v| v.parse().ok()),
             "--density" => opts.density = args.next(),

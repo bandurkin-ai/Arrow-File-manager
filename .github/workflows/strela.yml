@@ -102,6 +102,8 @@ jobs:
           Shot @('--demo-queue') 'screenshot-queue'
           Shot @('--mass-rename') 'screenshot-mass-rename'
           Shot @('--settings') 'screenshot-settings'
+          Shot @('--appearance', '--scale', '125', '--font', '115', '--density', 'roomy') 'screenshot-appearance'
+          Shot @('--connections') 'screenshot-connections'
           Shot @('--copy-dialog', '--select', 'notes.txt') 'screenshot-copy'
           Shot @('--delete-dialog', '--select', 'strela') 'screenshot-delete'
           # Конфликт: такой же файл уже лежит справа.

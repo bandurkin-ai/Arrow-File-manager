@@ -609,3 +609,31 @@ pub fn start_delete(jobs: &mut JobManager, pool: Pool, items: Vec<RemoteItem>) -
         run_delete(ctx, &pool, &items)
     })
 }
+
+/// Создать папку на сервере.
+pub fn start_mkdir(jobs: &mut JobManager, pool: Pool, path: String) -> u64 {
+    let title = format!("Новая папка «{}»", file_name(&path));
+    jobs.start_custom(JobKind::Remote, title, None, CopyOptions::default(), move |ctx| {
+        let mut s = pool.take();
+        let r = ensure_remote_dir(&mut s, &path);
+        pool.give(s);
+        if let Err(e) = &r {
+            fail(ctx, file_name(&path), e);
+        }
+        Ok(())
+    })
+}
+
+/// Переименовать на сервере.
+pub fn start_rename(jobs: &mut JobManager, pool: Pool, from: String, to: String) -> u64 {
+    let title = format!("Переименование «{}» → «{}»", file_name(&from), file_name(&to));
+    jobs.start_custom(JobKind::Remote, title, None, CopyOptions::default(), move |ctx| {
+        let mut s = pool.take();
+        let r = s.run(|fs| fs.rename(&from, &to));
+        pool.give(s);
+        if let Err(e) = &r {
+            fail(ctx, file_name(&from), e);
+        }
+        Ok(())
+    })
+}

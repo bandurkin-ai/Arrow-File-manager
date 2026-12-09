@@ -21,7 +21,33 @@ sha2 = "0.10"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_Globalization", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Credentials"] }
+
+[features]
+# Настоящие FTP/FTPS/SFTP серверы для тестов (в том числе тестов окна).
+testserver = ["dep:libunftp", "dep:unftp-sbe-fs", "dep:unftp-core", "dep:rcgen", "dep:rand", "dep:async-trait", "dep:tempfile", "tokio/full"]
+
+[dependencies.libunftp]
+version = "0.26"
+optional = true
+[dependencies.unftp-sbe-fs]
+version = "0.4"
+optional = true
+[dependencies.unftp-core]
+version = "0.1"
+optional = true
+[dependencies.rcgen]
+version = "0.14"
+optional = true
+[dependencies.rand]
+version = "0.10"
+optional = true
+[dependencies.async-trait]
+version = "0.1"
+optional = true
+[dependencies.tempfile]
+version = "3"
+optional = true
 
 [dev-dependencies]
 tempfile = "3"

@@ -53,6 +53,8 @@ pub enum Cmd {
     OpsSettings,
     Appearance,
     Journal,
+    Connections,
+    Disconnect,
 }
 
 pub struct CmdInfo {
@@ -121,6 +123,20 @@ pub const COMMANDS: &[CmdInfo] = &[
         TEXT_AA,
         "Ctrl+Shift+,",
         "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
+    ),
+    cmd!(
+        Connections,
+        "Подключения: FTP, FTPS, SFTP",
+        CLOUD,
+        "Ctrl+N",
+        "ftp ftps sftp ssh server сервер подключение удалённый облако connect remote сайт хостинг"
+    ),
+    cmd!(
+        Disconnect,
+        "Отключиться от сервера",
+        PLUGS,
+        "",
+        "disconnect отключить закрыть сервер ftp sftp"
     ),
     cmd!(
         Journal,
@@ -346,6 +362,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Comma, Cmd::Appearance),
     (Modifiers::COMMAND, Key::Comma, Cmd::OpsSettings),
     (Modifiers::COMMAND, Key::J, Cmd::Journal),
+    (Modifiers::COMMAND, Key::N, Cmd::Connections),
     (Modifiers::COMMAND, Key::F3, Cmd::SortName),
     (Modifiers::COMMAND, Key::F4, Cmd::SortExt),
     (Modifiers::COMMAND, Key::F5, Cmd::SortTime),

@@ -25,7 +25,8 @@ pub fn install(dir: PathBuf) {
         let _ = std::fs::create_dir_all(&dir);
         // Сбой фонового потока тоже записываем, но окно живёт дальше и перезапуск не нужен.
         let _ = std::fs::write(dir.join(REPORT), text);
-        if main && may_restart(&dir) {
+        // В релизе паника любого потока обрывает программу (panic = "abort"): перезапускаем и тогда.
+        if (main || cfg!(panic = "abort")) && may_restart(&dir) {
             let _ = std::fs::write(dir.join(STAMP), b"");
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)

@@ -4,6 +4,7 @@
 //! в [`Session`]: она сама переподключается при обрыве и повторяет операцию, а загрузка
 //! докачивается с того места, где оборвалась.
 
+pub mod cred;
 mod ftp;
 mod session;
 mod sftp;
@@ -11,8 +12,8 @@ pub mod transfer;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod testserver;
+#[cfg(any(test, feature = "testserver"))]
+pub mod testserver;
 
 use std::io::{self, Read, Write};
 use std::time::SystemTime;
@@ -20,6 +21,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 pub use session::{Pool, Session};
+pub use transfer::RemoteItem;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {

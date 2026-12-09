@@ -17,10 +17,12 @@ use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
 use crate::ops_ui::{self, DeleteMode, OpsSettings, RenameDialog};
 use crate::panel::{Panel, PanelAction};
 use crate::preview::Preview;
+use crate::remote_ui::{self, ConnDialog};
 use crate::robo_ui::{self, RoboDialog};
 use crate::theme;
 use crate::theme::ThemeMode;
 use egui_phosphor::regular as ic;
+use strela_core::remote::{self, Profile};
 use strela_core::robocopy::RoboOptions;
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +48,9 @@ struct Saved {
     ops: OpsSettings,
     /// Последняя маска массового переименования.
     rename_rule: strela_core::rename::RenameRule,
+    /// Сохранённые подключения FTP/FTPS/SFTP (пароли — в хранилище Windows).
+    connections: Vec<Profile>,
+    next_conn: u64,
 }
 
 impl Default for Saved {
@@ -65,6 +70,8 @@ impl Default for Saved {
             robocopy: None,
             ops: OpsSettings::default(),
             rename_rule: Default::default(),
+            connections: Vec::new(),
+            next_conn: 1,
         }
     }
 }
@@ -136,6 +143,8 @@ pub struct Options {
     pub copy_dialog: bool,
     /// Окно «Внешний вид» и временные значения для скриншотов (проценты; compact/normal/roomy).
     pub appearance: bool,
+    /// Для скриншотов: окно «Подключения» с примерами.
+    pub connections: bool,
     pub scale: Option<f32>,
     pub font: Option<f32>,
     pub density: Option<String>,
@@ -195,6 +204,7 @@ enum Dialog {
         selected: usize,
     },
     Shortcuts,
+    Connections(Box<ConnDialog>),
     Robocopy(Box<RoboDialog>),
     /// Журнал задачи Robocopy с этим номером.
     RoboLog(u64),
@@ -251,6 +261,8 @@ impl Volumes {
 enum PItem {
     Cmd(Cmd),
     Go(PathBuf),
+    /// Подключиться к сохранённому серверу.
+    Connect(u64),
 }
 
 struct Palette {
@@ -299,6 +311,8 @@ pub struct StrelaApp {
     robo_on_start: bool,
     ops: OpsSettings,
     rename_rule: strela_core::rename::RenameRule,
+    connections: Vec<Profile>,
+    next_conn: u64,
     undo: UndoStack,
     /// Окно (для уведомлений Windows) и когда убрать значок уведомления.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -444,6 +458,7 @@ impl StrelaApp {
             delete_dialog: opts.delete_dialog,
             copy_dialog: opts.copy_dialog,
             appearance: opts.appearance,
+            connections: opts.connections,
             scale: None,
             font: None,
             density: None,
@@ -454,7 +469,8 @@ impl StrelaApp {
             || demo.conflict
             || demo.delete_dialog
             || demo.copy_dialog
-            || demo.appearance;
+            || demo.appearance
+            || demo.connections;
         let mut app = Self {
             panels: Panels { sides },
             measure_on_start: opts.measure,
@@ -492,6 +508,10 @@ impl StrelaApp {
             volumes: Volumes::default(),
             ops: saved.ops.clone(),
             rename_rule: saved.rename_rule.clone(),
+            connections: saved.connections.clone(),
+            next_conn: saved
+                .next_conn
+                .max(saved.connections.iter().map(|p| p.id + 1).max().unwrap_or(1)),
             undo: UndoStack::default(),
             hwnd: None,
             notify_until: None,
@@ -543,8 +563,99 @@ impl StrelaApp {
 
     // ---------- команды ----------
 
+    /// Команды, которым нужна папка на диске: на сервере они недоступны.
+    fn needs_local(cmd: Cmd) -> bool {
+        matches!(
+            cmd,
+            Cmd::Robocopy
+                | Cmd::MassRename
+                | Cmd::Undo
+                | Cmd::Explorer
+                | Cmd::Terminal
+                | Cmd::Favorite
+                | Cmd::MarkMeasure
+                | Cmd::MeasureAll
+                | Cmd::Search
+                | Cmd::NewFile
+                | Cmd::CopyPath
+        )
+    }
+
+    /// F5/F6, когда одна из панелей — сервер.
+    fn remote_transfer(&mut self, ctx: &egui::Context, delete_source: bool) {
+        let (a, o) = (self.active, self.other());
+        match (self.panels[a].remote.clone(), self.panels[o].remote.clone()) {
+            (Some(_), Some(_)) => {
+                self.toast(
+                    ctx,
+                    "Между двумя серверами не копируем: сначала скачайте файлы на диск",
+                    true,
+                );
+            }
+            (None, Some(dst)) => {
+                let sources = self.panels[a].targets();
+                if sources.is_empty() {
+                    return;
+                }
+                let n = sources.len();
+                remote::transfer::start_upload(
+                    &mut self.jobs,
+                    dst.pool,
+                    sources,
+                    dst.rpath,
+                    self.ops.copy.clone(),
+                    delete_source,
+                );
+                self.toast(
+                    ctx,
+                    format!("Загрузка на сервер: {n} шт. — ход в полосе заданий"),
+                    false,
+                );
+            }
+            (Some(src), None) => {
+                let items = self.panels[a].remote_items();
+                if items.is_empty() {
+                    return;
+                }
+                let dest = self.panels[o].path.clone();
+                if !dir_ok(&dest) {
+                    self.toast(
+                        ctx,
+                        format!("Папка не найдена или не отвечает: {}", dest.display()),
+                        true,
+                    );
+                    return;
+                }
+                let n = items.len();
+                remote::transfer::start_download(
+                    &mut self.jobs,
+                    src.pool,
+                    items,
+                    dest,
+                    self.ops.copy.clone(),
+                    delete_source,
+                );
+                self.toast(
+                    ctx,
+                    format!("Скачивание с сервера: {n} шт. — ход в полосе заданий"),
+                    false,
+                );
+            }
+            (None, None) => {}
+        }
+    }
+
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
         let a = self.active;
+        if self.panels[a].is_remote() && Self::needs_local(cmd) {
+            self.toast(ctx, "Эта команда работает только с папками на диске", true);
+            return;
+        }
+        if matches!(cmd, Cmd::Copy | Cmd::Move) && (self.panels[a].is_remote() || self.panels[self.other()].is_remote())
+        {
+            self.remote_transfer(ctx, cmd == Cmd::Move);
+            return;
+        }
         match cmd {
             Cmd::Open => {
                 if let Err(e) = self.panels[a].open_cursor(ctx) {
@@ -581,11 +692,13 @@ impl StrelaApp {
             }
             Cmd::Trash | Cmd::Delete => {
                 let sources = self.panels[a].targets();
+                let remote = self.panels[a].is_remote();
                 if !sources.is_empty() {
                     self.open_dialog(Dialog::Remove {
                         sources,
-                        permanent: cmd == Cmd::Delete,
-                        wipe: self.ops.delete == DeleteMode::Wipe,
+                        // На сервере корзины нет: удаление всегда насовсем.
+                        permanent: cmd == Cmd::Delete || remote,
+                        wipe: self.ops.delete == DeleteMode::Wipe && !remote,
                         passes: self.ops.copy.wipe_passes,
                     });
                 }
@@ -600,7 +713,7 @@ impl StrelaApp {
                 }
             }
             Cmd::MkDir => {
-                let dir = self.panels[a].path.clone();
+                let dir = self.panels[a].cur();
                 self.open_dialog(Dialog::MkDir {
                     dir,
                     name: String::new(),
@@ -739,6 +852,21 @@ impl StrelaApp {
                     orig: (self.zoom, self.view),
                 });
             }
+            Cmd::Connections => {
+                let cur = self.panels[a]
+                    .remote
+                    .as_ref()
+                    .and_then(|r| self.connections.iter().find(|p| p.title() == r.title).map(|p| p.id));
+                let d = ConnDialog::new(&self.connections, cur);
+                self.open_dialog(Dialog::Connections(Box::new(d)));
+            }
+            Cmd::Disconnect => {
+                if self.panels[a].is_remote() {
+                    self.panels[a].leave_remote(ctx);
+                } else {
+                    self.toast(ctx, "Сервер в этой панели не открыт", false);
+                }
+            }
             Cmd::Journal => {
                 let lines = self.jobs.store().map(|s| s.log_tail(1000)).unwrap_or_default();
                 self.open_dialog(Dialog::Journal(lines));
@@ -805,6 +933,30 @@ impl StrelaApp {
         }
         if d.appearance {
             self.run(ctx, Cmd::Appearance);
+        }
+        if d.connections {
+            let mk = |id, name: &str, protocol: remote::Protocol, host: &str, user: &str| Profile {
+                id,
+                name: name.into(),
+                protocol,
+                host: host.into(),
+                port: protocol.default_port(),
+                user: user.into(),
+                host_key: if protocol == remote::Protocol::Sftp {
+                    "SHA256:dGhpcyBpcyBhIGRlbW8ga2V5IGZpbmdlcnByaW50IDAx".into()
+                } else {
+                    String::new()
+                },
+                ..Profile::default()
+            };
+            self.connections = vec![
+                mk(1, "Сайт компании", remote::Protocol::Sftp, "web.example.com", "deploy"),
+                mk(2, "NAS дома", remote::Protocol::Ftps, "192.168.1.20", "mike"),
+                mk(3, "Старый хостинг", remote::Protocol::Ftp, "ftp.example.org", "mike"),
+            ];
+            self.next_conn = 4;
+            let d = ConnDialog::new(&self.connections, Some(1)).demo();
+            self.open_dialog(Dialog::Connections(Box::new(d)));
         }
         if d.copy_dialog {
             self.active = 0;
@@ -1121,7 +1273,7 @@ impl StrelaApp {
                     // Диски.
                     for d in self.volumes.drives() {
                         let a = self.active;
-                        let current = self.panels[a].path.starts_with(&d.root);
+                        let current = !self.panels[a].is_remote() && self.panels[a].path.starts_with(&d.root);
                         let tc = if current { theme::text() } else { theme::text_dim() };
                         let text = theme::icon_job(ic::HARD_DRIVE, &d.label, 12.5, theme::text_dim(), tc);
                         let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0));
@@ -1147,6 +1299,30 @@ impl StrelaApp {
                         }
                         if r.clicked() {
                             self.panels[a].navigate(ui.ctx(), d.root.clone(), None);
+                        }
+                    }
+
+                    // Серверы.
+                    {
+                        let a = self.active;
+                        let on = self.panels[a].is_remote();
+                        let label = match &self.panels[a].remote {
+                            Some(r) => r.title.clone(),
+                            None => "Серверы".to_string(),
+                        };
+                        let tc = if on { theme::text() } else { theme::text_dim() };
+                        let text = theme::icon_job(ic::CLOUD, &label, 12.5, theme::accent(), tc);
+                        let b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0)).fill(if on {
+                            theme::surface_3()
+                        } else {
+                            theme::surface()
+                        });
+                        if ui
+                            .add(b)
+                            .on_hover_text("Подключения: FTP, FTPS, SFTP (Ctrl+N)")
+                            .clicked()
+                        {
+                            self.run(ui.ctx(), Cmd::Connections);
                         }
                     }
 
@@ -1464,6 +1640,7 @@ impl StrelaApp {
                                         JobKind::Copy => (ic::COPY, theme::accent()),
                                         JobKind::Move => (ic::ARROWS_LEFT_RIGHT, theme::accent()),
                                         JobKind::Robocopy => (ic::ROCKET_LAUNCH, theme::accent()),
+                                        JobKind::Remote => (ic::CLOUD_ARROW_UP, theme::accent()),
                                         _ => (ic::TRASH, theme::accent()),
                                     },
                                 };
@@ -1682,7 +1859,12 @@ impl StrelaApp {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
                 let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
                 if self.quick_view && k != self.active {
-                    let entry = self.panels[self.active].cursor_entry().cloned();
+                    // Файлы на сервере не просматриваем: их нет на диске.
+                    let entry = if self.panels[self.active].is_remote() {
+                        None
+                    } else {
+                        self.panels[self.active].cursor_entry().cloned()
+                    };
                     self.preview.show(ui, r, entry.as_ref());
                     continue;
                 }
@@ -1714,11 +1896,15 @@ impl StrelaApp {
                             self.active = k;
                             self.run(ui.ctx(), c);
                         }
+                        PanelAction::ShellMenu { .. } if self.panels[k].is_remote() => {
+                            self.active = k;
+                        }
                         PanelAction::ShellMenu { background } => {
                             self.active = k;
                             let shift = ui.input(|i| i.modifiers.shift);
                             self.shell_request = Some((k, background, shift));
                         }
+                        PanelAction::DragStart if self.panels[k].is_remote() => {}
                         PanelAction::DragStart => {
                             let sources = self.panels[k].targets();
                             if !sources.is_empty() {
@@ -1781,7 +1967,11 @@ impl StrelaApp {
                 ui.painter().rect_filled(r, 8.0, theme::surface_2());
             }
             let color = if current { theme::text() } else { theme::text_dim() };
-            let g = crate::panel::truncated(ui, &folder_name(&tab.path), font.clone(), color, r.width() - 40.0);
+            let tab_title = match &tab.remote {
+                Some(r) => r.title.clone(),
+                None => folder_name(&tab.path),
+            };
+            let g = crate::panel::truncated(ui, &tab_title, font.clone(), color, r.width() - 40.0);
             ui.painter()
                 .galley(egui::pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, color);
             if hovered || current {
@@ -1854,7 +2044,9 @@ impl StrelaApp {
             .iter()
             .map(|&k| {
                 let p = &self.panels[k];
-                (p.rect, p.drop_hover.clone(), p.path.clone())
+                // Серверы не принимают перетаскивание: копируйте через F5/F6.
+                let rect = if p.is_remote() { egui::Rect::NOTHING } else { p.rect };
+                (rect, p.drop_hover.clone(), p.path.clone())
             })
             .collect();
         let target = pos.and_then(|p| drop_target(p, &slots, &drag.sources));
@@ -1991,6 +2183,23 @@ impl StrelaApp {
                     _ => String::new(),
                 };
                 items.push((s - 1, PItem::Go(d.root.clone()), title, ic::HARD_DRIVE, extra));
+            }
+        }
+        for p in &self.connections {
+            let title = format!("Сервер: {}", p.title());
+            let hay = format!(
+                "{title} {} {} ftp sftp ftps connect подключиться",
+                p.host,
+                p.protocol.title()
+            );
+            if let Some(s) = commands::fuzzy_score(q, &hay) {
+                items.push((
+                    s - 1,
+                    PItem::Connect(p.id),
+                    title,
+                    ic::CLOUD,
+                    p.protocol.title().to_string(),
+                ));
             }
         }
         for (k, p) in self.favorites.iter().enumerate() {
@@ -2185,6 +2394,12 @@ impl StrelaApp {
                     let a = self.active;
                     self.panels[a].navigate(ctx, p, None);
                 }
+                PItem::Connect(id) => {
+                    let mut d = ConnDialog::new(&self.connections, Some(id));
+                    // Пароль уже в хранилище — подключаемся сразу, иначе спросим в окне.
+                    d.connect_if_ready(ctx);
+                    self.open_dialog(Dialog::Connections(Box::new(d)));
+                }
             }
         }
     }
@@ -2214,6 +2429,7 @@ impl StrelaApp {
             ui.set_width(match dialog {
                 Dialog::Search { .. } => 680.0,
                 Dialog::Robocopy(_) => 800.0,
+                Dialog::Connections(_) => 720.0,
                 Dialog::RoboLog(_) => 860.0,
                 Dialog::MassRename(_) => 760.0,
                 Dialog::Journal(_) => 860.0,
@@ -2564,6 +2780,15 @@ impl StrelaApp {
                     ops_ui::Outcome::Close => keep = false,
                     ops_ui::Outcome::Stay => {}
                 },
+                Dialog::Connections(d) => match d.ui(ui, &mut self.connections, &mut self.next_conn) {
+                    remote_ui::Event::Close => keep = false,
+                    remote_ui::Event::Opened(o) => {
+                        let a = self.active;
+                        self.panels[a].connect_remote(ctx, o.pool, o.start, o.title);
+                        keep = false;
+                    }
+                    remote_ui::Event::None => {}
+                },
                 Dialog::Conflict { job, q, all } => match ops_ui::conflict_ui(ui, q, all) {
                     Some(ops_ui::ConflictChoice::Answer(action)) => {
                         if let Some(j) = self.jobs.job(*job) {
@@ -2664,6 +2889,7 @@ impl StrelaApp {
                     | Dialog::RoboLog(_)
                     | Dialog::Settings(_)
                     | Dialog::Appearance { .. }
+                    | Dialog::Connections(_)
                     | Dialog::Conflict { .. }
                     | Dialog::MassRename(_)
                     | Dialog::Journal(_)
@@ -2700,9 +2926,56 @@ impl StrelaApp {
     }
 
     /// Возвращает true, если диалог можно закрыть.
+    /// Подтверждение диалогов, когда активная панель — сервер.
+    fn apply_remote_dialog(&mut self, ctx: &egui::Context, dialog: &Dialog) -> Option<bool> {
+        let a = self.active;
+        let loc = self.panels[a].remote.clone()?;
+        match dialog {
+            Dialog::Remove { .. } => {
+                let items = self.panels[a].remote_items();
+                if !items.is_empty() {
+                    remote::transfer::start_delete(&mut self.jobs, loc.pool, items);
+                }
+                self.panels[a].marked.clear();
+                Some(true)
+            }
+            Dialog::Rename { path, name } => {
+                let name = name.trim();
+                if name.is_empty() || name.contains(['\\', '/']) {
+                    self.toast(ctx, "Недопустимое имя", true);
+                    return Some(false);
+                }
+                let from = path.to_string_lossy().replace('\\', "/");
+                let to = remote::join(&remote::parent(&from), name);
+                if to != from {
+                    remote::transfer::start_rename(&mut self.jobs, loc.pool, from, to);
+                }
+                self.panels[a].select_name(name);
+                Some(true)
+            }
+            Dialog::MkDir { dir, name } => {
+                let name = name.trim().replace('\\', "/");
+                let name = name.trim_matches('/');
+                if name.is_empty() {
+                    return Some(false);
+                }
+                let dir = dir.to_string_lossy().replace('\\', "/");
+                remote::transfer::start_mkdir(&mut self.jobs, loc.pool, remote::join(&dir, name));
+                let first = name.split('/').next().unwrap_or(name).to_string();
+                self.panels[a].select_name(&first);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     fn apply_dialog(&mut self, ctx: &egui::Context, dialog: &mut Dialog) -> bool {
         let a = self.active;
+        if let Some(done) = self.apply_remote_dialog(ctx, dialog) {
+            return done;
+        }
         match dialog {
+            Dialog::Connections(_) => true,
             Dialog::Transfer {
                 kind,
                 sources,
@@ -3137,6 +3410,8 @@ impl eframe::App for StrelaApp {
                 robocopy: Some(self.robo_opts.clone()),
                 ops: self.ops.clone(),
                 rename_rule: self.rename_rule.clone(),
+                connections: self.connections.clone(),
+                next_conn: self.next_conn,
             },
         );
     }
