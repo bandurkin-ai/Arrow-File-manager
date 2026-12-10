@@ -1630,7 +1630,6 @@ impl StrelaApp {
                         ("F4", Cmd::Edit, "Правка"),
                         ("F5", Cmd::Copy, "Копировать"),
                         ("F6", Cmd::Move, "Переместить"),
-                        ("F10", Cmd::Tools, "Инструменты"),
                         ("F7", Cmd::MkDir, "Папка"),
                         ("F8", Cmd::Trash, "В корзину"),
                         ("Space", Cmd::MarkMeasure, "Размер папки"),
@@ -1667,6 +1666,30 @@ impl StrelaApp {
                             self.run(ui.ctx(), cmd);
                         }
                     }
+                    // «Инструменты» — отдельная группа: разделитель и заметная кнопка.
+                    ui.add_space(6.0);
+                    let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 22.0), egui::Sense::hover());
+                    ui.painter().rect_filled(sep, 0.0, theme::border());
+                    ui.add_space(6.0);
+                    let job = theme::icon_job(
+                        ic::WRENCH,
+                        "Инструменты",
+                        theme::fs(13.0),
+                        Color32::WHITE,
+                        Color32::WHITE,
+                    );
+                    let b = egui::Button::new(job)
+                        .fill(theme::accent())
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(egui::vec2(0.0, 28.0));
+                    if ui
+                        .add(b)
+                        .on_hover_text("Инструменты: ссылки, суммы, упрямое удаление, диски, Robocopy (F10)")
+                        .clicked()
+                    {
+                        self.run(ui.ctx(), Cmd::Tools);
+                    }
+                    ui.label(RichText::new("F10").size(theme::fs(11.5)).color(theme::text_faint()));
                 });
             });
     }

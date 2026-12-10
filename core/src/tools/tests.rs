@@ -404,3 +404,32 @@ fn cmd_metacharacters_are_rejected() {
     }
     assert!(!super::win::cmd_unsafe(Path::new("C:\\Папка 1\\ссылка")));
 }
+
+#[test]
+fn parses_percent_from_tool_output() {
+    use super::parse_percent;
+    assert_eq!(parse_percent("45% complete"), Some(0.45));
+    assert_eq!(parse_percent("Completed 12 percent"), Some(0.12));
+    assert_eq!(parse_percent("Завершено 7,5 %"), Some(0.075));
+    assert_eq!(parse_percent("Stage 2 of 5: 100%"), Some(1.0));
+    assert_eq!(parse_percent("no numbers here"), None);
+    assert_eq!(parse_percent("done 250%"), None);
+}
+
+#[test]
+fn hashes_report_progress() {
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("a.bin");
+    std::fs::write(&f, vec![1u8; 3 << 20]).unwrap();
+    let sink = super::Sink::new();
+    super::run(
+        &super::Action::Hashes {
+            paths: vec![f],
+            algos: vec![super::HashAlgo::Sha256],
+        },
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(sink.progress().fraction, Some(1.0));
+    assert!(sink.progress().stage.contains("a.bin"));
+}

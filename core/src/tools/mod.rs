@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use exec::{exec, oem_to_string};
-pub use files::{compare_paths, hash_file, select, Filter, HashAlgo};
+pub use files::{compare_paths, hash_file, hash_file_progress, select, Filter, HashAlgo};
 
 /// Куда действие пишет строки хода работы; из окна можно отменить.
 #[derive(Clone, Default)]
@@ -22,6 +22,39 @@ pub struct Sink {
     lines: Arc<Mutex<Vec<String>>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+/// Ход работы для индикатора: доля (если известна) и текущий этап/файл.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    /// 0.0..=1.0; `None` — доля неизвестна (индикатор «бегает»).
+    pub fraction: Option<f32>,
+    /// Что делается сейчас: этап или имя файла.
+    pub stage: String,
+}
+
+/// Достаёт процент из строки вывода системной программы: «45%», «45 percent complete», «Завершено 45 %».
+pub fn parse_percent(line: &str) -> Option<f32> {
+    let b = line.as_bytes();
+    let mut best = None;
+    for (i, &c) in b.iter().enumerate() {
+        if !c.is_ascii_digit() || (i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.' || b[i - 1] == b',')) {
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b',') {
+            j += 1;
+        }
+        let Ok(v) = line[i..j].replace(',', ".").parse::<f32>() else {
+            continue;
+        };
+        let rest = line[j..].trim_start();
+        if (rest.starts_with('%') || rest.starts_with("percent")) && (0.0..=100.0).contains(&v) {
+            best = Some(v / 100.0);
+        }
+    }
+    best
 }
 
 impl Sink {
@@ -50,6 +83,23 @@ impl Sink {
         self.lines.lock().unwrap().join("\n")
     }
 
+    pub fn set_stage(&self, s: impl Into<String>) {
+        self.progress.lock().unwrap().stage = s.into();
+    }
+
+    pub fn set_fraction(&self, f: Option<f32>) {
+        self.progress.lock().unwrap().fraction = f.map(|x| x.clamp(0.0, 1.0));
+    }
+
+    /// Сделано `done` из `total` (если `total` = 0, доля неизвестна).
+    pub fn set_steps(&self, done: u64, total: u64) {
+        self.set_fraction((total > 0).then(|| done as f32 / total as f32));
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress.lock().unwrap().clone()
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -63,6 +113,7 @@ impl Sink {
     }
 
     fn finish(&self) {
+        self.set_fraction(Some(1.0));
         self.done.store(true, Ordering::SeqCst);
     }
 }

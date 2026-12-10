@@ -32,7 +32,11 @@ impl HashAlgo {
     }
 }
 
-fn digest_stream<D: Digest>(path: &Path, cancel: &dyn Fn() -> bool) -> io::Result<String> {
+fn digest_stream<D: Digest>(
+    path: &Path,
+    cancel: &dyn Fn() -> bool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut d = D::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -45,17 +49,28 @@ fn digest_stream<D: Digest>(path: &Path, cancel: &dyn Fn() -> bool) -> io::Resul
             break;
         }
         d.update(&buf[..n]);
+        on_bytes(n as u64);
     }
     Ok(d.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Контрольная сумма файла в шестнадцатеричном виде.
 pub fn hash_file(path: &Path, algo: HashAlgo, cancel: &dyn Fn() -> bool) -> io::Result<String> {
+    hash_file_progress(path, algo, cancel, &mut |_| {})
+}
+
+/// То же, но сообщает, сколько байт прочитано (для индикатора).
+pub fn hash_file_progress(
+    path: &Path,
+    algo: HashAlgo,
+    cancel: &dyn Fn() -> bool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<String> {
     match algo {
-        HashAlgo::Md5 => digest_stream::<md5::Md5>(path, cancel),
-        HashAlgo::Sha1 => digest_stream::<sha1::Sha1>(path, cancel),
-        HashAlgo::Sha256 => digest_stream::<sha2::Sha256>(path, cancel),
-        HashAlgo::Sha512 => digest_stream::<sha2::Sha512>(path, cancel),
+        HashAlgo::Md5 => digest_stream::<md5::Md5>(path, cancel, on_bytes),
+        HashAlgo::Sha1 => digest_stream::<sha1::Sha1>(path, cancel, on_bytes),
+        HashAlgo::Sha256 => digest_stream::<sha2::Sha256>(path, cancel, on_bytes),
+        HashAlgo::Sha512 => digest_stream::<sha2::Sha512>(path, cancel, on_bytes),
     }
 }
 
@@ -89,6 +104,12 @@ pub(super) fn run_hashes(paths: &[PathBuf], algos: &[HashAlgo], sink: &Sink) -> 
         }
     }
     let cancel = || sink.cancelled();
+    let total: u64 = files
+        .iter()
+        .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+        .sum::<u64>()
+        * algos.len() as u64;
+    let mut read = 0u64;
     let mut done = 0;
     for f in &files {
         if sink.cancelled() {
@@ -96,8 +117,17 @@ pub(super) fn run_hashes(paths: &[PathBuf], algos: &[HashAlgo], sink: &Sink) -> 
             break;
         }
         sink.line(format!("{}", f.display()));
+        sink.set_stage(format!("Файл {} из {}: {}", done + 1, files.len(), f.display()));
         for a in &algos {
-            match hash_file(f, *a, &cancel) {
+            let base = read;
+            let mut file_read = 0u64;
+            let mut on = |n: u64| {
+                file_read += n;
+                sink.set_steps(base + file_read, total);
+            };
+            let res = hash_file_progress(f, *a, &cancel, &mut on);
+            read = base + file_read;
+            match res {
                 Ok(h) => sink.line(format!("   {:<8} {h}", a.title())),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
                 Err(e) => {
@@ -212,6 +242,8 @@ pub fn compare_paths(a: &Path, b: &Path, cancel: &dyn Fn() -> bool) -> io::Resul
 }
 
 pub(super) fn run_compare(a: &Path, b: &Path, sink: &Sink) -> io::Result<()> {
+    sink.set_stage(format!("Сравниваю «{}» и «{}»…", a.display(), b.display()));
+    sink.set_fraction(None);
     let cancel = || sink.cancelled();
     if a.is_file() && b.is_file() {
         match first_difference(a, b, &cancel) {
@@ -353,6 +385,8 @@ pub fn select(root: &Path, f: &Filter) -> Vec<PathBuf> {
 }
 
 pub(super) fn run_select(root: &Path, f: &Filter, sink: &Sink) -> io::Result<()> {
+    sink.set_stage(format!("Поиск в «{}»…", root.display()));
+    sink.set_fraction(None);
     let found = select(root, f);
     let mut total = 0u64;
     for p in found.iter().take(2000) {
@@ -378,13 +412,17 @@ pub(super) fn run_delete_by_filter(root: &Path, f: &Filter, sink: &Sink) -> io::
             "Задайте хотя бы одно условие (маску, возраст или размер): без условий удалилось бы всё",
         ));
     }
+    sink.set_stage("Ищу файлы по условиям…");
+    sink.set_fraction(None);
     let found = select(root, f);
     let (mut ok, mut failed, mut bytes) = (0usize, 0usize, 0u64);
-    for p in &found {
+    for (i, p) in found.iter().enumerate() {
         if sink.cancelled() {
             sink.line("Отменено");
             break;
         }
+        sink.set_stage(format!("Удаляю {} из {}: {}", i + 1, found.len(), p.display()));
+        sink.set_steps(i as u64, found.len() as u64);
         let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         match super::win::remove_file_force(p) {
             Ok(()) => {

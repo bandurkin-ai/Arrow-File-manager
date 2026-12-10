@@ -35,6 +35,8 @@ pub fn oem_to_string(bytes: &[u8]) -> String {
 /// Окно консоли не показывается; ввод закрыт (программа не может ждать ответа «Да/Нет»).
 pub fn exec(sink: &Sink, program: &str, args: &[String]) -> io::Result<i32> {
     sink.line(format!("> {program} {}", args.join(" ")));
+    sink.set_stage(format!("{program} {}", args.join(" ")));
+    sink.set_fraction(None);
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -70,18 +72,25 @@ pub fn exec(sink: &Sink, program: &str, args: &[String]) -> io::Result<i32> {
     }
     drop(tx);
     let mut pending: Vec<u8> = Vec::new();
+    let note = |text: &str| {
+        if let Some(f) = super::parse_percent(text) {
+            sink.set_fraction(Some(f));
+        }
+    };
     let flush = |pending: &mut Vec<u8>, all: bool| {
         // Строки режем по \n и \r (cipher /w пишет прогресс через \r).
         while let Some(i) = pending.iter().position(|&b| b == b'\n' || b == b'\r') {
             let line: Vec<u8> = pending.drain(..=i).collect();
             let text = oem_to_string(&line[..line.len() - 1]);
             if !text.trim().is_empty() {
+                note(&text);
                 sink.line(text.trim_end().to_string());
             }
         }
         if all && !pending.is_empty() {
             let text = oem_to_string(pending);
             if !text.trim().is_empty() {
+                note(&text);
                 sink.line(text.trim_end().to_string());
             }
             pending.clear();

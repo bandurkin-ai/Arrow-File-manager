@@ -338,11 +338,17 @@ fn guard_path(p: &Path) -> io::Result<()> {
 fn force_delete(paths: &[PathBuf], take_ownership: bool, sink: &Sink) -> io::Result<()> {
     let cancel = || sink.cancelled();
     let (mut ok, mut failed) = (0u64, 0usize);
-    for p in paths {
+    for (i, p) in paths.iter().enumerate() {
         if sink.cancelled() {
             sink.line("Отменено");
             break;
         }
+        sink.set_stage(format!("Удаляю {} из {}: {}", i + 1, paths.len(), p.display()));
+        sink.set_fraction(if paths.len() > 1 {
+            Some(i as f32 / paths.len() as f32)
+        } else {
+            None
+        });
         if let Err(e) = guard_path(p) {
             failed += 1;
             sink.line(format!("{}: {e}", p.display()));

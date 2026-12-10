@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, RichText, Stroke, Ui};
+use egui::{Color32, CornerRadius, FontId, RichText, Stroke, Ui};
 use egui_phosphor::regular as ic;
 use strela_core::tools::{self, Action, Attrs, Compress, Danger, Filter, HashAlgo, LinkKind, Sink};
 
@@ -1080,6 +1080,57 @@ impl ToolsDialog {
         let _ = self.flag2;
     }
 
+    /// Полоса хода работы постоянной высоты: процент, если он известен, иначе бегущий индикатор.
+    fn progress_ui(&self, ui: &mut Ui) {
+        let (running, prog) = match &self.sink {
+            Some(s) => (!s.is_done(), s.progress()),
+            None => (false, Default::default()),
+        };
+        let h = 14.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+        let r = CornerRadius::same(7);
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, r, theme::surface());
+        p.rect_stroke(rect, r, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+        let inner = rect.shrink(1.0);
+        let label = match (self.sink.is_some(), prog.fraction) {
+            (false, _) => None,
+            (true, Some(f)) => Some(format!("{:.0} %", f * 100.0)),
+            (true, None) if running => Some("идёт работа…".to_string()),
+            (true, None) => None,
+        };
+        match prog.fraction {
+            Some(f) if self.sink.is_some() => {
+                let mut fill = inner;
+                fill.set_width(inner.width() * f.clamp(0.0, 1.0));
+                p.rect_filled(fill, r, theme::accent());
+            }
+            None if running => {
+                // Неизвестная доля: полоска ходит туда-обратно.
+                let t = ui.input(|i| i.time) as f32;
+                let w = inner.width() * 0.28;
+                let ph = (t * 0.9).fract();
+                let tri = if ph < 0.5 { ph * 2.0 } else { (1.0 - ph) * 2.0 };
+                let x = inner.left() + (inner.width() - w) * tri;
+                let seg = egui::Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(w, inner.height()));
+                p.rect_filled(seg, r, theme::accent());
+                ui.ctx().request_repaint();
+            }
+            _ => {}
+        }
+        if let Some(text) = label {
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(theme::fs(10.5)),
+                theme::text(),
+            );
+        }
+        let stage = if running { prog.stage } else { String::new() };
+        ui.add(egui::Label::new(RichText::new(stage).size(theme::fs(11.5)).color(theme::text_faint())).truncate());
+    }
+
     fn log_ui(&mut self, ui: &mut Ui) {
         if self.tool == Tool::Robocopy {
             return;
@@ -1103,6 +1154,7 @@ impl ToolsDialog {
                     None => "Ход работы".to_string(),
                 };
                 ui.add(egui::Label::new(RichText::new(head).size(theme::fs(12.5)).color(theme::text_dim())).truncate());
+                self.progress_ui(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("tools-log")
                     .max_height(LOG_H)
