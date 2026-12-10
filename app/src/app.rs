@@ -852,8 +852,12 @@ impl StrelaApp {
                 });
             }
             Cmd::SyncDirs => {
-                if self.panels[0].is_remote() || self.panels[1].is_remote() {
-                    self.toast(ctx, "Синхронизация — только для папок на дисках, не на сервере", true);
+                if self.panels[0].is_virtual() || self.panels[1].is_virtual() {
+                    self.toast(
+                        ctx,
+                        "Синхронизация — только для папок на дисках, не на сервере и не в архиве",
+                        true,
+                    );
                     return;
                 }
                 let (l, r) = (self.panels[0].path.clone(), self.panels[1].path.clone());

@@ -1390,8 +1390,7 @@ impl Panel {
             area = area.vertical_scroll_offset(off.clamp(0.0, max));
         }
         let mut view_top = self.list_offset;
-        area
-            .id_salt((id, "rows"))
+        area.id_salt((id, "rows"))
             .max_height(height)
             .min_scrolled_height(height)
             .auto_shrink([false, false])
