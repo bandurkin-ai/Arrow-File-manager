@@ -24,6 +24,7 @@ use crate::theme;
 use crate::theme::ThemeMode;
 use crate::tools_ui::{self, ToolsDialog};
 use egui_phosphor::regular as ic;
+use strela_core::archive;
 use strela_core::remote::{self, Profile};
 use strela_core::robocopy::RoboOptions;
 
@@ -222,6 +223,14 @@ enum Dialog {
     Tools(Box<ToolsDialog>),
     /// Журнал задачи Robocopy с этим номером.
     RoboLog(u64),
+    /// Упаковать `sources` в архив в папке `dir`.
+    Pack {
+        sources: Vec<PathBuf>,
+        dir: PathBuf,
+        name: String,
+        format: archive::Format,
+        level: archive::Level,
+    },
 }
 
 /// Перетаскивание файлов мышью.
@@ -321,6 +330,9 @@ pub struct StrelaApp {
     /// `--measure`: посчитать размеры папок, как только левая панель загрузится.
     measure_on_start: bool,
     robo_opts: RoboOptions,
+    /// Последний выбор в окне «Упаковать».
+    pack_format: archive::Format,
+    pack_level: archive::Level,
     /// `--robocopy`: открыть диалог, как только загрузится левая панель.
     robo_on_start: bool,
     /// `--tools N`: открыть окно «Инструменты».
@@ -501,6 +513,8 @@ impl StrelaApp {
             measure_on_start: opts.measure,
             robo_opts: saved.robocopy.clone().unwrap_or_else(|| RoboOptions::preset("Копия")),
             robo_on_start: opts.robocopy,
+            pack_format: archive::Format::Zip,
+            pack_level: archive::Level::Normal,
             tools_on_start: opts.tools,
             active: if opts.select.is_some() || opts.measure {
                 0
@@ -679,8 +693,111 @@ impl StrelaApp {
         }
     }
 
+    /// F5 из архива: распаковать выделенное в папку другой панели.
+    fn archive_transfer(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        let (a, o) = (self.active, self.other());
+        if self.panels[o].is_archive() {
+            self.toast(ctx, "В открытый архив не пишем: упакуйте файлы заново (Alt+F5)", true);
+            return;
+        }
+        if !self.panels[a].is_archive() {
+            return;
+        }
+        if cmd == Cmd::Move {
+            self.toast(ctx, "Архив открыт только для чтения: распакуйте копию (F5)", true);
+            return;
+        }
+        if self.panels[o].is_remote() {
+            self.toast(ctx, "Сначала распакуйте на диск, потом загружайте на сервер", true);
+            return;
+        }
+        let Some((arc, base, items)) = self.panels[a].archive_selection() else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let dest = self.panels[o].path.clone();
+        if !dir_ok(&dest) {
+            self.toast(
+                ctx,
+                format!("Папка не найдена или не отвечает: {}", dest.display()),
+                true,
+            );
+            return;
+        }
+        let n = items.len();
+        archive::start_extract(&mut self.jobs, arc, base, items, dest, self.ops.copy.clone());
+        self.panels[a].marked.clear();
+        self.toast(ctx, format!("Распаковка: {n} шт. — ход в полосе заданий"), false);
+    }
+
+    /// Alt+F9: распаковать выделенные архивы целиком в папку другой панели.
+    fn unpack(&mut self, ctx: &egui::Context) {
+        let (a, o) = (self.active, self.other());
+        if self.panels[a].is_archive() {
+            return self.archive_transfer(ctx, Cmd::Copy);
+        }
+        if self.panels[o].is_virtual() {
+            self.toast(ctx, "Распаковывать можно только в папку на диске", true);
+            return;
+        }
+        let files: Vec<PathBuf> = self.panels[a]
+            .targets()
+            .into_iter()
+            .filter(|p| p.is_file() && archive::format_of(p).is_some())
+            .collect();
+        if files.is_empty() {
+            self.toast(ctx, "Выберите архив ZIP или 7z", true);
+            return;
+        }
+        let dest = self.panels[o].path.clone();
+        if !dir_ok(&dest) {
+            self.toast(
+                ctx,
+                format!("Папка не найдена или не отвечает: {}", dest.display()),
+                true,
+            );
+            return;
+        }
+        let n = files.len();
+        for f in files {
+            archive::start_unpack(&mut self.jobs, f, dest.clone(), self.ops.copy.clone());
+        }
+        self.toast(ctx, format!("Распаковка архивов: {n} — ход в полосе заданий"), false);
+    }
+
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
         let a = self.active;
+        if self.panels[a].is_archive() {
+            if matches!(
+                cmd,
+                Cmd::Edit | Cmd::Trash | Cmd::Delete | Cmd::Rename | Cmd::MkDir | Cmd::NewFile | Cmd::Pack
+            ) || Self::needs_local(cmd)
+            {
+                let msg = if cmd == Cmd::Edit {
+                    "Файл в архиве: распакуйте его (F5), потом редактируйте"
+                } else {
+                    "Архив открыт только для чтения: распакуйте нужное (F5)"
+                };
+                self.toast(ctx, msg, true);
+                return;
+            }
+            if cmd == Cmd::Disconnect {
+                self.panels[a].leave_archive(ctx);
+                return;
+            }
+        }
+        if matches!(cmd, Cmd::Copy | Cmd::Move)
+            && (self.panels[a].is_archive() || self.panels[self.other()].is_archive())
+        {
+            self.archive_transfer(ctx, cmd);
+            return;
+        }
+        if cmd == Cmd::Pack && self.panels[a].is_remote() {
+            self.toast(ctx, "Сначала скачайте файлы (F5), потом упаковывайте", true);
+            return;
+        }
         if cmd == Cmd::Edit && self.panels[a].is_remote() {
             self.toast(ctx, "Скачайте файл (F5), потом редактируйте", true);
             return;
@@ -912,6 +1029,38 @@ impl StrelaApp {
                 let other = self.panels[self.other()].path.clone();
                 self.open_dialog(Dialog::Tools(Box::new(ToolsDialog::new(sel, dir, other))));
             }
+            Cmd::Pack => {
+                let sources = self.panels[a].targets();
+                if sources.is_empty() {
+                    return;
+                }
+                let o = self.other();
+                // Как в Total Commander: архив ложится в папку другой панели.
+                let dir = if self.panels[o].is_virtual() {
+                    self.panels[a].path.clone()
+                } else {
+                    self.panels[o].path.clone()
+                };
+                let stem = if sources.len() == 1 {
+                    let p = &sources[0];
+                    if p.is_dir() { p.file_name() } else { p.file_stem() }.map(|n| n.to_string_lossy().into_owned())
+                } else {
+                    self.panels[a]
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                }
+                .unwrap_or_else(|| "архив".into());
+                let format = self.pack_format;
+                self.open_dialog(Dialog::Pack {
+                    sources,
+                    dir,
+                    name: format!("{stem}.{}", format.ext()),
+                    format,
+                    level: self.pack_level,
+                });
+            }
+            Cmd::Unpack => self.unpack(ctx),
             Cmd::Journal => {
                 let lines = self.jobs.store().map(|s| s.log_tail(1000)).unwrap_or_default();
                 self.open_dialog(Dialog::Journal(lines));
@@ -1740,6 +1889,8 @@ impl StrelaApp {
                                         JobKind::Move => (ic::ARROWS_LEFT_RIGHT, theme::accent()),
                                         JobKind::Robocopy => (ic::ROCKET_LAUNCH, theme::accent()),
                                         JobKind::Remote => (ic::CLOUD_ARROW_UP, theme::accent()),
+                                        JobKind::Extract => (ic::PACKAGE, theme::accent()),
+                                        JobKind::Pack => (ic::FILE_ZIP, theme::accent()),
                                         _ => (ic::TRASH, theme::accent()),
                                     },
                                 };
@@ -1979,7 +2130,7 @@ impl StrelaApp {
                 let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
                 if self.quick_view && k != self.active {
                     // Файлы на сервере не просматриваем: их нет на диске.
-                    let entry = if self.panels[self.active].is_remote() {
+                    let entry = if self.panels[self.active].is_virtual() {
                         None
                     } else {
                         self.panels[self.active].cursor_entry().cloned()
@@ -2017,7 +2168,7 @@ impl StrelaApp {
                             self.active = k;
                             self.run(ui.ctx(), c);
                         }
-                        PanelAction::ShellMenu { .. } if self.panels[k].is_remote() => {
+                        PanelAction::ShellMenu { .. } if self.panels[k].is_virtual() => {
                             self.active = k;
                         }
                         PanelAction::ShellMenu { background } => {
@@ -2025,14 +2176,14 @@ impl StrelaApp {
                             let shift = ui.input(|i| i.modifiers.shift);
                             self.shell_request = Some((k, background, shift));
                         }
-                        PanelAction::DragStart if self.panels[k].is_remote() => {}
+                        PanelAction::DragStart if self.panels[k].is_virtual() => {}
                         PanelAction::DragStart => {
                             let sources = self.panels[k].targets();
                             if !sources.is_empty() {
                                 self.drag = Some(Drag { sources });
                             }
                         }
-                        PanelAction::OpenInTab(_) if self.panels[k].is_remote() => {}
+                        PanelAction::OpenInTab(_) if self.panels[k].is_virtual() => {}
                         PanelAction::OpenInTab(p) => {
                             self.active = k;
                             self.new_tab(ui.ctx(), k, p);
@@ -2092,9 +2243,10 @@ impl StrelaApp {
                 ui.painter().rect_filled(r, 8.0, theme::surface_2());
             }
             let color = if current { theme::text() } else { theme::text_dim() };
-            let tab_title = match &tab.remote {
-                Some(r) => r.title.clone(),
-                None => folder_name(&tab.path),
+            let tab_title = match (&tab.remote, &tab.archive) {
+                (Some(r), _) => r.title.clone(),
+                (None, Some(a)) => folder_name(&a.file),
+                (None, None) => folder_name(&tab.path),
             };
             let g = crate::panel::truncated(ui, &tab_title, font.clone(), color, r.width() - 40.0);
             ui.painter()
@@ -2170,7 +2322,7 @@ impl StrelaApp {
             .map(|&k| {
                 let p = &self.panels[k];
                 // Серверы не принимают перетаскивание: копируйте через F5/F6.
-                let rect = if p.is_remote() { egui::Rect::NOTHING } else { p.rect };
+                let rect = if p.is_virtual() { egui::Rect::NOTHING } else { p.rect };
                 (rect, p.drop_hover.clone(), p.path.clone())
             })
             .collect();
@@ -2728,6 +2880,56 @@ impl StrelaApp {
                     }
                     buttons(ui, "Создать", false, &mut confirm, &mut keep);
                 }
+                Dialog::Pack {
+                    sources,
+                    dir,
+                    name,
+                    format,
+                    level,
+                } => {
+                    heading(ui, ic::FILE_ZIP, "Упаковать в архив", theme::accent());
+                    ui.label(RichText::new(describe_sources(sources)).color(theme::text()));
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("В папку {}", dir.display()))
+                                .size(theme::fs(12.0))
+                                .color(theme::text_dim()),
+                        )
+                        .truncate(),
+                    );
+                    let r = ui.add(
+                        egui::TextEdit::singleline(name)
+                            .id(egui::Id::unique("dlg-pack"))
+                            .hint_text("Имя архива")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if fresh {
+                        r.request_focus();
+                    }
+                    ui.add_space(6.0);
+                    let before = *format;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Формат").color(theme::text_dim()));
+                        ui.radio_value(format, archive::Format::Zip, "ZIP — откроется везде");
+                        ui.radio_value(format, archive::Format::SevenZ, "7z — сжимает сильнее");
+                    });
+                    if *format != before {
+                        // Расширение следует за форматом.
+                        let stem = match name.rfind('.') {
+                            Some(i) if i > 0 => name[..i].to_string(),
+                            _ => name.clone(),
+                        };
+                        *name = format!("{stem}.{}", format.ext());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Сжатие").color(theme::text_dim()));
+                        for l in archive::Level::ALL {
+                            ui.selectable_value(level, l, l.title());
+                        }
+                    });
+                    buttons(ui, "Упаковать", false, &mut confirm, &mut keep);
+                }
                 Dialog::NewFile { name, .. } => {
                     heading(ui, ic::FILE_PLUS, "Новый файл", theme::accent());
                     let r = ui.add(
@@ -3241,6 +3443,39 @@ impl StrelaApp {
                         false
                     }
                 }
+            }
+            Dialog::Pack {
+                sources,
+                dir,
+                name,
+                format,
+                level,
+            } => {
+                let name = name.trim();
+                if name.is_empty() || name.contains(['\\', '/']) {
+                    self.toast(ctx, "Недопустимое имя архива", true);
+                    return false;
+                }
+                let name = if archive::format_of(Path::new(name)) == Some(*format) {
+                    name.to_string()
+                } else {
+                    format!("{name}.{}", format.ext())
+                };
+                let target = dir.join(&name);
+                if target.exists() {
+                    self.toast(
+                        ctx,
+                        format!("«{name}» уже есть в этой папке: выберите другое имя"),
+                        true,
+                    );
+                    return false;
+                }
+                self.pack_format = *format;
+                self.pack_level = *level;
+                archive::start_pack(&mut self.jobs, sources.clone(), target, *level, self.ops.copy.clone());
+                self.panels[a].marked.clear();
+                self.toast(ctx, format!("Упаковка в «{name}» — ход в полосе заданий"), false);
+                true
             }
             Dialog::NewFile { dir, name } => {
                 let name = name.trim();
