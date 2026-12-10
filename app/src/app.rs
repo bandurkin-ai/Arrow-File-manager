@@ -1365,6 +1365,12 @@ impl StrelaApp {
                             .family(theme::semibold())
                             .size(theme::fs(15.0))
                             .color(theme::text()),
+                    )
+                    .on_hover_text(format!("Стрела {}", crate::VERSION));
+                    ui.label(
+                        RichText::new(crate::VERSION)
+                            .size(theme::fs(11.0))
+                            .color(theme::text_faint()),
                     );
                     ui.add_space(12.0);
 

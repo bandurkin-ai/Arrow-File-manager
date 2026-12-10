@@ -30,6 +30,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Версия: MAJOR.MINOR из Cargo.toml + номер сборки, например 0.2.57.
+      # Main выкладывается под своим тегом v0.2.57, старые релизы не перезаписываются.
+      - name: Номер версии
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)\.\d+"' | Select-Object -First 1
+          if (-not $m) { Write-Output "::error::нет version в Cargo.toml"; exit 1 }
+          $v = "{0}.{1}.${{ github.run_number }}" -f $m.Matches[0].Groups[1].Value, $m.Matches[0].Groups[2].Value
+          "STRELA_VERSION=$v" >> $env:GITHUB_ENV
+          Write-Output "Версия $v"
+
       - name: Тесты (ядро и интерфейс)
         run: |
           cargo test --workspace 2>&1 | Tee-Object test.log
@@ -125,7 +135,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Strela
+          name: Strela-${{ env.STRELA_VERSION }}
           path: |
             Strela.exe
             screenshot-*.png
@@ -134,12 +144,15 @@ jobs:
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name == 'main' && 'latest' || 'preview' }}
-          name: ${{ github.ref_name == 'main' && 'Стрела — файловый менеджер' || 'Стрела — тестовая сборка' }}
+          # main — новый релиз v0.2.N на каждую сборку (помечается «Latest»);
+          # другие ветки — один тестовый релиз preview, перезаписывается.
+          tag_name: ${{ github.ref_name == 'main' && format('v{0}', env.STRELA_VERSION) || 'preview' }}
+          name: ${{ github.ref_name == 'main' && format('Стрела {0}', env.STRELA_VERSION) || format('Стрела {0} — тестовая сборка ({1})', env.STRELA_VERSION, github.ref_name) }}
           prerelease: ${{ github.ref_name != 'main' }}
+          make_latest: ${{ github.ref_name == 'main' && 'true' || 'false' }}
           target_commitish: ${{ github.sha }}
           body: |
-            Сборка №${{ github.run_number }} · ветка `${{ github.ref_name }}` · коммит ${{ github.sha }}
+            Версия **${{ env.STRELA_VERSION }}** · ветка `${{ github.ref_name }}` · коммит ${{ github.sha }}
 
             Один файл `Strela.exe`, установка не нужна (Windows 10/11 x64).
 
@@ -148,6 +161,9 @@ jobs:
             | Размер папки | **Пробел** на папке (все папки — **Alt+Shift+Enter**) |
             | Копировать / переместить | **F5** / **F6** или перетащить мышью (с **Shift** — переместить) |
             | Robocopy со всеми ключами | **Shift+F5**: флажки и поля для всех 96 ключей, готовые наборы, журнал |
+            | FTP / FTPS / SFTP | **Ctrl+N**: сервер открывается в панели, копирование F5/F6 как с диском, докачка |
+            | Редактор | **F4**: вкладки, подсветка, поиск и замена, кодировки |
+            | Инструменты | **F10**: ссылки, хеши, сравнение, атрибуты и права, упрямое удаление, диски |
             | Очередь, пауза, лимит скорости | кнопки на полосе задания; «сразу, вне очереди» в окне копирования |
             | Массовое переименование | **Ctrl+M**: маска, счётчик, регулярки, дата из EXIF, предпросмотр |
             | Отмена | **Ctrl+Z**: переименование, перемещение, копирование, корзина |
