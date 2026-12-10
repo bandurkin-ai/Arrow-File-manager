@@ -19,6 +19,12 @@ mod tools_ui;
 
 use std::path::{Path, PathBuf};
 
+/// Номер версии: в CI — `0.2.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
+pub const VERSION: &str = match option_env!("STRELA_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 fn icon() -> egui::IconData {
     egui::IconData {
         rgba: include_bytes!("../assets/icon64.rgba").to_vec(),

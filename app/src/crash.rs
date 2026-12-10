@@ -17,7 +17,7 @@ pub fn install(dir: PathBuf) {
         let main = thread.name() == Some("main");
         let text = format!(
             "Стрела {} — сбой\n{}\nпоток: {}\n\n{}\n",
-            env!("CARGO_PKG_VERSION"),
+            crate::VERSION,
             info,
             thread.name().unwrap_or("?"),
             std::backtrace::Backtrace::force_capture()
