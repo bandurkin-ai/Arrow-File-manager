@@ -29,7 +29,6 @@ jobs:
           rustc --version
 
       - uses: Swatinem/rust-cache@v2
-        with:
 
       - name: Тесты (ядро и интерфейс)
         run: |
