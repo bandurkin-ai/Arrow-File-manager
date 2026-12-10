@@ -336,6 +336,21 @@ pub fn icon(icon: &str) -> egui::RichText {
 }
 
 /// Иконка + текст одной строкой с разными шрифтами.
+/// Ряд кнопок, прижатый вправо, высотой ровно в кнопку.
+///
+/// Голый `with_layout(right_to_left(Center))` в вертикальном окне забирает всю
+/// оставшуюся высоту и центрирует кнопки по ней: диалог раздувается до прошлого
+/// размера и дрожит. Здесь высота ряда задана явно.
+pub fn right_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let h = ui.spacing().interact_size.y.max(32.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), h),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    )
+    .inner
+}
+
 pub fn icon_job(icon: &str, text: &str, size: f32, icon_color: Color32, text_color: Color32) -> egui::text::LayoutJob {
     let mut j = egui::text::LayoutJob::default();
     j.append(
@@ -562,6 +577,25 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn button_row_does_not_eat_window_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 900.0))),
+            ..Default::default()
+        };
+        let mut h = 0.0;
+        let mut full = ctx.run_ui(input, |ui| {
+            let top = ui.cursor().top();
+            right_row(ui, |ui| {
+                let _ = ui.button("Ок");
+            });
+            h = ui.cursor().top() - top;
+        });
+        full.textures_delta.clear();
+        assert!(h < 60.0, "ряд кнопок занял {h}");
+    }
 
     #[test]
     fn view_is_clamped_and_old_settings_still_load() {

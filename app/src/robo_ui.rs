@@ -267,7 +267,7 @@ impl RoboDialog {
             });
 
         ui.add_space(2.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        theme::right_row(ui, |ui| {
             let fill = if self.opts.dangerous() {
                 Color32::from_rgb(0xC9, 0x3C, 0x3C)
             } else {
@@ -482,7 +482,7 @@ pub fn log_ui(ui: &mut Ui, job: &Job) -> bool {
                     }
                 });
         });
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::right_row(ui, |ui| {
         if ui
             .add(egui::Button::new("Закрыть").min_size(egui::vec2(90.0, 32.0)))
             .clicked()

@@ -242,10 +242,13 @@ impl Tool {
     }
 }
 
-const HEAD_H: f32 = 62.0;
-const FORM_H: f32 = 230.0;
-const ACTIONS_H: f32 = 150.0;
-const LOG_H: f32 = 170.0;
+/// Высота рабочей части окна (список слева, форма и журнал справа).
+/// Постоянна, чтобы окно не дёргалось при смене инструмента.
+const BODY_H: f32 = 400.0;
+/// Поля формы длиннее этого прокручиваются.
+const FIELDS_MAX_H: f32 = 200.0;
+/// Журналу остаётся не меньше этого.
+const LOG_MIN_H: f32 = 120.0;
 
 /// Добирает высоту до `h` от `top`, чтобы раскладка не прыгала.
 fn pad_to(ui: &mut Ui, top: f32, h: f32) {
@@ -735,8 +738,8 @@ impl ToolsDialog {
                 ui.set_width(230.0);
                 egui::ScrollArea::vertical()
                     .id_salt("tools-list")
-                    .max_height(HEAD_H + FORM_H + ACTIONS_H)
-                    .min_scrolled_height(HEAD_H + FORM_H + ACTIONS_H)
+                    .max_height(BODY_H)
+                    .min_scrolled_height(BODY_H)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(226.0);
@@ -766,12 +769,21 @@ impl ToolsDialog {
             });
             ui.vertical(|ui| {
                 ui.set_width(600.0);
+                let top = ui.cursor().top();
                 self.form(ui, &mut out, running);
+                // Журнал занимает остаток колонки: ни пустот под формой, ни отдельной панели снизу.
+                let rest = top + BODY_H - ui.cursor().top();
+                if !matches!(self.tool, Tool::Robocopy | Tool::Sync) {
+                    self.log_ui(ui, rest.max(LOG_MIN_H));
+                }
+                pad_to(ui, top, BODY_H);
             });
         });
-        self.log_ui(ui);
-        ui.horizontal(|ui| {
-            if ui.button("Закрыть").clicked() {
+        theme::right_row(ui, |ui| {
+            if ui
+                .add(egui::Button::new("Закрыть").min_size(egui::vec2(90.0, 32.0)))
+                .clicked()
+            {
                 out = Outcome::Close;
             }
         });
@@ -780,7 +792,6 @@ impl ToolsDialog {
 
     fn form(&mut self, ui: &mut Ui, out: &mut Outcome, running: bool) {
         let tool = self.tool;
-        let top = ui.cursor().top();
         ui.label(
             RichText::new(tool.title())
                 .family(theme::semibold())
@@ -792,19 +803,15 @@ impl ToolsDialog {
                 .size(theme::fs(12.5))
                 .color(theme::text_dim()),
         );
-        // Высота каждого участка постоянна: иначе окно по центру экрана дёргается при каждой смене текста.
-        pad_to(ui, top, HEAD_H);
         egui::ScrollArea::vertical()
             .id_salt("tools-form")
-            .max_height(FORM_H)
-            .min_scrolled_height(FORM_H)
-            .auto_shrink([false, false])
+            .max_height(FIELDS_MAX_H)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_width(590.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.add_enabled_ui(!running, |ui| self.fields(ui));
             });
-        let actions_top = ui.cursor().top();
         if tool == Tool::Robocopy {
             if ui
                 .button(theme::icon_job(
@@ -818,7 +825,6 @@ impl ToolsDialog {
             {
                 *out = Outcome::Robocopy;
             }
-            pad_to(ui, actions_top, ACTIONS_H);
             return;
         }
         if tool == Tool::Sync {
@@ -834,7 +840,6 @@ impl ToolsDialog {
             {
                 *out = Outcome::Sync;
             }
-            pad_to(ui, actions_top, ACTIONS_H);
             return;
         }
         if !self.error.is_empty() {
@@ -898,7 +903,6 @@ impl ToolsDialog {
                 }
             }
         });
-        pad_to(ui, actions_top, ACTIONS_H);
     }
 
     fn path_row(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
@@ -1156,17 +1160,18 @@ impl ToolsDialog {
         ui.add(egui::Label::new(RichText::new(stage).size(theme::fs(11.5)).color(theme::text_faint())).truncate());
     }
 
-    fn log_ui(&mut self, ui: &mut Ui) {
-        if matches!(self.tool, Tool::Robocopy | Tool::Sync) {
-            return;
-        }
+    /// Журнал ровно высотой `h`, вместе с рамкой.
+    fn log_ui(&mut self, ui: &mut Ui, h: f32) {
+        const PAD: i8 = 8;
         egui::Frame::new()
             .fill(theme::surface_2())
             .stroke(Stroke::new(1.0, theme::border()))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(8))
+            .inner_margin(egui::Margin::same(PAD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.set_height(h - 2.0 * (f32::from(PAD) + 1.0));
+                ui.spacing_mut().item_spacing.y = 6.0;
                 let head = match &self.running {
                     Some(r) => {
                         let state = if self.is_running() {
@@ -1178,16 +1183,35 @@ impl ToolsDialog {
                     }
                     None => "Ход работы".to_string(),
                 };
-                ui.add(egui::Label::new(RichText::new(head).size(theme::fs(12.5)).color(theme::text_dim())).truncate());
+                let can_copy = self.sink.as_ref().is_some_and(Sink::is_done) && !self.log.is_empty();
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 150.0).max(40.0);
+                    ui.allocate_ui(egui::vec2(w, 18.0), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(head).size(theme::fs(12.5)).color(theme::text_dim()))
+                                .truncate(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(can_copy, egui::Button::new("Скопировать журнал").small())
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.log.join("\n"));
+                        }
+                    });
+                });
                 self.progress_ui(ui);
+                let rest = ui.available_height().max(20.0);
                 egui::ScrollArea::vertical()
                     .id_salt("tools-log")
-                    .max_height(LOG_H)
-                    .min_scrolled_height(LOG_H)
+                    .max_height(rest)
+                    .min_scrolled_height(rest)
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         if self.dropped > 0 {
                             ui.label(
                                 RichText::new(format!("… ещё {} строк выше скрыто", self.dropped))
@@ -1201,13 +1225,6 @@ impl ToolsDialog {
                             ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(theme::text()));
                         }
                     });
-                let can_copy = self.sink.as_ref().is_some_and(Sink::is_done) && !self.log.is_empty();
-                if ui
-                    .add_enabled(can_copy, egui::Button::new("Скопировать журнал").small())
-                    .clicked()
-                {
-                    ui.ctx().copy_text(self.log.join("\n"));
-                }
             });
     }
 }

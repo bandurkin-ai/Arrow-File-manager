@@ -1323,7 +1323,7 @@ impl Editor {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::unique("ed-dialog"))
+        let modal = egui::Modal::new(egui::Id::unique(("ed-dialog", std::mem::discriminant(&dialog))))
             .backdrop_color(egui::Color32::from_black_alpha(110))
             .frame(
                 egui::Frame::new()
@@ -1331,13 +1331,13 @@ impl Editor {
                     .stroke(Stroke::new(1.0, theme::border()))
                     .corner_radius(CornerRadius::same(12))
                     .shadow(ctx.global_style().visuals.window_shadow)
-                    .inner_margin(Margin::same(20)),
+                    .inner_margin(Margin::same(16)),
             );
         let mut keep = true;
         let mut next: Option<Dialog> = None;
         let resp = modal.show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
             match &mut dialog {
                 Dialog::CloseTab(idx) => {
                     let idx = *idx;
@@ -1495,7 +1495,7 @@ enum Choice {
 fn three_buttons(ui: &mut Ui, primary: &str, second: &str) -> Choice {
     let mut c = Choice::None;
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::right_row(ui, |ui| {
         if ui
             .add(
                 egui::Button::new(
@@ -1528,7 +1528,7 @@ fn three_buttons(ui: &mut Ui, primary: &str, second: &str) -> Choice {
 
 fn dialog_buttons(ui: &mut Ui, ok_text: &str, danger: bool, ok: &mut bool, cancel: &mut bool) {
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::right_row(ui, |ui| {
         let fill = if danger {
             egui::Color32::from_rgb(0xC9, 0x3C, 0x3C)
         } else {
