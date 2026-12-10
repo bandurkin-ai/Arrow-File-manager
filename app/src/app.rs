@@ -2727,7 +2727,7 @@ impl StrelaApp {
         let mut open_sync = false;
         let mut sync_plan: Option<strela_core::dircmp::Plan> = None;
 
-        let modal = egui::Modal::new(egui::Id::unique("dialog"))
+        let modal = egui::Modal::new(egui::Id::unique(("dialog", std::mem::discriminant(&dialog))))
             .backdrop_color(Color32::from_black_alpha(110))
             .frame(
                 egui::Frame::new()
@@ -2735,7 +2735,7 @@ impl StrelaApp {
                     .stroke(Stroke::new(1.0, theme::border()))
                     .corner_radius(CornerRadius::same(12))
                     .shadow(ctx.global_style().visuals.window_shadow)
-                    .inner_margin(egui::Margin::same(20)),
+                    .inner_margin(egui::Margin::same(16)),
             );
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let resp = modal.show(ctx, |ui| {
@@ -2753,7 +2753,7 @@ impl StrelaApp {
                 Dialog::Transfer { .. } | Dialog::Conflict { .. } => 560.0,
                 _ => 460.0,
             });
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
             match &mut dialog {
                 Dialog::Transfer {
                     kind,
@@ -3249,7 +3249,7 @@ impl StrelaApp {
                                 }
                             });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::right_row(ui, |ui| {
                         if ui.button("Закрыть").clicked() {
                             keep = false;
                         }
@@ -4007,7 +4007,7 @@ fn heading(ui: &mut Ui, icon: &str, title: &str, color: Color32) {
 
 fn buttons(ui: &mut Ui, ok: &str, danger: bool, confirm: &mut bool, keep: &mut bool) {
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::right_row(ui, |ui| {
         let fill = if danger {
             Color32::from_rgb(0xC9, 0x3C, 0x3C)
         } else {
