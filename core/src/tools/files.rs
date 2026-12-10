@@ -143,7 +143,7 @@ pub(super) fn run_hashes(paths: &[PathBuf], algos: &[HashAlgo], sink: &Sink) -> 
 }
 
 /// Первое различие двух потоков: `None` — одинаковы.
-fn first_difference(a: &Path, b: &Path, cancel: &dyn Fn() -> bool) -> io::Result<Option<u64>> {
+pub fn first_difference(a: &Path, b: &Path, cancel: &dyn Fn() -> bool) -> io::Result<Option<u64>> {
     let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     let mut offset = 0u64;

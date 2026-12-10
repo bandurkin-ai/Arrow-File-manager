@@ -14,6 +14,7 @@ mod remote_ui;
 mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
+mod sync_ui;
 mod theme;
 mod tools_ui;
 
@@ -54,6 +55,7 @@ fn parse_args() -> app::Options {
         measure: false,
         robocopy: false,
         tools: None,
+        sync: false,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -79,6 +81,7 @@ fn parse_args() -> app::Options {
             "--measure" => opts.measure = true,
             "--robocopy" => opts.robocopy = true,
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
+            "--sync" => opts.sync = true,
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,
