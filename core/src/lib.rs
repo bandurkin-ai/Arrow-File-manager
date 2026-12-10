@@ -2,6 +2,7 @@
 //! в фоновых потоках с прогрессом и отменой. Не зависит от GUI.
 
 pub mod archive;
+pub mod dircmp;
 pub mod dirsize;
 pub mod drives;
 pub mod guard;

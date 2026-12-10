@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use exec::{exec, oem_to_string};
-pub use files::{compare_paths, hash_file, hash_file_progress, select, Filter, HashAlgo};
+pub use files::{compare_paths, first_difference, hash_file, hash_file_progress, select, Filter, HashAlgo};
 
 /// Куда действие пишет строки хода работы; из окна можно отменить.
 #[derive(Clone, Default)]

@@ -14,10 +14,17 @@ mod remote_ui;
 mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
+mod sync_ui;
 mod theme;
 mod tools_ui;
 
 use std::path::{Path, PathBuf};
+
+/// Номер версии: в CI — `0.2.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
+pub const VERSION: &str = match option_env!("STRELA_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 fn icon() -> egui::IconData {
     egui::IconData {
@@ -54,6 +61,7 @@ fn parse_args() -> app::Options {
         measure: false,
         robocopy: false,
         tools: None,
+        sync: false,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -79,6 +87,7 @@ fn parse_args() -> app::Options {
             "--measure" => opts.measure = true,
             "--robocopy" => opts.robocopy = true,
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
+            "--sync" => opts.sync = true,
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,

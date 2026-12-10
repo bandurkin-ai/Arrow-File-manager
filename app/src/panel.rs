@@ -90,6 +90,8 @@ pub struct Panel {
     loaded_path: PathBuf,
     pending_select: Option<String>,
     scroll_to_cursor: bool,
+    /// Смещение прокрутки списка с прошлого кадра: по нему ставим новое сразу, без анимации.
+    list_offset: f32,
     typeahead: String,
     typeahead_at: f64,
     pub space: (Option<u64>, Option<u64>),
@@ -165,6 +167,7 @@ impl Panel {
             loaded_path: PathBuf::new(),
             pending_select: None,
             scroll_to_cursor: true,
+            list_offset: 0.0,
             typeahead: String::new(),
             typeahead_at: 0.0,
             space: (None, None),
@@ -1370,13 +1373,31 @@ impl Panel {
         let mut drop_hover = None;
         let mut drag_row = None;
         let mut open_in_tab = None;
-        egui::ScrollArea::vertical()
+        // Курсор показываем, выставляя смещение до кадра: `scroll_to_rect` срабатывает лишь
+        // со следующего кадра и ещё и анимирует прокрутку — при выходе из папки список
+        // сначала мелькал со старым смещением, а потом «доезжал» до нужной строки.
+        let mut area = egui::ScrollArea::vertical();
+        if let Some(c) = scroll_to {
+            let row_h = theme::row_h();
+            let (top, bottom) = (c as f32 * row_h, (c + 1) as f32 * row_h);
+            let mut off = self.list_offset;
+            if top < off {
+                off = top;
+            } else if bottom > off + height {
+                off = bottom - height;
+            }
+            let max = (total as f32 * row_h - height).max(0.0);
+            area = area.vertical_scroll_offset(off.clamp(0.0, max));
+        }
+        let mut view_top = self.list_offset;
+        area
             .id_salt((id, "rows"))
             .max_height(height)
             .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 ui.set_height(theme::row_h() * total as f32);
+                view_top = viewport.min.y;
                 // Фон списка (под строками): правый щелчок — меню папки.
                 // Только в пределах своей панели: clip_rect по горизонтали не обрезан, и фон
                 // правой панели перехватывал бы щелчки по левой.
@@ -1387,13 +1408,6 @@ impl Panel {
                 let top = ui.min_rect().top();
                 let left = ui.min_rect().left();
                 let width = ui.available_width().max(ui.min_rect().width());
-                if let Some(c) = scroll_to {
-                    let r = Rect::from_min_size(
-                        egui::pos2(left, top + c as f32 * theme::row_h()),
-                        egui::vec2(width, theme::row_h()),
-                    );
-                    ui.scroll_to_rect(r, None);
-                }
                 let first = (viewport.min.y / theme::row_h()).floor().max(0.0) as usize;
                 let last = ((viewport.max.y / theme::row_h()).ceil() as usize + 1).min(total);
                 for row in first..last {
@@ -1449,6 +1463,7 @@ impl Panel {
                     });
                 }
             });
+        self.list_offset = view_top;
         self.drop_hover = drop_hover;
         if let Some(p) = open_in_tab {
             actions.push(PanelAction::OpenInTab(p));

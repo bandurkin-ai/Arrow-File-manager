@@ -20,6 +20,7 @@ use crate::panel::{Panel, PanelAction};
 use crate::preview::Preview;
 use crate::remote_ui::{self, ConnDialog};
 use crate::robo_ui::{self, RoboDialog};
+use crate::sync_ui::{self, SyncDialog};
 use crate::theme;
 use crate::theme::ThemeMode;
 use crate::tools_ui::{self, ToolsDialog};
@@ -144,6 +145,8 @@ pub struct Options {
     pub robocopy: bool,
     /// Открыть «Инструменты» на инструменте с этим номером (для скриншотов).
     pub tools: Option<usize>,
+    /// Сразу открыть «Синхронизацию папок» (для скриншотов).
+    pub sync: bool,
     /// Для скриншотов: очередь заданий, массовое переименование, настройки, конфликт, удаление.
     pub demo_queue: bool,
     pub mass_rename: bool,
@@ -221,6 +224,7 @@ enum Dialog {
     Connections(Box<ConnDialog>),
     Robocopy(Box<RoboDialog>),
     Tools(Box<ToolsDialog>),
+    Sync(Box<SyncDialog>),
     /// Журнал задачи Robocopy с этим номером.
     RoboLog(u64),
     /// Упаковать `sources` в архив в папке `dir`.
@@ -337,6 +341,11 @@ pub struct StrelaApp {
     robo_on_start: bool,
     /// `--tools N`: открыть окно «Инструменты».
     tools_on_start: Option<usize>,
+    /// `--sync`: открыть синхронизацию папок.
+    sync_on_start: bool,
+    /// Последние настройки синхронизации папок (на время работы программы).
+    sync_opts: strela_core::dircmp::CmpOptions,
+    sync_mode: strela_core::dircmp::Mode,
     ops: OpsSettings,
     rename_rule: strela_core::rename::RenameRule,
     connections: Vec<Profile>,
@@ -486,6 +495,7 @@ impl StrelaApp {
             measure: false,
             robocopy: false,
             tools: None,
+            sync: false,
             demo_queue: opts.demo_queue,
             mass_rename: opts.mass_rename,
             settings: opts.settings,
@@ -516,6 +526,9 @@ impl StrelaApp {
             pack_format: archive::Format::Zip,
             pack_level: archive::Level::Normal,
             tools_on_start: opts.tools,
+            sync_on_start: opts.sync,
+            sync_opts: Default::default(),
+            sync_mode: Default::default(),
             active: if opts.select.is_some() || opts.measure {
                 0
             } else {
@@ -837,6 +850,16 @@ impl StrelaApp {
                     checked_dest: String::new(),
                     disks: String::new(),
                 });
+            }
+            Cmd::SyncDirs => {
+                if self.panels[0].is_remote() || self.panels[1].is_remote() {
+                    self.toast(ctx, "Синхронизация — только для папок на дисках, не на сервере", true);
+                    return;
+                }
+                let (l, r) = (self.panels[0].path.clone(), self.panels[1].path.clone());
+                let mut d = SyncDialog::new(l, r, self.sync_opts.clone(), self.sync_mode);
+                d.start(ctx);
+                self.open_dialog(Dialog::Sync(Box::new(d)));
             }
             Cmd::Robocopy => {
                 let sources = self.panels[a].targets();
@@ -1491,6 +1514,12 @@ impl StrelaApp {
                             .family(theme::semibold())
                             .size(theme::fs(15.0))
                             .color(theme::text()),
+                    )
+                    .on_hover_text(format!("Стрела {}", crate::VERSION));
+                    ui.label(
+                        RichText::new(crate::VERSION)
+                            .size(theme::fs(11.0))
+                            .color(theme::text_faint()),
                     );
                     ui.add_space(12.0);
 
@@ -2691,6 +2720,8 @@ impl StrelaApp {
         let mut keep = true;
         let mut confirm = false;
         let mut open_robo = false;
+        let mut open_sync = false;
+        let mut sync_plan: Option<strela_core::dircmp::Plan> = None;
 
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .backdrop_color(Color32::from_black_alpha(110))
@@ -2708,6 +2739,7 @@ impl StrelaApp {
                 Dialog::Search { .. } => 680.0,
                 Dialog::Robocopy(_) => 800.0,
                 Dialog::Tools(_) => 900.0,
+                Dialog::Sync(_) => (ctx.content_rect().width() - 80.0).clamp(640.0, 1100.0),
                 Dialog::Connections(_) => 720.0,
                 Dialog::RoboLog(_) => 860.0,
                 Dialog::MassRename(_) => 760.0,
@@ -3097,7 +3129,19 @@ impl StrelaApp {
                         keep = false;
                         open_robo = true;
                     }
+                    tools_ui::Outcome::Sync => {
+                        keep = false;
+                        open_sync = true;
+                    }
                     tools_ui::Outcome::Stay => {}
+                },
+                Dialog::Sync(d) => match d.ui(ui) {
+                    sync_ui::Outcome::Stay => {}
+                    sync_ui::Outcome::Close => keep = false,
+                    sync_ui::Outcome::Run(plan) => {
+                        keep = false;
+                        sync_plan = Some(plan);
+                    }
                 },
                 Dialog::RoboLog(id) => match self.jobs.jobs().iter().find(|j| j.id == *id) {
                     Some(job) => {
@@ -3224,6 +3268,7 @@ impl StrelaApp {
                 Dialog::Shortcuts
                     | Dialog::Robocopy(_)
                     | Dialog::Tools(_)
+                    | Dialog::Sync(_)
                     | Dialog::RoboLog(_)
                     | Dialog::Settings(_)
                     | Dialog::Appearance { .. }
@@ -3262,12 +3307,52 @@ impl StrelaApp {
             if let Dialog::Tools(d) = &dialog {
                 d.cancel();
             }
+            if let Dialog::Sync(d) = &dialog {
+                d.cancel();
+                self.sync_opts = d.opts.clone();
+                self.sync_mode = d.mode;
+            }
         }
         if keep {
             self.dialog = Some(dialog);
         }
         if open_robo {
             self.run(ctx, Cmd::Robocopy);
+        }
+        if open_sync {
+            self.run(ctx, Cmd::SyncDirs);
+        }
+        if let Some(plan) = sync_plan {
+            self.start_sync(ctx, plan);
+        }
+    }
+
+    /// Синхронизация папок: копирование в обе стороны обычной очередью (с заменой), лишнее — в корзину.
+    fn start_sync(&mut self, ctx: &egui::Context, plan: strela_core::dircmp::Plan) {
+        let (l, r) = (self.panels[0].path.clone(), self.panels[1].path.clone());
+        let mut n = 0;
+        for (pairs, dest) in [(plan.to_right, r), (plan.to_left, l)] {
+            if pairs.is_empty() {
+                continue;
+            }
+            let mut opts = self.ops.copy.clone();
+            // Что заменять, человек уже выбрал в окне построчно.
+            opts.conflict = Conflict::Overwrite;
+            let sources = pairs.iter().map(|p| p.0.clone()).collect();
+            let mut spec = JobSpec::new(JobKind::Copy, sources, Some(dest), opts);
+            spec.pairs = Some(pairs);
+            self.jobs.start_spec(spec);
+            n += 1;
+        }
+        if !plan.delete.is_empty() {
+            let mut opts = self.ops.copy.clone();
+            opts.immediate = true;
+            self.jobs
+                .start_spec(JobSpec::new(JobKind::Trash, plan.delete, None, opts));
+            n += 1;
+        }
+        if n > 0 {
+            self.toast(ctx, "Синхронизация запущена: ход — в очереди заданий внизу", false);
         }
     }
 
@@ -3322,7 +3407,7 @@ impl StrelaApp {
             return done;
         }
         match dialog {
-            Dialog::Connections(_) | Dialog::Tools(_) => true,
+            Dialog::Connections(_) | Dialog::Tools(_) | Dialog::Sync(_) => true,
             Dialog::Transfer {
                 kind,
                 sources,
@@ -3613,6 +3698,10 @@ impl eframe::App for StrelaApp {
                     d.pick(tools_ui::Tool::by_index(n));
                 }
             }
+        }
+        if self.sync_on_start && !self.panels[0].is_loading() && !self.panels[1].is_loading() {
+            self.sync_on_start = false;
+            self.run(ctx, Cmd::SyncDirs);
         }
         if self.robo_on_start && !self.panels[0].is_loading() {
             self.robo_on_start = false;

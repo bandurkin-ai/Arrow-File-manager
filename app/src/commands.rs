@@ -57,6 +57,7 @@ pub enum Cmd {
     Connections,
     Disconnect,
     Tools,
+    SyncDirs,
     Pack,
     Unpack,
 }
@@ -141,6 +142,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         TEXT_AA,
         "Ctrl+Shift+,",
         "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
+    ),
+    cmd!(
+        SyncDirs,
+        "Синхронизировать папки левой и правой панели",
+        FOLDERS,
+        "Ctrl+F10",
+        "sync synchronize compare diff сравнить синхронизация каталоги папки зеркало различия новее"
     ),
     cmd!(
         Tools,
@@ -388,6 +396,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND, Key::W, Cmd::CloseTab),
     (Modifiers::COMMAND, Key::Tab, Cmd::NextTab),
     (Modifiers::NONE, Key::F9, Cmd::Theme),
+    (Modifiers::COMMAND, Key::F10, Cmd::SyncDirs),
     (Modifiers::NONE, Key::F10, Cmd::Tools),
     (Modifiers::SHIFT, Key::Delete, Cmd::Delete),
     (Modifiers::NONE, Key::Delete, Cmd::Trash),
