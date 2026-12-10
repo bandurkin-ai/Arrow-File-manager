@@ -586,13 +586,14 @@ mod view_tests {
             ..Default::default()
         };
         let mut h = 0.0;
-        let _ = ctx.run_ui(input, |ui| {
+        let mut full = ctx.run_ui(input, |ui| {
             let top = ui.cursor().top();
             right_row(ui, |ui| {
                 let _ = ui.button("Ок");
             });
             h = ui.cursor().top() - top;
         });
+        full.textures_delta.clear();
         assert!(h < 60.0, "ряд кнопок занял {h}");
     }
 
