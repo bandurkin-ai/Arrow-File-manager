@@ -73,11 +73,13 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         // каждому файлу. Отдельный запрос нужен только ссылкам: для них берём свойства цели.
         let Ok(own) = item.metadata() else { continue };
         let md = if own.file_type().is_symlink() {
-            fs::metadata(&path).unwrap_or(own)
+            fs::metadata(&path).unwrap_or_else(|_| own.clone())
         } else {
-            own
+            own.clone()
         };
-        let hidden = is_hidden(&md, &name);
+        // Ссылка скрыта, если скрыта она сама или её цель. Старые системные junction вроде
+        // «Мои документы\Моя музыка» — скрытые и системные, а их цель (Музыка) — нет.
+        let hidden = is_hidden(&own, &name) || is_hidden(&md, &name);
         if hidden && !show_hidden {
             continue;
         }
@@ -101,6 +103,32 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         });
     }
     Ok(out)
+}
+
+/// Папка, на которую указывает ссылка (symlink или junction), — если `path` такая ссылка.
+///
+/// Нужна для системных junction вроде «Documents\My Music»: читать их список Windows запрещает
+/// (Deny List Folder для Everyone), а цель (`%USERPROFILE%\Music`) открывается свободно.
+pub fn link_target_dir(path: &Path) -> Option<PathBuf> {
+    if !fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let t = fs::read_link(path).ok()?;
+    let t = if t.is_relative() { path.parent()?.join(t) } else { t };
+    let t = strip_verbatim(t);
+    fs::metadata(&t).ok()?.is_dir().then_some(t)
+}
+
+/// `\\?\C:\…` → `C:\…`, `\\?\UNC\srv\…` → `\\srv\…`: в панели путь показывается как обычно.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
 }
 
 /// Нижний регистр одного знака. Кириллица — без обращения к таблицам Юникода: русские имена
@@ -191,6 +219,37 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\Users\m\Music")),
+            PathBuf::from(r"C:\Users\m\Music")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share")),
+            PathBuf::from(r"\\srv\share")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\Volume{x}\")),
+            PathBuf::from(r"\\?\Volume{x}\")
+        );
+        assert_eq!(strip_verbatim(PathBuf::from("/home/a")), PathBuf::from("/home/a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_target() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("Music")).unwrap();
+        std::os::unix::fs::symlink("Music", t.path().join("My Music")).unwrap();
+        assert_eq!(
+            link_target_dir(&t.path().join("My Music")),
+            Some(t.path().join("Music"))
+        );
+        assert_eq!(link_target_dir(&t.path().join("Music")), None);
+        assert_eq!(link_target_dir(&t.path().join("nope")), None);
+    }
 
     #[test]
     fn natural() {
