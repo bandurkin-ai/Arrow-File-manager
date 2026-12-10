@@ -18,7 +18,7 @@ fn run(l: &Path, r: &Path, o: &CmpOptions) -> Vec<Item> {
     compare(l, r, o, &no, &Counter::default()).unwrap()
 }
 
-fn state_of<'a>(v: &'a [Item], rel: &str) -> Option<State> {
+fn state_of(v: &[Item], rel: &str) -> Option<State> {
     v.iter().find(|i| i.rel == rel).map(|i| i.state)
 }
 

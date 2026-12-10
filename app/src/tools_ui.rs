@@ -12,6 +12,7 @@ use crate::theme;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Robocopy,
+    Sync,
     Link,
     CreateFile,
     Sparse,
@@ -46,7 +47,7 @@ pub enum Tool {
 }
 
 pub const GROUPS: &[(&str, &[Tool])] = &[
-    ("Копирование", &[Tool::Robocopy, Tool::Shadow]),
+    ("Копирование", &[Tool::Robocopy, Tool::Sync, Tool::Shadow]),
     (
         "Ссылки и файлы",
         &[
@@ -111,6 +112,7 @@ impl Tool {
     pub fn title(self) -> &'static str {
         match self {
             Tool::Robocopy => "Robocopy (все ключи)",
+            Tool::Sync => "Синхронизировать папки панелей",
             Tool::Link => "Ссылки: символическая, жёсткая, junction",
             Tool::CreateFile => "Создать файл заданного размера",
             Tool::Sparse => "Разреженные файлы",
@@ -148,6 +150,7 @@ impl Tool {
     fn icon(self) -> &'static str {
         match self {
             Tool::Robocopy => ic::ROCKET_LAUNCH,
+            Tool::Sync => ic::FOLDERS,
             Tool::Link => ic::LINK,
             Tool::CreateFile => ic::FILE_PLUS,
             Tool::Sparse => ic::FILE_DASHED,
@@ -180,6 +183,9 @@ impl Tool {
     fn help(self) -> &'static str {
         match self {
             Tool::Robocopy => "Копирование и зеркалирование со всеми ключами Robocopy.",
+            Tool::Sync => {
+                "Сравнить левую и правую панели построчно: что новее, чего не хватает, что лишнее — и выровнять (Ctrl+F10)."
+            }
             Tool::Link => "Создаёт ссылку на файл или папку. Символические ссылки и junction в Windows могут требовать прав администратора.",
             Tool::CreateFile => "Создаёт файл нужного размера. Разреженный занимает на диске почти ничего, пока в него не запишут данные.",
             Tool::Sparse => "Включает или снимает признак «разреженный» у файлов.",
@@ -258,6 +264,8 @@ pub enum Outcome {
     Close,
     /// Открыть окно Robocopy.
     Robocopy,
+    /// Открыть синхронизацию папок.
+    Sync,
 }
 
 pub struct ToolsDialog {
@@ -476,6 +484,7 @@ impl ToolsDialog {
     pub fn action(&self, preview: bool) -> Result<Action, String> {
         Ok(match self.tool {
             Tool::Robocopy => return Err("Откройте Robocopy кнопкой".into()),
+            Tool::Sync => return Err("Откройте синхронизацию кнопкой".into()),
             Tool::Link => {
                 Self::need_text(&self.a, "имя ссылки")?;
                 Self::need_text(&self.b, "на что указывает")?;
@@ -812,6 +821,22 @@ impl ToolsDialog {
             pad_to(ui, actions_top, ACTIONS_H);
             return;
         }
+        if tool == Tool::Sync {
+            if ui
+                .button(theme::icon_job(
+                    ic::FOLDERS,
+                    "Открыть синхронизацию…",
+                    theme::fs(13.0),
+                    theme::accent(),
+                    theme::text(),
+                ))
+                .clicked()
+            {
+                *out = Outcome::Sync;
+            }
+            pad_to(ui, actions_top, ACTIONS_H);
+            return;
+        }
         if !self.error.is_empty() {
             ui.label(RichText::new(&self.error).size(theme::fs(12.5)).color(theme::danger()));
         }
@@ -915,7 +940,7 @@ impl ToolsDialog {
 
     fn fields(&mut self, ui: &mut Ui) {
         match self.tool {
-            Tool::Robocopy => {}
+            Tool::Robocopy | Tool::Sync => {}
             Tool::Link => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Вид").color(theme::text_dim()));
@@ -1132,7 +1157,7 @@ impl ToolsDialog {
     }
 
     fn log_ui(&mut self, ui: &mut Ui) {
-        if self.tool == Tool::Robocopy {
+        if matches!(self.tool, Tool::Robocopy | Tool::Sync) {
             return;
         }
         egui::Frame::new()
@@ -1306,7 +1331,7 @@ mod tests {
     #[test]
     fn indexes_cover_all_tools() {
         let all: Vec<Tool> = GROUPS.iter().flat_map(|(_, t)| t.iter().copied()).collect();
-        assert_eq!(all.len(), 32);
+        assert_eq!(all.len(), 33);
         assert_eq!(Tool::by_index(0), Tool::Robocopy);
         assert_eq!(Tool::by_index(999), Tool::Robocopy);
     }
