@@ -35,6 +35,10 @@ pub enum JobKind {
     Robocopy,
     /// Передача по FTP/SFTP (скачивание, загрузка, удаление на сервере).
     Remote,
+    /// Распаковка из архива.
+    Extract,
+    /// Упаковка в архив.
+    Pack,
 }
 
 impl JobKind {
@@ -47,6 +51,8 @@ impl JobKind {
             JobKind::Wipe => "Затирание",
             JobKind::Robocopy => "Robocopy",
             JobKind::Remote => "Передача",
+            JobKind::Extract => "Распаковка",
+            JobKind::Pack => "Упаковка",
         }
     }
 }
@@ -601,7 +607,7 @@ impl JobManager {
                         JobKind::Trash => crate::remove::run_trash(&ctx, &spec.sources),
                         JobKind::Delete => crate::remove::run_delete(&ctx, &spec),
                         JobKind::Wipe => crate::remove::run_wipe(&ctx, &spec.sources),
-                        JobKind::Robocopy | JobKind::Remote => {
+                        JobKind::Robocopy | JobKind::Remote | JobKind::Extract | JobKind::Pack => {
                             Err(io::Error::other("Это задание запускается отдельным вызовом"))
                         }
                     };
@@ -943,6 +949,21 @@ thread_local! {
 }
 
 impl Ctx {
+    /// Ctx без очереди заданий: для коротких работ вне неё (распаковать файл, чтобы открыть).
+    pub(crate) fn detached() -> Self {
+        Ctx {
+            progress: Arc::default(),
+            cancel: Arc::default(),
+            paused: Arc::default(),
+            notify: Arc::new(|| {}),
+            last_notify: Mutex::new(Instant::now()),
+            limiter: Arc::default(),
+            asker: Arc::default(),
+            conflict: Mutex::new(Conflict::Rename),
+            opts: CopyOptions::default(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(cancel: bool) -> Self {
         Ctx {

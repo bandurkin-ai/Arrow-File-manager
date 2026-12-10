@@ -58,6 +58,8 @@ pub enum Cmd {
     Disconnect,
     Tools,
     SyncDirs,
+    Pack,
+    Unpack,
 }
 
 pub struct CmdInfo {
@@ -97,6 +99,20 @@ pub const COMMANDS: &[CmdInfo] = &[
         ROCKET_LAUNCH,
         "Shift+F5",
         "robocopy mirror sync зеркало синхронизация резервная копия backup"
+    ),
+    cmd!(
+        Pack,
+        "Упаковать в архив ZIP или 7z",
+        FILE_ZIP,
+        "Alt+F5",
+        "pack zip 7z архив архивировать упаковать сжать compress archive"
+    ),
+    cmd!(
+        Unpack,
+        "Распаковать архив в другую панель",
+        PACKAGE,
+        "Alt+F9",
+        "unpack unzip extract распаковать разархивировать архив zip 7z"
     ),
     cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
     cmd!(
@@ -369,6 +385,8 @@ pub fn info(cmd: Cmd) -> &'static CmdInfo {
 pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::ALT.plus(Modifiers::SHIFT), Key::Enter, Cmd::MeasureAll),
     (Modifiers::ALT, Key::F7, Cmd::Search),
+    (Modifiers::ALT, Key::F5, Cmd::Pack),
+    (Modifiers::ALT, Key::F9, Cmd::Unpack),
     (Modifiers::SHIFT, Key::F4, Cmd::NewFile),
     (Modifiers::SHIFT, Key::F5, Cmd::Robocopy),
     (Modifiers::NONE, Key::F3, Cmd::QuickView),

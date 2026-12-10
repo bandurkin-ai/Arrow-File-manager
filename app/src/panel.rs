@@ -9,6 +9,9 @@ use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText
 use strela_core::listing::sort_entries;
 use strela_core::{drives, format_size, format_time, list_dir, DirSize, Entry, SizeQueue, SortKey};
 
+use std::sync::{Arc, Mutex};
+
+use strela_core::archive::{self, Archive};
 use strela_core::remote::{self, Pool, RemoteItem};
 
 use crate::commands::Cmd;
@@ -24,10 +27,48 @@ pub struct RemoteLoc {
     pub title: String,
 }
 
+/// Панель показывает папку внутри архива ZIP/7z (только чтение).
+#[derive(Clone)]
+pub struct ArchiveLoc {
+    /// Файл архива на диске.
+    pub file: PathBuf,
+    /// Папка внутри архива: `a/b`, корень — `""`.
+    pub inner: String,
+    /// Оглавление: читается в фоне при входе и перечитывается, если архив изменился.
+    index: Arc<Mutex<Option<Arc<Archive>>>>,
+}
+
+impl ArchiveLoc {
+    /// Оглавление, если уже прочитано.
+    pub fn archive(&self) -> Option<Arc<Archive>> {
+        self.index.lock().unwrap().clone()
+    }
+}
+
+/// Путь внутри архива по пути вида `C:\x\a.zip\b\c`; `None`, если путь не в архиве.
+fn inner_of(file: &Path, p: &Path) -> Option<String> {
+    let rel = p.strip_prefix(file).ok()?;
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn arc_path(file: &Path, inner: &str) -> PathBuf {
+    let mut p = file.to_path_buf();
+    for c in inner.split('/').filter(|c| !c.is_empty()) {
+        p.push(c);
+    }
+    p
+}
+
 pub struct Panel {
-    /// Папка на диске. Пока открыт сервер, тут остаётся последняя папка диска.
+    /// Папка на диске. Пока открыт сервер или архив, тут остаётся последняя папка диска.
     pub path: PathBuf,
     pub remote: Option<RemoteLoc>,
+    pub archive: Option<ArchiveLoc>,
     entries: Vec<Entry>,
     /// Индексы `entries`, видимые после фильтра. Индекс 0 может быть «..».
     view: Vec<usize>,
@@ -70,6 +111,8 @@ pub struct Panel {
     pub rect: Rect,
     /// Высота подвала в прошлом кадре: список занимает всё остальное.
     footer_h: f32,
+    /// Файл из архива распаковывается во временную папку, чтобы открыть его программой.
+    opening: Option<Receiver<Result<PathBuf, String>>>,
     /// Уникальный номер панели: состояние egui (прокрутка, поля ввода) у каждой вкладки своё.
     uid: u64,
 }
@@ -105,6 +148,7 @@ impl Panel {
         let mut p = Self {
             path: path.clone(),
             remote: None,
+            archive: None,
             entries: Vec::new(),
             view: Vec::new(),
             cursor: 0,
@@ -137,6 +181,7 @@ impl Panel {
             drop_hover: None,
             rect: Rect::NOTHING,
             footer_h: 30.0,
+            opening: None,
             uid: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -199,6 +244,50 @@ impl Panel {
             self.loading_since = Some(std::time::Instant::now());
             return;
         }
+        if let Some(a) = &self.archive {
+            let (file, inner, index) = (a.file.clone(), a.inner.clone(), a.index.clone());
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let res = (|| {
+                    let cached = index.lock().unwrap().clone();
+                    let arc = match cached {
+                        Some(a) if !a.is_stale() => a,
+                        _ => {
+                            let a = Arc::new(Archive::open(&file)?);
+                            *index.lock().unwrap() = Some(a.clone());
+                            a
+                        }
+                    };
+                    let mut v: Vec<Entry> = arc
+                        .list(&inner)?
+                        .into_iter()
+                        .map(|e| Entry {
+                            path: arc_path(&file, &archive::join(&inner, &e.name)),
+                            is_dir: e.is_dir,
+                            size: e.size,
+                            modified: e.modified,
+                            hidden: false,
+                            ext: if e.is_dir {
+                                String::new()
+                            } else {
+                                Path::new(&e.name)
+                                    .extension()
+                                    .map(|x| x.to_string_lossy().to_lowercase())
+                                    .unwrap_or_default()
+                            },
+                            name: e.name,
+                        })
+                        .collect();
+                    sort_entries(&mut v, sort, desc);
+                    Ok(v)
+                })();
+                let _ = tx.send((arc_path(&file, &inner), res, (None, None)));
+                ctx.request_repaint();
+            });
+            self.loading = Some(rx);
+            self.loading_since = Some(std::time::Instant::now());
+            return;
+        }
         // Том недавно не отвечал: не плодим зависшие потоки, отвечаем сразу.
         if strela_core::guard::is_hung(&strela_core::guard::volume_key(&path)) {
             let err = std::io::Error::new(
@@ -244,6 +333,12 @@ impl Panel {
             self.error = Some("Загрузка отменена: сервер не отвечает".into());
             return;
         }
+        if self.archive.is_some() {
+            self.pending_select = None;
+            self.leave_archive_to_disk();
+            self.error = Some("Чтение архива отменено".into());
+            return;
+        }
         strela_core::guard::report_hung(&strela_core::guard::volume_key(&self.path));
         if !self.loaded_path.as_os_str().is_empty() {
             self.path = self.loaded_path.clone();
@@ -255,6 +350,17 @@ impl Panel {
     /// Забирает результаты фоновой работы: чтение каталога и размеры папок.
     pub fn poll(&mut self) {
         self.poll_sizes();
+        if let Some(rx) = &self.opening {
+            if let Ok(r) = rx.try_recv() {
+                self.opening = None;
+                match r.and_then(|p| {
+                    open::that_detached(&p).map_err(|e| format!("Не удалось открыть «{}»: {e}", p.display()))
+                }) {
+                    Ok(()) => {}
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
         let Some(rx) = &self.loading else { return };
         let Ok((path, result, space)) = rx.try_recv() else {
             return;
@@ -340,7 +446,7 @@ impl Panel {
 
     fn request_size(&mut self, ctx: &egui::Context, path: PathBuf) {
         // Размер папки на сервере не считаем: это сотни запросов по сети.
-        if self.remote.is_some() || self.sizes.contains_key(&path) {
+        if self.is_virtual() || self.sizes.contains_key(&path) {
             return;
         }
         self.sizes.insert(path.clone(), (DirSize::default(), false));
@@ -474,6 +580,13 @@ impl Panel {
     // ---------- навигация ----------
 
     pub fn navigate(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>) {
+        if let Some(a) = &self.archive {
+            match inner_of(&a.file, &path) {
+                Some(inner) => self.navigate_archive(ctx, inner, select),
+                None => self.go_local(ctx, path, select),
+            }
+            return;
+        }
         if self.remote.is_some() {
             // Выход из корня сервера (строка «..» с пустым путём) — назад на диск.
             if path.as_os_str().is_empty() {
@@ -488,7 +601,7 @@ impl Panel {
 
     /// Перейти в папку на диске. Если открыт сервер — сначала отключиться от него.
     pub fn go_local(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>) {
-        if self.remote.take().is_some() {
+        if self.remote.take().is_some() || self.archive.take().is_some() {
             // Идущая загрузка списка с сервера больше не нужна: поток доработает сам.
             self.loading = None;
             self.loading_since = None;
@@ -503,8 +616,20 @@ impl Panel {
         self.remote.is_some()
     }
 
-    /// Куда смотрит панель: путь на диске или на сервере.
+    pub fn is_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    /// Панель показывает не папку на диске (сервер или архив).
+    pub fn is_virtual(&self) -> bool {
+        self.remote.is_some() || self.archive.is_some()
+    }
+
+    /// Куда смотрит панель: путь на диске, на сервере или внутри архива.
     pub fn cur(&self) -> PathBuf {
+        if let Some(a) = &self.archive {
+            return arc_path(&a.file, &a.inner);
+        }
         match &self.remote {
             Some(r) => PathBuf::from(&r.rpath),
             None => self.path.clone(),
@@ -513,6 +638,13 @@ impl Panel {
 
     /// Папка выше текущей; на сервере у корня «родитель» пустой — это выход с сервера.
     fn parent_of_cur(&self) -> Option<PathBuf> {
+        if let Some(a) = &self.archive {
+            return if a.inner.is_empty() {
+                a.file.parent().map(Path::to_path_buf)
+            } else {
+                Some(arc_path(&a.file, archive::parent(&a.inner)))
+            };
+        }
         match &self.remote {
             Some(r) if r.rpath.trim_matches('/').is_empty() => Some(PathBuf::new()),
             Some(r) => Some(PathBuf::from(remote::parent(&r.rpath))),
@@ -557,6 +689,76 @@ impl Panel {
         self.pending_select = select;
         self.error = None;
         self.reload(ctx);
+    }
+
+    /// Открыть архив как папку.
+    pub fn enter_archive(&mut self, ctx: &egui::Context, file: PathBuf) {
+        // Архив в папке на диске: эта папка остаётся «домашней» панели, пока архив открыт.
+        if let Some(dir) = file.parent() {
+            if self.remote.is_none() {
+                self.path = dir.to_path_buf();
+            }
+        }
+        self.remote = None;
+        self.archive = Some(ArchiveLoc {
+            file,
+            inner: String::new(),
+            index: Arc::default(),
+        });
+        self.reset_view();
+        self.loaded_path = PathBuf::new();
+        self.path_edit = None;
+        self.pending_select = None;
+        self.error = None;
+        self.reload(ctx);
+    }
+
+    pub fn navigate_archive(&mut self, ctx: &egui::Context, inner: String, select: Option<String>) {
+        let Some(a) = &mut self.archive else { return };
+        if a.inner != inner {
+            a.inner = inner;
+            self.reset_view();
+        }
+        self.pending_select = select;
+        self.error = None;
+        self.reload(ctx);
+    }
+
+    /// Закрыть архив и вернуться в папку, где он лежит, с курсором на нём.
+    pub fn leave_archive(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.archive.clone() else { return };
+        let name = a.file.file_name().map(|n| n.to_string_lossy().into_owned());
+        let dir = a
+            .file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.path.clone());
+        self.go_local(ctx, dir, name);
+    }
+
+    /// Закрыть архив без перечитывания (чтение отменено).
+    fn leave_archive_to_disk(&mut self) {
+        if self.archive.take().is_some() {
+            self.loaded_path = PathBuf::new();
+            self.reset_view();
+            if let Some(p) = self.parent_of_cur() {
+                self.entries = vec![parent_entry(&p)];
+                self.rebuild_view();
+            }
+        }
+    }
+
+    /// Выделенное в архиве (или под курсором): (оглавление, показанная папка, пути внутри архива).
+    pub fn archive_selection(&self) -> Option<(Arc<Archive>, String, Vec<String>)> {
+        let a = self.archive.as_ref()?;
+        let arc = a.archive()?;
+        let items: Vec<String> = self
+            .targets()
+            .iter()
+            .filter_map(|p| inner_of(&a.file, p))
+            .filter(|s| !s.is_empty())
+            .collect();
+        Some((arc, a.inner.clone(), items))
     }
 
     fn reset_view(&mut self) {
@@ -629,7 +831,7 @@ impl Panel {
     }
 
     pub fn back(&mut self, ctx: &egui::Context) {
-        if self.remote.is_some() {
+        if self.is_virtual() {
             return self.up(ctx);
         }
         if self.hist_pos > 0 {
@@ -640,7 +842,7 @@ impl Panel {
     }
 
     pub fn forward(&mut self, ctx: &egui::Context) {
-        if self.remote.is_some() {
+        if self.is_virtual() {
             return;
         }
         if self.hist_pos + 1 < self.history.len() {
@@ -651,6 +853,14 @@ impl Panel {
     }
 
     pub fn up(&mut self, ctx: &egui::Context) {
+        if let Some(a) = &self.archive {
+            if a.inner.is_empty() {
+                return self.leave_archive(ctx);
+            }
+            let name = archive::file_name(&a.inner).to_string();
+            let parent = archive::parent(&a.inner).to_string();
+            return self.navigate_archive(ctx, parent, Some(name));
+        }
         if let Some(r) = &self.remote {
             if r.rpath.trim_matches('/').is_empty() {
                 return self.leave_remote(ctx);
@@ -676,6 +886,24 @@ impl Panel {
             self.navigate(ctx, e.path, None);
         } else if self.remote.is_some() {
             return Err(format!("«{}» лежит на сервере: F5 — скачать в другую панель", e.name));
+        } else if let Some(a) = &self.archive {
+            // Файл из архива: распаковать во временную папку и открыть программой по умолчанию.
+            let Some(arc) = a.archive() else { return Ok(()) };
+            let Some(inner) = inner_of(&a.file, &e.path) else {
+                return Ok(());
+            };
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    archive::extract_to_temp(&arc, &inner)
+                        .map_err(|err| format!("Не удалось распаковать «{inner}»: {err}")),
+                );
+                ctx.request_repaint();
+            });
+            self.opening = Some(rx);
+        } else if archive::format_of(&e.path).is_some() {
+            self.enter_archive(ctx, e.path);
         } else {
             open::that_detached(&e.path).map_err(|err| format!("Не удалось открыть «{}»: {err}", e.name))?;
         }
@@ -741,7 +969,7 @@ impl Panel {
     pub fn open_path_edit(&mut self) {
         self.path_edit = Some(match &self.remote {
             Some(r) => r.rpath.clone(),
-            None => self.path.display().to_string(),
+            None => self.cur().display().to_string(),
         });
         self.focus_path = true;
     }
@@ -928,6 +1156,23 @@ impl Panel {
                     {
                         actions.push(PanelAction::Cmd(Cmd::Disconnect));
                     }
+                    if self.archive.is_some()
+                        && ui
+                            .add(
+                                egui::Button::new(theme::icon_job(
+                                    ic::X,
+                                    "Закрыть архив",
+                                    12.5,
+                                    theme::text_dim(),
+                                    theme::text(),
+                                ))
+                                .min_size(egui::vec2(0.0, 26.0)),
+                            )
+                            .on_hover_text("Вернуться в папку, где лежит архив")
+                            .clicked()
+                    {
+                        actions.push(PanelAction::Cmd(Cmd::Disconnect));
+                    }
                     ui.add_space(4.0);
 
                     let edit_id = egui::Id::unique((id, "path-edit"));
@@ -953,7 +1198,12 @@ impl Panel {
                                 self.navigate_remote(ui.ctx(), t.replace('\\', "/"), None);
                             } else if entered && !t.is_empty() {
                                 let p = PathBuf::from(&t);
-                                if crate::app::dir_ok(&p) {
+                                let in_arc = self.archive.as_ref().is_some_and(|a| inner_of(&a.file, &p).is_some());
+                                if in_arc {
+                                    self.navigate(ui.ctx(), p, None);
+                                } else if p.is_file() && archive::format_of(&p).is_some() {
+                                    self.enter_archive(ui.ctx(), p);
+                                } else if crate::app::dir_ok(&p) {
                                     self.navigate(ui.ctx(), p, None);
                                 } else if p.is_file() {
                                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -1140,8 +1390,7 @@ impl Panel {
             area = area.vertical_scroll_offset(off.clamp(0.0, max));
         }
         let mut view_top = self.list_offset;
-        area
-            .id_salt((id, "rows"))
+        area.id_salt((id, "rows"))
             .max_height(height)
             .min_scrolled_height(height)
             .auto_shrink([false, false])
@@ -1726,6 +1975,73 @@ mod tests {
 
     fn names(p: &Panel) -> Vec<String> {
         p.view.iter().map(|&i| p.entries[i].name.clone()).collect()
+    }
+
+    /// Архив открывается по Enter как папка: вход, подпапки, «..», выход на диск на сам архив.
+    #[test]
+    fn archive_behaves_like_a_folder() {
+        use strela_core::archive::{pack_blocking, Level};
+        let (_t, ctx, mut panels) = setup();
+        let local = panels[0].path.clone();
+        let src = local.join("sub");
+        std::fs::create_dir_all(src.join("deep")).unwrap();
+        std::fs::write(src.join("deep/a.txt"), b"hello").unwrap();
+        std::fs::write(src.join("b.txt"), b"bb").unwrap();
+        let file = local.join("пакет.7z");
+        pack_blocking(std::slice::from_ref(&src), &file, Level::Fast).unwrap();
+        panels[0].reload(&ctx);
+        settle(&mut panels);
+        panels[0].select_name("пакет.7z");
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert!(panels[0].is_archive() && panels[0].is_virtual());
+        assert_eq!(panels[0].error, None);
+        assert_eq!(names(&panels[0]), vec!["..", "sub"]);
+        assert_eq!(panels[0].cur(), file);
+
+        panels[0].select_name("sub");
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert_eq!(names(&panels[0]), vec!["..", "deep", "b.txt", "data.bin"]);
+        assert_eq!(panels[0].cur(), file.join("sub"));
+        frame(&ctx, &mut panels, vec![]);
+
+        // Выделение — пути внутри архива.
+        panels[0].select_name("b.txt");
+        let (arc, base, items) = panels[0].archive_selection().unwrap();
+        assert_eq!(base, "sub");
+        assert_eq!(items, vec!["sub/b.txt".to_string()]);
+        assert_eq!(arc.path, file);
+
+        // Переход по пути (как из хлебных крошек) внутрь и наружу архива.
+        panels[0].navigate(&ctx, file.join("sub").join("deep"), None);
+        settle(&mut panels);
+        assert_eq!(names(&panels[0]), vec!["..", "a.txt"]);
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert_eq!(panels[0].cursor_entry().unwrap().name, "deep");
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert_eq!(panels[0].cursor_entry().unwrap().name, "sub");
+
+        // «..» в корне архива — на диск, курсор на архиве.
+        panels[0].cursor = 0;
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert!(!panels[0].is_archive());
+        assert_eq!(panels[0].path, local);
+        assert_eq!(panels[0].cursor_entry().unwrap().name, "пакет.7z");
+
+        // Битый архив: ошибка в панели, выйти можно.
+        std::fs::write(local.join("битый.zip"), b"not a zip").unwrap();
+        panels[0].enter_archive(&ctx, local.join("битый.zip"));
+        settle(&mut panels);
+        assert!(panels[0].error.is_some());
+        assert_eq!(names(&panels[0]), vec![".."]);
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert!(!panels[0].is_archive());
+        frame(&ctx, &mut panels, vec![]);
     }
 
     /// Сервер открывается в панели как обычная папка: вход, выход, «..», выход на диск.
