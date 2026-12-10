@@ -17,7 +17,13 @@ use strela_core::remote::{self, Pool, RemoteItem};
 use crate::commands::Cmd;
 use crate::theme;
 
-type LoadResult = (PathBuf, std::io::Result<Vec<Entry>>, (Option<u64>, Option<u64>));
+/// Путь, список, место на диске и — если путь оказался закрытой ссылкой — куда она ведёт.
+type LoadResult = (
+    PathBuf,
+    std::io::Result<Vec<Entry>>,
+    (Option<u64>, Option<u64>),
+    Option<PathBuf>,
+);
 
 /// Панель показывает папку на сервере (FTP/FTPS/SFTP), а не на диске.
 #[derive(Clone)]
@@ -237,7 +243,7 @@ impl Panel {
                     sort_entries(&mut v, sort, desc);
                     v
                 });
-                let _ = tx.send((PathBuf::from(&rpath), res, (None, None)));
+                let _ = tx.send((PathBuf::from(&rpath), res, (None, None), None));
                 ctx.request_repaint();
             });
             self.loading = Some(rx);
@@ -281,7 +287,7 @@ impl Panel {
                     sort_entries(&mut v, sort, desc);
                     Ok(v)
                 })();
-                let _ = tx.send((arc_path(&file, &inner), res, (None, None)));
+                let _ = tx.send((arc_path(&file, &inner), res, (None, None), None));
                 ctx.request_repaint();
             });
             self.loading = Some(rx);
@@ -294,7 +300,7 @@ impl Panel {
                 std::io::ErrorKind::TimedOut,
                 "Путь не отвечает. Повторите позже (F5 или Ctrl+R)",
             );
-            let _ = tx.send((path, Err(err), (None, None)));
+            let _ = tx.send((path, Err(err), (None, None), None));
             self.loading = Some(rx);
             self.loading_since = Some(std::time::Instant::now());
             return;
@@ -302,12 +308,25 @@ impl Panel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             // Сортировка тоже в фоне: на ста тысячах файлов это десятки миллисекунд.
-            let r = list_dir(&path, hidden).map(|mut v| {
+            let mut r = list_dir(&path, hidden);
+            // Закрытая ссылка (системные «Моя музыка», «Мои рисунки» в Documents): идём по ней.
+            let mut redirect = None;
+            if r.as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                if let Some(t) = strela_core::listing::link_target_dir(&path) {
+                    if let Ok(v) = list_dir(&t, hidden) {
+                        r = Ok(v);
+                        redirect = Some(t);
+                    }
+                }
+            }
+            let r = r.map(|mut v| {
                 sort_entries(&mut v, sort, desc);
                 v
             });
-            let sp = drives::space(&path);
-            let _ = tx.send((path, r, sp));
+            let sp = drives::space(redirect.as_deref().unwrap_or(&path));
+            let _ = tx.send((path, r, sp, redirect));
             ctx.request_repaint();
         });
         self.loading = Some(rx);
@@ -362,13 +381,21 @@ impl Panel {
             }
         }
         let Some(rx) = &self.loading else { return };
-        let Ok((path, result, space)) = rx.try_recv() else {
+        let Ok((mut path, result, space, redirect)) = rx.try_recv() else {
             return;
         };
         self.loading = None;
         self.loading_since = None;
         if path != self.cur() {
             return;
+        }
+        if let Some(t) = redirect {
+            // Панель переходит туда, куда ведёт ссылка; в истории — тоже цель.
+            if let Some(h) = self.history.get_mut(self.hist_pos).filter(|h| **h == path) {
+                *h = t.clone();
+            }
+            self.path = t.clone();
+            path = t;
         }
         self.loaded_path = path.clone();
         self.space = space;
