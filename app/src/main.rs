@@ -6,6 +6,8 @@ mod crash;
 mod editor;
 mod highlight;
 #[cfg(windows)]
+mod jumplist;
+#[cfg(windows)]
 mod notify;
 mod ops_ui;
 mod panel;
@@ -147,7 +149,15 @@ fn main() -> eframe::Result {
     if shell_menu_test().is_some() {
         return Ok(());
     }
+    #[cfg(windows)]
+    if jumplist::relaunch_elevated_if_asked() {
+        return Ok(());
+    }
     let opts = parse_args();
+    #[cfg(windows)]
+    if opts.screenshot.is_none() {
+        jumplist::install();
+    }
     if opts.screenshot.is_none() {
         if let Some(dir) = strela_core::journal::data_dir() {
             crash::install(dir);
