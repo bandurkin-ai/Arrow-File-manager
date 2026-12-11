@@ -359,6 +359,9 @@ pub struct StrelaApp {
     demo: Option<Options>,
     /// Встроенный редактор: пока он открыт, он занимает место панелей.
     editor: Option<Box<Editor>>,
+    /// Редактор открыт кнопкой «Редактировать» из просмотра: он занимает место просмотра,
+    /// а не обе панели.
+    editor_in_panel: bool,
     editor_prefs: editor::Prefs,
     /// `--editor`: открыть файл с этим именем, как только загрузится левая панель.
     editor_on_start: Option<String>,
@@ -570,6 +573,7 @@ impl StrelaApp {
             notify_until: None,
             demo: any_demo.then_some(demo),
             editor: None,
+            editor_in_panel: false,
             editor_prefs: editor::Prefs {
                 wrap: saved.editor_wrap,
                 tab_char: saved.editor_tab_char,
@@ -2115,6 +2119,7 @@ impl StrelaApp {
             match ev {
                 editor::Event2::Leave => {
                     self.editor = None;
+                    self.editor_in_panel = false;
                     self.reload_all(&ctx);
                 }
                 editor::Event2::Toast(t, err) => self.toast(&ctx, t, err),
@@ -2161,6 +2166,12 @@ impl StrelaApp {
             for (k, &w) in widths.iter().enumerate() {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
                 let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
+                if self.editor.is_some() && self.editor_in_panel && k != self.active {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("editor-in-panel"));
+                    child.set_clip_rect(r);
+                    self.editor_ui(&mut child);
+                    continue;
+                }
                 if self.quick_view && k != self.active {
                     // Файлы на сервере не просматриваем: их нет на диске.
                     let entry = if self.panels[self.active].is_virtual() {
@@ -2227,6 +2238,7 @@ impl StrelaApp {
             self.drag_ui(ui.ctx(), &visible);
             if edit_requested {
                 self.run(ui.ctx(), Cmd::Edit);
+                self.editor_in_panel = self.editor.is_some();
             }
         });
     }
@@ -3717,6 +3729,8 @@ impl eframe::App for StrelaApp {
                 self.active = 0;
                 self.panels[0].select_name(&name);
                 self.run(ctx, Cmd::Edit);
+                // `--quick-view --editor`: как «Редактировать» из просмотра.
+                self.editor_in_panel = self.quick_view && self.editor.is_some();
                 if let (Some(q), Some(ed)) = (self.editor_find.take(), self.editor.as_mut()) {
                     ed.demo_find(&q, "let mut");
                 }
@@ -3858,7 +3872,14 @@ impl eframe::App for StrelaApp {
         }
         theme::sync(&ctx);
         self.volumes.refresh(&ctx, &self.favorites);
-        if self.editor.is_some() {
+        if self.editor.is_some() && self.editor_in_panel {
+            // Редактор на месте просмотра, вторая панель остаётся на виду.
+            self.top_bar(ui);
+            self.favorites_bar(ui);
+            self.bottom_bar(ui);
+            self.jobs_bar(ui);
+            self.panels_ui(ui);
+        } else if self.editor.is_some() {
             // Редактор занимает место панелей; шапка (недоступная) и полоса заданий остаются.
             ui.add_enabled_ui(false, |ui| self.top_bar(ui));
             self.jobs_bar(ui);
