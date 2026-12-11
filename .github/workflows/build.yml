@@ -99,6 +99,7 @@ jobs:
           Shot @('--robocopy', '--select', 'Фото 2026') 'screenshot-robocopy'
           Shot @('--tools', '17') 'screenshot-tools'
           Shot @('--sync') 'screenshot-sync'
+          Shot @('--disk-usage') 'screenshot-disk-usage'
           Shot @('--demo-queue') 'screenshot-queue'
           Shot @('--mass-rename') 'screenshot-mass-rename'
           Shot @('--settings') 'screenshot-settings'

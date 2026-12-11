@@ -3,6 +3,7 @@
 mod app;
 mod commands;
 mod crash;
+mod disk_ui;
 mod editor;
 mod highlight;
 #[cfg(windows)]
@@ -64,6 +65,7 @@ fn parse_args() -> app::Options {
         robocopy: false,
         tools: None,
         sync: false,
+        disk: false,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -90,6 +92,7 @@ fn parse_args() -> app::Options {
             "--robocopy" => opts.robocopy = true,
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
+            "--disk-usage" => opts.disk = true,
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,
