@@ -26,6 +26,9 @@ use crate::theme;
 use crate::theme::ThemeMode;
 use crate::tools_ui::{self, ToolsDialog};
 use egui_phosphor::regular as ic;
+
+/// Репозиторий проекта (ссылка в верхней строке).
+const REPO_URL: &str = "https://github.com/bandurkin-ai/Arrow-File-manager";
 use strela_core::archive;
 use strela_core::remote::{self, Profile};
 use strela_core::robocopy::RoboOptions;
@@ -1525,11 +1528,41 @@ impl StrelaApp {
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
                 right: 14,
-                top: 10,
+                top: 2,
                 bottom: 6,
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
+                // Подпись автора и ссылка на репозиторий — тонкая строка над панелью.
+                ui.horizontal(|ui| {
+                    ui.set_height(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let link = ui
+                            .add(
+                                egui::Label::new(theme::icon_job(
+                                    ic::GITHUB_LOGO,
+                                    "GitHub",
+                                    11.0,
+                                    theme::text_faint(),
+                                    theme::text_dim(),
+                                ))
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(REPO_URL);
+                        if link.clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
+                        }
+                        ui.label(RichText::new("·").size(theme::fs(11.0)).color(theme::text_faint()));
+                        ui.label(
+                            RichText::new("© Mikhail Bandurkin")
+                                .size(theme::fs(11.0))
+                                .color(theme::text_faint()),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     // Логотип.
                     let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
