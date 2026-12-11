@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, FontId, RichText, Stroke, Ui};
+use egui::{Color32, CornerRadius, RichText, Stroke, Ui};
 use egui_phosphor::regular as ic;
 use strela_core::tools::{self, Action, Attrs, Compress, Danger, Filter, HashAlgo, LinkKind, Sink};
 
@@ -798,11 +798,18 @@ impl ToolsDialog {
                 .size(theme::fs(15.0))
                 .color(theme::text()),
         );
-        ui.label(
+        // После запуска описание сворачивается в одну строку (полное — во всплывающей подсказке):
+        // место нужнее журналу.
+        let help = egui::Label::new(
             RichText::new(tool.help())
                 .size(theme::fs(12.5))
                 .color(theme::text_dim()),
         );
+        if self.sink.is_some() {
+            ui.add(help.truncate()).on_hover_text(tool.help());
+        } else {
+            ui.add(help);
+        }
         egui::ScrollArea::vertical()
             .id_salt("tools-form")
             .max_height(FIELDS_MAX_H)
@@ -861,48 +868,69 @@ impl ToolsDialog {
                 );
             }
         }
+        let needs_ok = matches!(danger, Danger::Confirm(_));
+        let ready = action.is_some() && (!needs_ok || self.confirmed);
+        // Кнопка запуска; в опасном случае стоит в одной строке с подтверждением.
+        let go = |ui: &mut Ui, this: &mut Self| {
+            if running {
+                if ui.button("Остановить").clicked() {
+                    this.cancel();
+                }
+                ui.spinner();
+                return;
+            }
+            let (label, color) = if needs_ok {
+                ("Выполнить", theme::danger())
+            } else {
+                ("Запустить", theme::accent())
+            };
+            if ui
+                .add_enabled(
+                    ready,
+                    egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(color),
+                )
+                .clicked()
+            {
+                this.start(false);
+            }
+            if matches!(tool, Tool::DelFilter) && ui.button("Показать, что найдётся").clicked() {
+                this.start(true);
+            }
+        };
         if let (Danger::Confirm(reason), Some(a)) = (danger, &action) {
+            // Компактно: что делаем (одной строкой) и «понимаю» рядом с кнопкой.
             egui::Frame::new()
                 .fill(theme::danger().gamma_multiply(0.12))
                 .stroke(Stroke::new(1.0, theme::danger().gamma_multiply(0.6)))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.set_width(570.0);
-                    ui.label(RichText::new(a.describe()).size(theme::fs(13.0)).color(theme::text()));
-                    ui.label(RichText::new(reason).size(theme::fs(12.5)).color(theme::danger()));
-                    ui.checkbox(&mut self.confirmed, "Я понимаю последствия и хочу выполнить это");
-                });
-        }
-        ui.horizontal(|ui| {
-            if running {
-                if ui.button("Остановить").clicked() {
-                    self.cancel();
-                }
-                ui.spinner();
-            } else {
-                let needs_ok = matches!(danger, Danger::Confirm(_));
-                let ready = action.is_some() && (!needs_ok || self.confirmed);
-                let label = if needs_ok {
-                    "Выполнить"
-                } else {
-                    "Запустить"
-                };
-                let color = if needs_ok { theme::danger() } else { theme::accent() };
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(color),
+                    ui.set_width(576.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let what = a.describe();
+                    ui.add(
+                        egui::Label::new(RichText::new(&what).size(theme::fs(12.5)).color(theme::text())).truncate(),
                     )
-                    .clicked()
-                {
-                    self.start(false);
-                }
-                if matches!(tool, Tool::DelFilter) && ui.button("Показать, что найдётся").clicked() {
-                    self.start(true);
-                }
-            }
-        });
+                    .on_hover_text(what);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 130.0).max(80.0);
+                        ui.allocate_ui(egui::vec2(w, 22.0), |ui| {
+                            ui.checkbox(
+                                &mut self.confirmed,
+                                RichText::new("Понимаю, выполнить").color(theme::text()),
+                            )
+                            .on_hover_text(reason);
+                            ui.add(
+                                egui::Label::new(RichText::new(reason).size(theme::fs(12.0)).color(theme::danger()))
+                                    .truncate(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| go(ui, self));
+                    });
+                });
+        } else {
+            ui.horizontal(|ui| go(ui, self));
+        }
     }
 
     fn path_row(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
@@ -1109,60 +1137,49 @@ impl ToolsDialog {
         let _ = self.flag2;
     }
 
-    /// Полоса хода работы постоянной высоты: процент, если он известен, иначе бегущий индикатор.
-    fn progress_ui(&self, ui: &mut Ui) {
+    /// Тонкая полоса хода работы: доля, если известна, иначе бегущий отрезок.
+    fn progress_bar(&self, ui: &mut Ui) {
         let (running, prog) = match &self.sink {
             Some(s) => (!s.is_done(), s.progress()),
             None => (false, Default::default()),
         };
-        let h = 14.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-        let r = CornerRadius::same(7);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        let r = CornerRadius::same(2);
         let p = ui.painter_at(rect);
         p.rect_filled(rect, r, theme::surface());
-        p.rect_stroke(rect, r, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
-        let inner = rect.shrink(1.0);
-        let label = match (self.sink.is_some(), prog.fraction) {
-            (false, _) => None,
-            (true, Some(f)) => Some(format!("{:.0} %", f * 100.0)),
-            (true, None) if running => Some("идёт работа…".to_string()),
-            (true, None) => None,
-        };
         match prog.fraction {
             Some(f) if self.sink.is_some() => {
-                let mut fill = inner;
-                fill.set_width(inner.width() * f.clamp(0.0, 1.0));
+                let mut fill = rect;
+                fill.set_width(rect.width() * f.clamp(0.0, 1.0));
                 p.rect_filled(fill, r, theme::accent());
             }
             None if running => {
-                // Неизвестная доля: полоска ходит туда-обратно.
                 let t = ui.input(|i| i.time) as f32;
-                let w = inner.width() * 0.28;
+                let w = rect.width() * 0.28;
                 let ph = (t * 0.9).fract();
                 let tri = if ph < 0.5 { ph * 2.0 } else { (1.0 - ph) * 2.0 };
-                let x = inner.left() + (inner.width() - w) * tri;
-                let seg = egui::Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(w, inner.height()));
+                let x = rect.left() + (rect.width() - w) * tri;
+                let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
                 p.rect_filled(seg, r, theme::accent());
                 ui.ctx().request_repaint();
             }
+            None if self.sink.is_some() => {
+                // Работа без доли закончилась: полоса заполнена.
+                p.rect_filled(rect, r, theme::accent().gamma_multiply(0.5));
+            }
             _ => {}
         }
-        if let Some(text) = label {
-            p.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(theme::fs(10.5)),
-                theme::text(),
-            );
-        }
-        let stage = if running { prog.stage } else { String::new() };
-        ui.add(egui::Label::new(RichText::new(stage).size(theme::fs(11.5)).color(theme::text_faint())).truncate());
     }
 
-    /// Журнал ровно высотой `h`, вместе с рамкой.
+    /// Журнал ровно высотой `h`, вместе с рамкой. Заголовок и полоса хода — в одну
+    /// строку, всё остальное место отдано строкам журнала.
     fn log_ui(&mut self, ui: &mut Ui, h: f32) {
         const PAD: i8 = 8;
+        let errors = self
+            .log
+            .iter()
+            .filter(|l| line_kind(l) == LineKind::Error && !l.to_lowercase().starts_with("готово"))
+            .count();
         egui::Frame::new()
             .fill(theme::surface_2())
             .stroke(Stroke::new(1.0, theme::border()))
@@ -1171,37 +1188,49 @@ impl ToolsDialog {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_height(h - 2.0 * (f32::from(PAD) + 1.0));
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let head = match &self.running {
-                    Some(r) => {
-                        let state = if self.is_running() {
-                            "выполняется"
-                        } else {
-                            "готово"
-                        };
-                        format!("{r} — {state}")
-                    }
-                    None => "Ход работы".to_string(),
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let (running, prog) = match &self.sink {
+                    Some(s) => (!s.is_done(), s.progress()),
+                    None => (false, Default::default()),
+                };
+                // Слева — состояние, справа — счётчик ошибок, процент и «Скопировать».
+                let (state, color) = match (&self.sink, running) {
+                    (None, _) => ("Журнал".to_string(), theme::text_dim()),
+                    (Some(_), true) if !prog.stage.is_empty() => (prog.stage.clone(), theme::text_dim()),
+                    (Some(_), true) => ("Выполняется…".to_string(), theme::text_dim()),
+                    (Some(_), false) if errors > 0 => (format!("Готово, ошибок: {errors}"), theme::danger()),
+                    (Some(_), false) => ("Готово".to_string(), theme::success()),
                 };
                 let can_copy = self.sink.as_ref().is_some_and(Sink::is_done) && !self.log.is_empty();
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 150.0).max(40.0);
+                    let w = (ui.available_width() - 190.0).max(40.0);
                     ui.allocate_ui(egui::vec2(w, 18.0), |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(head).size(theme::fs(12.5)).color(theme::text_dim()))
-                                .truncate(),
-                        );
+                        let r = ui
+                            .add(egui::Label::new(RichText::new(&state).size(theme::fs(12.5)).color(color)).truncate());
+                        if let Some(d) = &self.running {
+                            r.on_hover_text(d);
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(can_copy, egui::Button::new("Скопировать журнал").small())
+                            .add_enabled(can_copy, egui::Button::new("Скопировать").small())
+                            .on_hover_text("Скопировать журнал в буфер обмена")
                             .clicked()
                         {
                             ui.ctx().copy_text(self.log.join("\n"));
                         }
+                        if running {
+                            if let Some(f) = prog.fraction {
+                                ui.label(
+                                    RichText::new(format!("{:.0} %", f * 100.0))
+                                        .size(theme::fs(12.0))
+                                        .color(theme::text()),
+                                );
+                            }
+                        }
                     });
                 });
-                self.progress_ui(ui);
+                self.progress_bar(ui);
                 let rest = ui.available_height().max(20.0);
                 egui::ScrollArea::vertical()
                     .id_salt("tools-log")
@@ -1211,7 +1240,7 @@ impl ToolsDialog {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         if self.dropped > 0 {
                             ui.label(
                                 RichText::new(format!("… ещё {} строк выше скрыто", self.dropped))
@@ -1222,10 +1251,70 @@ impl ToolsDialog {
                             ui.label(RichText::new("Здесь будет ход работы").color(theme::text_faint()));
                         }
                         for l in &self.log {
-                            ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(theme::text()));
+                            let kind = line_kind(l);
+                            let c = match kind {
+                                LineKind::Error => theme::danger(),
+                                LineKind::Done => theme::success(),
+                                LineKind::Plain => theme::text(),
+                            };
+                            ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(c));
+                            if kind == LineKind::Error {
+                                if let Some(hint) = error_hint(l) {
+                                    ui.label(
+                                        RichText::new(format!("   ↳ {hint}"))
+                                            .size(theme::fs(12.0))
+                                            .color(theme::text_dim()),
+                                    );
+                                }
+                            }
                         }
                     });
             });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LineKind {
+    Plain,
+    Error,
+    Done,
+}
+
+/// Вид строки журнала по её тексту: ошибки — красным, итоги без ошибок — зелёным.
+fn line_kind(l: &str) -> LineKind {
+    let low = l.to_lowercase();
+    if low.starts_with("готово") || low.starts_with("удалено:") {
+        return if low.contains("не удалось 0") || !low.contains("не удалось") {
+            LineKind::Done
+        } else {
+            LineKind::Error
+        };
+    }
+    const BAD: [&str; 6] = [
+        "os error",
+        "ошибка",
+        "отказано в доступе",
+        "не удалось",
+        "не найден",
+        "access is denied",
+    ];
+    if BAD.iter().any(|b| low.contains(b)) {
+        LineKind::Error
+    } else {
+        LineKind::Plain
+    }
+}
+
+/// Что делать с частыми системными ошибками.
+fn error_hint(l: &str) -> Option<&'static str> {
+    if l.contains("os error 5)") {
+        Some("Файл запущен (программа/установщик работает) или защищён. Закройте его или откройте «Кто держит файл».")
+    } else if l.contains("os error 32)") {
+        Some("Файл открыт другой программой. Посмотрите «Кто держит файл» или «Закрыть программы и удалить».")
+    } else if l.contains("os error 2)") || l.contains("os error 3)") {
+        Some("Пути уже нет: возможно, он удалён раньше.")
+    } else {
+        None
     }
 }
 
@@ -1343,6 +1432,17 @@ mod tests {
         d.running = Some("что-то долгое".into());
         let h = height(&ctx, &mut d);
         assert!((h - base).abs() < 1.0, "{h} против {base}");
+    }
+
+    #[test]
+    fn log_lines_are_classified() {
+        let err = "C:\\x.exe: Отказано в доступе. (os error 5)";
+        assert_eq!(line_kind(err), LineKind::Error);
+        assert!(error_hint(err).is_some());
+        assert_eq!(line_kind("Готово: удалено объектов 0, не удалось 1"), LineKind::Error);
+        assert_eq!(line_kind("Готово: удалено объектов 3, не удалось 0"), LineKind::Done);
+        assert_eq!(line_kind("Удалено: C:\\a (3 объектов)"), LineKind::Done);
+        assert_eq!(line_kind("SHA-256  ba7816bf"), LineKind::Plain);
     }
 
     #[test]

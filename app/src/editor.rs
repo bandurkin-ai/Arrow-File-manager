@@ -793,15 +793,18 @@ impl Editor {
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
+                // В узком окне (редактор на месте одной панели) — только значки, подписи во всплывающих подсказках.
+                let narrow = ui.available_width() < 1000.0;
+                let l = |t: &'static str| if narrow { "" } else { t };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if tool_button(ui, ic::ARROW_LEFT, "К файлам", "Вернуться к панелям (Esc)", true).clicked()
+                    if tool_button(ui, ic::ARROW_LEFT, l("К файлам"), "Вернуться к панелям (Esc)", true).clicked()
                     {
                         self.request_leave();
                     }
                     ui.separator();
                     let dirty = self.tab().is_dirty();
-                    if tool_button(ui, ic::FLOPPY_DISK, "Сохранить", "Сохранить (Ctrl+S)", dirty).clicked()
+                    if tool_button(ui, ic::FLOPPY_DISK, l("Сохранить"), "Сохранить (Ctrl+S)", dirty).clicked()
                     {
                         let a = self.active;
                         self.save_or_ask(a, After::Nothing);
@@ -809,7 +812,7 @@ impl Editor {
                     if tool_button(
                         ui,
                         ic::COPY,
-                        "Сохранить как…",
+                        l("Сохранить как…"),
                         "Сохранить под другим именем (Ctrl+Shift+S)",
                         true,
                     )
@@ -818,14 +821,14 @@ impl Editor {
                         self.open_save_as();
                     }
                     ui.separator();
-                    if tool_button(ui, ic::MAGNIFYING_GLASS, "Найти", "Поиск (Ctrl+F)", true).clicked() {
+                    if tool_button(ui, ic::MAGNIFYING_GLASS, l("Найти"), "Поиск (Ctrl+F)", true).clicked() {
                         self.open_find(ui.ctx(), false);
                     }
-                    if tool_button(ui, ic::SWAP, "Заменить", "Поиск и замена (Ctrl+H)", true).clicked()
+                    if tool_button(ui, ic::SWAP, l("Заменить"), "Поиск и замена (Ctrl+H)", true).clicked()
                     {
                         self.open_find(ui.ctx(), true);
                     }
-                    if tool_button(ui, ic::LIST_NUMBERS, "К строке", "Перейти к строке (Ctrl+G)", true).clicked()
+                    if tool_button(ui, ic::LIST_NUMBERS, l("К строке"), "Перейти к строке (Ctrl+G)", true).clicked()
                     {
                         self.goto = Some(Goto {
                             text: String::new(),
