@@ -150,6 +150,8 @@ pub struct Options {
     pub sync: bool,
     /// Сразу открыть «Анализ места» для левой панели (для скриншотов).
     pub disk: bool,
+    /// …и показать кольца вместо прямоугольников.
+    pub disk_rings: bool,
     /// Для скриншотов: очередь заданий, массовое переименование, настройки, конфликт, удаление.
     pub demo_queue: bool,
     pub mass_rename: bool,
@@ -350,6 +352,8 @@ pub struct StrelaApp {
     disk_on_start: bool,
     /// «Анализ места»: пока открыт, занимает место панелей.
     disk: Option<Box<DiskView>>,
+    /// `--disk-rings`: в анализе места сразу кольца.
+    disk_rings: bool,
     /// Последние настройки синхронизации папок (на время работы программы).
     sync_opts: strela_core::dircmp::CmpOptions,
     sync_mode: strela_core::dircmp::Mode,
@@ -507,6 +511,7 @@ impl StrelaApp {
             tools: None,
             sync: false,
             disk: false,
+            disk_rings: false,
             demo_queue: opts.demo_queue,
             mass_rename: opts.mass_rename,
             settings: opts.settings,
@@ -540,6 +545,7 @@ impl StrelaApp {
             sync_on_start: opts.sync,
             disk_on_start: opts.disk,
             disk: None,
+            disk_rings: opts.disk_rings,
             sync_opts: Default::default(),
             sync_mode: Default::default(),
             active: if opts.select.is_some() || opts.measure {
@@ -868,7 +874,9 @@ impl StrelaApp {
             }
             Cmd::DiskUsage => {
                 let root = self.panels[a].cur();
-                self.disk = Some(Box::new(DiskView::new(ctx, root)));
+                let mut d = DiskView::new(ctx, root);
+                d.rings = self.disk_rings;
+                self.disk = Some(Box::new(d));
                 self.editor_in_panel = false;
             }
             Cmd::SyncDirs => {

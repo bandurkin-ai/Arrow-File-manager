@@ -66,6 +66,7 @@ fn parse_args() -> app::Options {
         tools: None,
         sync: false,
         disk: false,
+        disk_rings: false,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -93,6 +94,10 @@ fn parse_args() -> app::Options {
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
             "--disk-usage" => opts.disk = true,
+            "--disk-rings" => {
+                opts.disk = true;
+                opts.disk_rings = true;
+            }
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,
