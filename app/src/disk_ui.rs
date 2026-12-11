@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Margin, Modifiers, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
+use strela_core::cleanup::{self, Category, DupGroup, DupSearch, Found};
 use strela_core::diskmap::{self, Scan, Tree};
 use strela_core::treemap::{self, Cell};
 use strela_core::{format_size, format_time};
@@ -33,6 +34,16 @@ pub enum Event {
 enum Tab {
     Tree,
     Big,
+    Clean,
+}
+
+/// Строка списка на вкладке «Что удалить».
+#[derive(Clone, Copy)]
+enum CleanRow {
+    /// Заголовок группы дубликатов: размер одной копии и сколько копий.
+    Group(u64, usize),
+    /// Объект; `true` — копия, которая остаётся.
+    Item(u32, bool),
 }
 
 pub struct DiskView {
@@ -58,6 +69,17 @@ pub struct DiskView {
     map: Option<(MapKey, Vec<Cell>)>,
     /// Растёт при каждом изменении дерева: раскладку надо пересчитать.
     gen: u64,
+    /// «Что удалить»: найденный мусор (для поколения дерева `junk_gen`).
+    junk: Vec<Found>,
+    junk_gen: u64,
+    /// Отмеченные категории (сначала — безопасные).
+    checked: HashSet<Category>,
+    checked_init: bool,
+    clean_sel: Category,
+    clean_rows: Vec<CleanRow>,
+    clean_cur: usize,
+    dups: Option<Vec<DupGroup>>,
+    dup_search: Option<DupSearch>,
     /// Запущены от имени администратора (иначе MFT не прочитать).
     elevated: bool,
     /// Строк на экране (для PgUp/PgDn).
@@ -86,6 +108,15 @@ impl DiskView {
             map: None,
             gen: 0,
             elevated: strela_core::sys::is_elevated(),
+            junk: Vec::new(),
+            junk_gen: u64::MAX,
+            checked: HashSet::new(),
+            checked_init: false,
+            clean_sel: Category::Temp,
+            clean_rows: Vec::new(),
+            clean_cur: 0,
+            dups: None,
+            dup_search: None,
             page: 20,
             events: Vec::new(),
         };
@@ -154,23 +185,34 @@ impl DiskView {
         match self.tab {
             Tab::Tree => self.tree.as_ref().map(|_| self.cur),
             Tab::Big => self.big.get(self.big_cur).copied(),
+            Tab::Clean => match self.clean_rows.get(self.clean_cur) {
+                Some(CleanRow::Item(id, _)) => Some(*id),
+                _ => None,
+            },
         }
     }
 
     /// Отмеченное, а если ничего не отмечено — то, что под курсором. Без вложенных в отмеченные папки.
     fn targets(&self) -> Vec<u32> {
         let Some(t) = &self.tree else { return Vec::new() };
-        if self.marked.is_empty() {
-            return self.current().filter(|&c| c != Tree::ROOT).into_iter().collect();
-        }
-        let mut v: Vec<u32> = self
-            .marked
+        let clean;
+        let set = if self.tab == Tab::Clean {
+            // «Что удалить»: всё из отмеченных категорий.
+            clean = self.checked_items();
+            &clean
+        } else {
+            if self.marked.is_empty() {
+                return self.current().filter(|&c| c != Tree::ROOT).into_iter().collect();
+            }
+            &self.marked
+        };
+        let mut v: Vec<u32> = set
             .iter()
             .copied()
             .filter(|&m| {
                 let mut p = t.parent(m);
                 while let Some(x) = p {
-                    if self.marked.contains(&x) {
+                    if set.contains(&x) {
                         return false;
                     }
                     p = t.parent(x);
@@ -289,6 +331,7 @@ impl DiskView {
         let len = match self.tab {
             Tab::Tree => self.rows.len(),
             Tab::Big => self.big.len(),
+            Tab::Clean => self.clean_rows.len(),
         };
         if len == 0 {
             return;
@@ -296,11 +339,13 @@ impl DiskView {
         let at = match self.tab {
             Tab::Tree => self.cur_row(),
             Tab::Big => self.big_cur,
+            Tab::Clean => self.clean_cur,
         };
         let to = (at as isize + delta).clamp(0, len as isize - 1) as usize;
         match self.tab {
             Tab::Tree => self.cur = self.rows[to].0,
             Tab::Big => self.big_cur = to,
+            Tab::Clean => self.clean_cur = to,
         }
         self.scroll_to_cursor = true;
     }
@@ -327,8 +372,15 @@ impl DiskView {
         if k(Modifiers::COMMAND, Key::Num2) {
             self.set_tab(Tab::Big);
         }
+        if k(Modifiers::COMMAND, Key::Num3) {
+            self.set_tab(Tab::Clean);
+        }
         if k(Modifiers::NONE, Key::Tab) {
-            self.set_tab(if self.tab == Tab::Tree { Tab::Big } else { Tab::Tree });
+            self.set_tab(match self.tab {
+                Tab::Tree => Tab::Big,
+                Tab::Big => Tab::Clean,
+                Tab::Clean => Tab::Tree,
+            });
         }
         if k(Modifiers::ALT, Key::ArrowDown) {
             if let Some(id) = self.current() {
@@ -402,7 +454,12 @@ impl DiskView {
                 }
             }
         }
-        if k(Modifiers::NONE, Key::Space) || k(Modifiers::NONE, Key::Insert) {
+        if self.tab == Tab::Clean && k(Modifiers::NONE, Key::Space) {
+            let c = self.clean_sel;
+            if !self.checked.remove(&c) {
+                self.checked.insert(c);
+            }
+        } else if k(Modifiers::NONE, Key::Space) || k(Modifiers::NONE, Key::Insert) {
             if let Some(id) = self.current().filter(|&c| c != Tree::ROOT) {
                 if !self.marked.remove(&id) {
                     self.marked.insert(id);
@@ -438,6 +495,7 @@ impl DiskView {
     pub fn show(&mut self, ui: &mut Ui, keys: bool) -> Vec<Event> {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.refresh_clean();
         if keys {
             self.keys(&ctx);
         }
@@ -582,9 +640,17 @@ impl DiskView {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let big = format!("Крупные файлы · {}", self.big.len());
+                    let junk: u64 =
+                        self.junk.iter().map(|f| f.bytes).sum::<u64>() + self.dup_found().map_or(0, |f| f.bytes);
+                    let clean = if junk > 0 {
+                        format!("Что удалить · {}", format_size(junk))
+                    } else {
+                        "Что удалить".to_string()
+                    };
                     for (tab, title, icon, key) in [
                         (Tab::Tree, "Карта и дерево", ic::SQUARES_FOUR, "Ctrl+1"),
                         (Tab::Big, big.as_str(), ic::LIST_NUMBERS, "Ctrl+2"),
+                        (Tab::Clean, clean.as_str(), ic::BROOM, "Ctrl+3"),
                     ] {
                         let on = self.tab == tab;
                         let job = theme::icon_job(
@@ -616,7 +682,12 @@ impl DiskView {
         let (count, bytes, label) = match &self.tree {
             Some(t) => {
                 let bytes: u64 = targets.iter().map(|&i| t.size(i)).sum();
-                let label = if self.marked.is_empty() {
+                let label = if self.tab == Tab::Clean {
+                    format!(
+                        "к удалению: {}",
+                        plural(targets.len() as u64, "объект", "объекта", "объектов")
+                    )
+                } else if self.marked.is_empty() {
                     targets.first().map(|&i| t.name(i).to_string()).unwrap_or_default()
                 } else {
                     format!("отмечено {}", targets.len())
@@ -681,6 +752,10 @@ impl DiskView {
     }
 
     fn list_ui(&mut self, ui: &mut Ui) {
+        if self.tab == Tab::Clean {
+            self.clean_ui(ui);
+            return;
+        }
         if self.tab != Tab::Tree {
             self.rows_ui(ui);
             return;
@@ -701,11 +776,11 @@ impl DiskView {
         let row_h = theme::row_h() + 4.0;
         let len = match self.tab {
             Tab::Tree => self.rows.len(),
-            Tab::Big => self.big.len(),
+            Tab::Big | Tab::Clean => self.big.len(),
         };
         let cur = match self.tab {
             Tab::Tree => self.cur_row(),
-            Tab::Big => self.big_cur,
+            Tab::Big | Tab::Clean => self.big_cur,
         };
         egui::Frame::new()
             .fill(theme::surface())
@@ -721,7 +796,7 @@ impl DiskView {
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt(match self.tab {
                         Tab::Tree => "disk-tree",
-                        Tab::Big => "disk-big",
+                        Tab::Big | Tab::Clean => "disk-big",
                     })
                     .auto_shrink([false, false]);
                 let id = ui.make_persistent_id(("disk-off", self.tab == Tab::Tree));
@@ -742,7 +817,7 @@ impl DiskView {
                     for i in range {
                         match self.tab {
                             Tab::Tree => self.tree_row(ui, &cols, i, row_h),
-                            Tab::Big => self.big_row(ui, &cols, i, row_h),
+                            Tab::Big | Tab::Clean => self.big_row(ui, &cols, i, row_h),
                         }
                     }
                 });
@@ -1184,6 +1259,411 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
+impl DiskView {
+    /// Дубликаты как категория: все копии, кроме оставляемой.
+    fn dup_found(&self) -> Option<Found> {
+        let t = self.tree.as_ref()?;
+        let groups = self.dups.as_ref()?;
+        let items: Vec<u32> = groups.iter().flat_map(|g| g.files[1..].iter().copied()).collect();
+        let bytes = items.iter().map(|&i| t.size(i)).sum();
+        Some(Found {
+            cat: Category::Duplicates,
+            items,
+            bytes,
+        })
+    }
+
+    fn found(&self, cat: Category) -> Option<Found> {
+        if cat == Category::Duplicates {
+            return self.dup_found();
+        }
+        self.junk.iter().find(|f| f.cat == cat).cloned()
+    }
+
+    fn checked_items(&self) -> HashSet<u32> {
+        let mut set = HashSet::new();
+        for &cat in &Category::ALL {
+            if self.checked.contains(&cat) {
+                if let Some(f) = self.found(cat) {
+                    set.extend(f.items);
+                }
+            }
+        }
+        set
+    }
+
+    /// Пересчитать мусор после нового сканирования или удаления; забрать дубликаты из фона.
+    fn refresh_clean(&mut self) {
+        let Some(t) = &self.tree else {
+            self.junk.clear();
+            self.dups = None;
+            self.dup_search = None;
+            return;
+        };
+        let mut changed = false;
+        if let Some(found) = self.dup_search.as_ref().and_then(|s| s.take()) {
+            self.dups = Some(found);
+            self.dup_search = None;
+            changed = true;
+        }
+        if self.junk_gen != self.gen {
+            self.junk_gen = self.gen;
+            self.junk = cleanup::find_junk(t, std::time::SystemTime::now());
+            if let Some(groups) = &mut self.dups {
+                for g in groups.iter_mut() {
+                    g.files.retain(|&f| !t.is_removed(f));
+                }
+                groups.retain(|g| g.files.len() > 1);
+            }
+            if !self.checked_init {
+                self.checked_init = true;
+                self.checked = Category::ALL.iter().copied().filter(|c| c.safe()).collect();
+                if let Some(f) = self.junk.first() {
+                    self.clean_sel = f.cat;
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.rebuild_clean_rows();
+        }
+    }
+
+    fn rebuild_clean_rows(&mut self) {
+        self.clean_rows.clear();
+        if self.clean_sel == Category::Duplicates {
+            if let Some(groups) = &self.dups {
+                for g in groups {
+                    self.clean_rows.push(CleanRow::Group(g.size, g.files.len()));
+                    for (i, &f) in g.files.iter().enumerate() {
+                        self.clean_rows.push(CleanRow::Item(f, i == 0));
+                    }
+                }
+            }
+        } else if let Some(f) = self.found(self.clean_sel) {
+            self.clean_rows = f.items.iter().map(|&i| CleanRow::Item(i, false)).collect();
+        }
+        self.clean_cur = self.clean_cur.min(self.clean_rows.len().saturating_sub(1));
+    }
+
+    fn select_category(&mut self, cat: Category) {
+        if self.clean_sel != cat {
+            self.clean_sel = cat;
+            self.clean_cur = 0;
+            self.rebuild_clean_rows();
+        }
+    }
+
+    fn clean_ui(&mut self, ui: &mut Ui) {
+        let full = ui.available_rect_before_wrap();
+        let gap = 10.0;
+        let left_w = (full.width() * 0.4).clamp(340.0, 460.0).min(full.width());
+        let lr = egui::Rect::from_min_size(full.min, egui::vec2(left_w, full.height()));
+        let rr = egui::Rect::from_min_max(egui::pos2(lr.right() + gap, full.top()), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lr), |ui| self.categories_ui(ui));
+        if rr.width() > 160.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rr), |ui| self.clean_list_ui(ui));
+        }
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    fn categories_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Frame::new()
+            .fill(theme::surface())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(6, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(ui.available_height());
+                let mut shown = 0;
+                for &cat in &Category::ALL {
+                    let found = self.found(cat);
+                    if found.is_none() && cat != Category::Duplicates {
+                        continue;
+                    }
+                    shown += 1;
+                    let (bytes, count) = found.as_ref().map_or((0, 0), |f| (f.bytes, f.items.len()));
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 54.0), Sense::click());
+                    let p = ui.painter_at(rect);
+                    let sel = self.clean_sel == cat;
+                    if sel {
+                        p.rect_filled(rect, 6.0, theme::cursor_bg());
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 6.0, theme::surface_2());
+                    }
+                    let checked = self.checked.contains(&cat);
+                    let has = found.is_some();
+                    let bx = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 18.0, rect.top() + 18.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    if has {
+                        if checked {
+                            p.rect_filled(bx, 4.0, theme::accent());
+                            p.text(
+                                bx.center(),
+                                Align2::CENTER_CENTER,
+                                ic::CHECK,
+                                FontId::new(12.0, theme::icons()),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            p.rect_stroke(bx, 4.0, Stroke::new(1.5, theme::text_faint()), egui::StrokeKind::Inside);
+                        }
+                    }
+                    let x = rect.left() + 36.0;
+                    p.text(
+                        egui::pos2(x, rect.top() + 18.0),
+                        Align2::LEFT_CENTER,
+                        cat.title(),
+                        FontId::new(theme::fs(13.5), theme::semibold()),
+                        theme::text(),
+                    );
+                    let hint_rect = egui::Rect::from_min_max(
+                        egui::pos2(x, rect.top() + 28.0),
+                        egui::pos2(rect.right() - 86.0, rect.bottom()),
+                    );
+                    p.with_clip_rect(hint_rect).text(
+                        egui::pos2(x, rect.top() + 38.0),
+                        Align2::LEFT_CENTER,
+                        cat.hint(),
+                        FontId::proportional(theme::fs(11.5)),
+                        theme::text_faint(),
+                    );
+                    let rx = rect.right() - 10.0;
+                    if has {
+                        right_text(&p, rx, rect.top() + 18.0, &format_size(bytes), theme::text(), true);
+                        right_text(
+                            &p,
+                            rx,
+                            rect.top() + 38.0,
+                            &group(count as u64),
+                            theme::text_faint(),
+                            false,
+                        );
+                    } else if let Some(s) = &self.dup_search {
+                        let done = s.checked.load(std::sync::atomic::Ordering::Relaxed);
+                        right_text(&p, rx, rect.top() + 18.0, "ищу…", theme::accent(), false);
+                        right_text(
+                            &p,
+                            rx,
+                            rect.top() + 38.0,
+                            &format!("{} из {}", group(done), group(s.total)),
+                            theme::text_faint(),
+                            false,
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                    } else {
+                        let br = egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - 80.0, rect.top() + 6.0),
+                            egui::vec2(72.0, 26.0),
+                        );
+                        let b = ui.put(br, egui::Button::new(RichText::new("Найти").size(theme::fs(12.5))));
+                        if b.clicked() {
+                            if let Some(t) = &self.tree {
+                                let c = ctx.clone();
+                                self.dup_search = Some(DupSearch::start(t, move || c.request_repaint()));
+                            }
+                        }
+                    }
+                    if resp.clicked() {
+                        let on_box = resp.interact_pointer_pos().is_some_and(|q| q.x < rect.left() + 34.0);
+                        if on_box && has {
+                            if !self.checked.remove(&cat) {
+                                self.checked.insert(cat);
+                            }
+                        } else {
+                            self.select_category(cat);
+                        }
+                    }
+                    ui.add_space(2.0);
+                }
+                if shown == 1 && self.junk.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Мусора в известных местах не нашлось.")
+                            .size(theme::fs(12.5))
+                            .color(theme::text_dim()),
+                    );
+                }
+                ui.add_space(10.0);
+                let total: u64 = Category::ALL
+                    .iter()
+                    .filter(|c| self.checked.contains(c))
+                    .filter_map(|&c| self.found(c))
+                    .map(|f| f.bytes)
+                    .sum();
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Отмечено:")
+                            .size(theme::fs(13.0))
+                            .color(theme::text_dim()),
+                    );
+                    ui.label(
+                        RichText::new(format_size(total))
+                            .family(theme::semibold())
+                            .size(theme::fs(13.0))
+                            .color(theme::success()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Пробел — отметить категорию · Del — в корзину · Shift+Del — насовсем")
+                            .size(theme::fs(11.5))
+                            .color(theme::text_faint()),
+                    );
+                });
+            });
+    }
+
+    fn clean_list_ui(&mut self, ui: &mut Ui) {
+        let row_h = theme::row_h() + 4.0;
+        egui::Frame::new()
+            .fill(theme::surface())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(self.clean_sel.title())
+                            .family(theme::semibold())
+                            .size(theme::fs(13.5))
+                            .color(theme::text()),
+                    );
+                    ui.label(
+                        RichText::new(self.clean_sel.hint())
+                            .size(theme::fs(12.0))
+                            .color(theme::text_faint()),
+                    );
+                });
+                let view_h = ui.available_height();
+                self.page = (view_h / row_h) as usize;
+                if self.clean_rows.is_empty() {
+                    ui.add_space(12.0);
+                    let text = if self.clean_sel == Category::Duplicates && self.dups.is_none() {
+                        "Нажмите «Найти» слева: Стрела сравнит файлы от 1 МБ с одинаковым размером."
+                    } else {
+                        "Здесь пусто."
+                    };
+                    ui.label(RichText::new(text).size(theme::fs(12.5)).color(theme::text_dim()));
+                    ui.allocate_space(ui.available_size());
+                    return;
+                }
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt("disk-clean")
+                    .auto_shrink([false, false]);
+                let id = ui.make_persistent_id("disk-clean-off");
+                if std::mem::take(&mut self.scroll_to_cursor) {
+                    let off: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+                    let y = self.clean_cur as f32 * row_h;
+                    if y < off || y > off + view_h - row_h {
+                        area = area.vertical_scroll_offset((y - view_h / 2.0).max(0.0));
+                    }
+                }
+                let out = area.show_rows(ui, row_h, self.clean_rows.len(), |ui, range| {
+                    for i in range {
+                        self.clean_row(ui, i, row_h);
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(id, out.state.clamped_offset().y));
+            });
+    }
+
+    fn clean_row(&mut self, ui: &mut Ui, i: usize, row_h: f32) {
+        let Some(t) = &self.tree else { return };
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), Sense::click());
+        let p = ui.painter_at(rect);
+        let y = rect.center().y;
+        match self.clean_rows[i] {
+            CleanRow::Group(size, n) => {
+                p.text(
+                    egui::pos2(rect.left() + 8.0, y + 2.0),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{} по {} · лишнее {}",
+                        plural(n as u64, "копия", "копии", "копий"),
+                        format_size(size),
+                        format_size(size * (n as u64 - 1))
+                    ),
+                    FontId::new(theme::fs(12.0), theme::semibold()),
+                    theme::text_dim(),
+                );
+            }
+            CleanRow::Item(id, keep) => {
+                row_bg(&p, rect, i == self.clean_cur, false, resp.hovered());
+                let (_, name_color) = draw_icon(&p, t, id, egui::pos2(rect.left() + 18.0, y), false);
+                let name_w = (w * 0.38).max(160.0);
+                let name_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 32.0, rect.top()),
+                    egui::pos2(rect.left() + name_w, rect.bottom()),
+                );
+                let shown = if keep {
+                    format!("{}   · оставить", t.name(id))
+                } else {
+                    t.name(id).to_string()
+                };
+                p.with_clip_rect(name_rect).text(
+                    egui::pos2(name_rect.left(), y),
+                    Align2::LEFT_CENTER,
+                    shown,
+                    FontId::proportional(theme::fs(13.0)),
+                    if keep { theme::success() } else { name_color },
+                );
+                let time_w = if w > 700.0 { 132.0 } else { 0.0 };
+                let size_x = rect.right() - time_w - 8.0;
+                let dir_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + name_w + 6.0, rect.top()),
+                    egui::pos2(size_x - 90.0, rect.bottom()),
+                );
+                let folder = t
+                    .parent(id)
+                    .map(|q| t.path(q).display().to_string())
+                    .unwrap_or_default();
+                p.with_clip_rect(dir_rect).text(
+                    egui::pos2(dir_rect.left(), y),
+                    Align2::LEFT_CENTER,
+                    folder,
+                    FontId::proportional(theme::fs(12.0)),
+                    theme::text_faint(),
+                );
+                right_text(
+                    &p,
+                    size_x,
+                    y,
+                    &format_size(t.size(id)),
+                    if keep { theme::text_dim() } else { theme::text() },
+                    !keep,
+                );
+                if time_w > 0.0 {
+                    right_text(
+                        &p,
+                        rect.right() - 8.0,
+                        y,
+                        &format_time(t.mtime(id)),
+                        theme::text_faint(),
+                        false,
+                    );
+                }
+                if resp.clicked() {
+                    self.clean_cur = i;
+                }
+                if resp.double_clicked() {
+                    self.reveal(id);
+                }
+            }
+        }
+    }
+}
+
 /// Корень тома: `C:\` для `C:\Users\Mike`.
 fn volume_root(p: &Path) -> PathBuf {
     p.ancestors()
@@ -1488,6 +1968,45 @@ mod tests {
         v.zoom_out();
         v.zoom_out();
         assert_eq!(v.focus, Tree::ROOT);
+    }
+
+    #[test]
+    fn clean_tab_deletes_checked_categories() {
+        let t = tempfile::tempdir().unwrap();
+        let local = t.path().join("AppData").join("Local");
+        std::fs::create_dir_all(local.join("Temp").join("sub")).unwrap();
+        std::fs::write(local.join("Temp").join("a.tmp"), vec![0u8; 100]).unwrap();
+        std::fs::write(local.join("Temp").join("sub").join("b.tmp"), vec![0u8; 50]).unwrap();
+        std::fs::create_dir_all(t.path().join("p").join("node_modules")).unwrap();
+        std::fs::write(t.path().join("p").join("node_modules").join("x.js"), vec![0u8; 70]).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = DiskView::new(&ctx, t.path().to_path_buf());
+        while v.is_scanning() {
+            v.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        v.refresh_clean();
+        v.tab = Tab::Clean;
+        // Временные отмечены сразу, папки сборок — нет.
+        assert!(v.checked.contains(&Category::Temp) && !v.checked.contains(&Category::BuildDirs));
+        assert_eq!(v.clean_sel, Category::Temp);
+        assert_eq!(v.clean_rows.len(), 2);
+        v.request_delete(false);
+        let Some(Event::Delete { mut paths, .. }) = v.events.pop() else {
+            panic!("ожидали удаление")
+        };
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![local.join("Temp").join("a.tmp"), local.join("Temp").join("sub")]
+        );
+        // Удалили — категория исчезает после пересчёта.
+        std::fs::remove_dir_all(local.join("Temp").join("sub")).unwrap();
+        std::fs::remove_file(local.join("Temp").join("a.tmp")).unwrap();
+        v.settle();
+        v.refresh_clean();
+        assert!(v.found(Category::Temp).is_none());
+        assert_eq!(v.found(Category::BuildDirs).unwrap().bytes, 70);
     }
 
     #[test]
