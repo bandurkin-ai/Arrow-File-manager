@@ -104,6 +104,8 @@ pub struct Panel {
     pub show_hidden: bool,
     focus_filter: bool,
     focus_path: bool,
+    /// Когда путь папки скопирован кнопкой в строке пути (для «Скопировано»).
+    path_copied_at: Option<f64>,
     /// Текущая папка в избранном (выставляет приложение перед отрисовкой).
     pub is_favorite: bool,
     /// Посчитанные размеры папок: (размер, подсчёт закончен).
@@ -180,6 +182,7 @@ impl Panel {
             show_hidden,
             focus_filter: false,
             focus_path: false,
+            path_copied_at: None,
             is_favorite: false,
             sizes: HashMap::new(),
             size_queue: None,
@@ -1245,10 +1248,26 @@ impl Panel {
                         return;
                     }
 
+                    // «Скопировано» держится полторы секунды после нажатия.
+                    let now = ui.input(|i| i.time);
+                    let copied = self.path_copied_at.is_some_and(|t| now - t < COPIED_SECS);
+                    let copied_font = FontId::proportional(theme::fs(12.0));
+                    let copied_w = if copied {
+                        ui.fonts_mut(|f| {
+                            f.layout_no_wrap(COPIED_TEXT.into(), copied_font.clone(), Color32::WHITE)
+                                .size()
+                                .x
+                        }) + 4.0
+                    } else {
+                        0.0
+                    };
+                    // Справа: копировать путь, звезда, новая вкладка.
+                    let right_w = 84.0 + copied_w;
+
                     // Хлебные крошки.
                     let crumbs: Vec<PathBuf> = self.cur().ancestors().map(Path::to_path_buf).collect();
                     let server = self.remote.as_ref().map(|r| r.title.clone());
-                    let avail = ui.available_width() - 58.0;
+                    let avail = ui.available_width() - right_w - 2.0;
                     let mut shown: Vec<PathBuf> = Vec::new();
                     let mut width = 0.0;
                     let font = FontId::proportional(theme::fs(13.5));
@@ -1291,12 +1310,34 @@ impl Panel {
                         }
                     }
                     // Пустое место справа — клик открывает ввод пути.
-                    let rest =
-                        ui.allocate_response(egui::vec2((ui.available_width() - 56.0).max(0.0), 26.0), Sense::click());
+                    let rest = ui.allocate_response(
+                        egui::vec2((ui.available_width() - right_w).max(0.0), 26.0),
+                        Sense::click(),
+                    );
                     if rest.clicked() {
                         self.open_path_edit();
                     }
                     rest.on_hover_text("Ввести путь (Ctrl+L)");
+                    if copied {
+                        ui.label(RichText::new(COPIED_TEXT).font(copied_font).color(theme::success()));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                            COPIED_SECS - (now - self.path_copied_at.unwrap_or(now)),
+                        ));
+                    } else {
+                        self.path_copied_at = None;
+                    }
+                    let (icon, color) = if copied {
+                        (ic::CHECK, theme::success())
+                    } else {
+                        (ic::COPY, theme::text_dim())
+                    };
+                    let b = egui::Button::new(theme::icon(icon).size(theme::fs(15.0)).color(color))
+                        .frame(false)
+                        .min_size(egui::vec2(26.0, 26.0));
+                    if ui.add(b).on_hover_text("Копировать путь папки").clicked() {
+                        ui.ctx().copy_text(self.cur().display().to_string());
+                        self.path_copied_at = Some(now);
+                    }
                     let (star, color, tip) = if self.is_favorite {
                         (ic::STAR, theme::mark(), "Убрать из избранного (Ctrl+B)")
                     } else {
@@ -1690,6 +1731,9 @@ fn remote_str(p: &Path) -> String {
     }
 }
 
+const COPIED_TEXT: &str = "Скопировано";
+const COPIED_SECS: f64 = 1.5;
+
 fn crumb_label(p: &Path, server: Option<&str>) -> String {
     if let Some(title) = server {
         if p.file_name().is_none() {
@@ -2002,6 +2046,17 @@ mod tests {
 
     fn names(p: &Panel) -> Vec<String> {
         p.view.iter().map(|&i| p.entries[i].name.clone()).collect()
+    }
+
+    /// Кнопка в строке пути копирует путь папки и показывает «Скопировано», не открывая ввод пути.
+    #[test]
+    fn copy_path_button() {
+        let (_t, ctx, mut panels) = setup();
+        // Справа налево: «+» (456..482), звезда (428..454), копирование (400..426).
+        click(&ctx, &mut panels, egui::pos2(413.0, 21.0));
+        assert!(panels[0].path_copied_at.is_some());
+        assert!(panels[0].path_edit.is_none());
+        assert!(panels[1].path_copied_at.is_none());
     }
 
     /// Архив открывается по Enter как папка: вход, подпапки, «..», выход на диск на сам архив.
