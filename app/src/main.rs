@@ -154,10 +154,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let opts = parse_args();
-    #[cfg(windows)]
-    if opts.screenshot.is_none() {
-        jumplist::install();
-    }
+    // Регистрация пунктов меню значка временно выключена: после неё Стрела у Mike перестала
+    // запускаться (0.2.18). Обработчик `--elevate` оставлен, он срабатывает только с этим ключом.
     if opts.screenshot.is_none() {
         if let Some(dir) = strela_core::journal::data_dir() {
             crash::install(dir);

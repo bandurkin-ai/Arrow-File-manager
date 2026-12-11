@@ -87,6 +87,7 @@ pub fn relaunch_elevated_if_asked() -> bool {
 }
 
 /// Обновляет список задач значка в фоне; ошибки не мешают работе.
+#[allow(dead_code)]
 pub fn install() {
     std::thread::spawn(|| unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
