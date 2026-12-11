@@ -25,6 +25,8 @@ pub enum Event {
     /// Показать в панели: перейти в папку и поставить курсор на объект.
     Reveal(PathBuf),
     Toast(String, bool),
+    /// Перезапуститься от имени администратора и открыть анализ этой папки.
+    Elevate(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct DiskView {
     map: Option<(MapKey, Vec<Cell>)>,
     /// Растёт при каждом изменении дерева: раскладку надо пересчитать.
     gen: u64,
+    /// Запущены от имени администратора (иначе MFT не прочитать).
+    elevated: bool,
     /// Строк на экране (для PgUp/PgDn).
     page: usize,
     events: Vec<Event>,
@@ -81,6 +85,7 @@ impl DiskView {
             focus: Tree::ROOT,
             map: None,
             gen: 0,
+            elevated: strela_core::sys::is_elevated(),
             page: 20,
             events: Vec::new(),
         };
@@ -542,7 +547,35 @@ impl DiskView {
                         if s.denied > 0 {
                             text.push_str(&format!(" · без доступа: {}", group(s.denied)));
                         }
+                        if s.mft {
+                            text = text.replace(&format!(" · потоков: {}", s.threads), "");
+                        }
                         ui.label(RichText::new(text).size(theme::fs(12.5)).color(theme::text_faint()));
+                        if s.mft {
+                            ui.label(
+                                RichText::new(format!("{} MFT", ic::LIGHTNING))
+                                    .size(theme::fs(12.5))
+                                    .color(theme::success()),
+                            )
+                            .on_hover_text("Прочитано напрямую из таблицы MFT тома NTFS");
+                        } else if cfg!(windows) && !self.elevated && diskmap::uses_mft(&self.root) {
+                            let b = egui::Button::new(
+                                RichText::new(format!("{} Быстрее от имени администратора", ic::LIGHTNING))
+                                    .size(theme::fs(12.0))
+                                    .color(theme::accent()),
+                            )
+                            .frame(false);
+                            if ui
+                                .add(b)
+                                .on_hover_text(
+                                    "С правами администратора Стрела читает таблицу MFT тома напрямую: \
+                                     весь диск за секунды и без «нет доступа»",
+                                )
+                                .clicked()
+                            {
+                                self.events.push(Event::Elevate(self.root.clone()));
+                            }
+                        }
                     }
                 });
                 ui.add_space(6.0);

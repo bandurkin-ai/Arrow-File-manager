@@ -2166,6 +2166,18 @@ impl StrelaApp {
                         passes: self.ops.copy.wipe_passes,
                     });
                 }
+                disk_ui::Event::Elevate(root) => {
+                    #[cfg(windows)]
+                    {
+                        let other = self.panels[self.other()].path.display().to_string();
+                        let args = vec![root.display().to_string(), other, "--disk-usage".to_string()];
+                        if crate::jumplist::run_elevated(&args) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = root;
+                }
                 disk_ui::Event::Reveal(path) => {
                     self.disk = None;
                     let a = self.active;

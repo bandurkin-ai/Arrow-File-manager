@@ -54,6 +54,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Select-String -Path perf.log -Pattern 'list_dir|sort |кадр|загрузка' | ForEach-Object { Write-Output $_.Line }
 
+      - name: Анализ места через MFT (сверка с обычным обходом)
+        run: |
+          cargo test --release -p strela-core -- --ignored --nocapture mft_matches_walk 2>&1 | Tee-Object mft.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path mft.log -Pattern 'panicked|error|FAILED|assert' | Select-Object -First 20 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit 1
+          }
+          Select-String -Path mft.log -Pattern 'MFT' | ForEach-Object { Write-Output $_.Line }
+
       - name: Сборка .exe
         run: |
           cargo build --release -p strela 2>&1 | Tee-Object build.log

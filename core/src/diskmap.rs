@@ -52,6 +52,8 @@ pub struct ScanStats {
     pub denied: u64,
     pub elapsed: Duration,
     pub threads: usize,
+    /// Как читали: `true` — напрямую из MFT тома (NTFS, права администратора).
+    pub mft: bool,
 }
 
 /// Результат обхода: дерево папки.
@@ -303,6 +305,13 @@ pub fn is_protected(path: &Path) -> bool {
     false
 }
 
+/// Читать ли MFT для этой папки: том читается целиком, поэтому выгодно только для
+/// корня диска и папок до второго уровня (`C:\\Users\\Mike`). Глубже обычный обход быстрее.
+/// Нужны ещё права администратора и NTFS — их проверяет само чтение.
+pub fn uses_mft(root: &Path) -> bool {
+    mft::split_volume(root).is_some_and(|(_, rel)| rel.len() <= 2)
+}
+
 /// Промежуточное состояние обхода.
 #[derive(Clone, Debug, Default)]
 pub struct ScanProgress {
@@ -514,7 +523,18 @@ fn scan_with(root: &Path, threads: usize, cancel: &AtomicBool, c: &Counters) -> 
         return None;
     }
 
-    let Build { mut nodes, names } = build.into_inner().unwrap();
+    let Build { nodes, names } = build.into_inner().unwrap();
+    let mut stats = ScanStats {
+        threads,
+        ..Default::default()
+    };
+    stats.elapsed = started.elapsed();
+    Some(finish(nodes, names, root.to_path_buf(), stats))
+}
+
+/// Досчитать размеры папок снизу вверх и упорядочить детей. Узлы: корень первым,
+/// дети каждого узла подряд и всегда после родителя.
+fn finish(mut nodes: Vec<Node>, names: String, root: PathBuf, mut stats: ScanStats) -> Tree {
     // Дети всегда добавлены позже родителя: идём с конца и складываем в родителя.
     let mut denied = 0;
     for i in (1..nodes.len()).rev() {
@@ -532,19 +552,15 @@ fn scan_with(root: &Path, threads: usize, cancel: &AtomicBool, c: &Counters) -> 
         denied += 1;
     }
     let order: Vec<u32> = (0..nodes.len() as u32).collect();
-    let stats = ScanStats {
-        files: nodes[0].files as u64,
-        dirs: nodes[0].dirs as u64,
-        bytes: nodes[0].size,
-        denied,
-        elapsed: started.elapsed(),
-        threads,
-    };
+    stats.files = nodes[0].files as u64;
+    stats.dirs = nodes[0].dirs as u64;
+    stats.bytes = nodes[0].size;
+    stats.denied = denied;
     let mut tree = Tree {
         nodes,
         names,
         order,
-        root: root.to_path_buf(),
+        root,
         stats,
     };
     for i in 0..tree.nodes.len() as u32 {
@@ -552,7 +568,7 @@ fn scan_with(root: &Path, threads: usize, cancel: &AtomicBool, c: &Counters) -> 
             tree.sort_children(i);
         }
     }
-    Some(tree)
+    tree
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -588,8 +604,16 @@ impl Scan {
                 done.clone(),
             );
             thread::spawn(move || {
-                let threads = threads_for(&root);
-                let tree = scan_with(&root, threads, &cancel, &counters);
+                let via_mft = if uses_mft(&root) {
+                    mft::scan(&root, &cancel, &counters)
+                } else {
+                    None
+                };
+                let tree = match via_mft {
+                    Some(t) => Some(t),
+                    None if cancel.load(Ordering::Relaxed) => None,
+                    None => scan_with(&root, threads_for(&root), &cancel, &counters),
+                };
                 *result.lock().unwrap() = tree;
                 done.store(true, Ordering::Release);
                 notify();
@@ -641,6 +665,9 @@ impl Drop for Scan {
         self.cancel();
     }
 }
+
+#[path = "mft.rs"]
+mod mft;
 
 #[cfg(test)]
 #[path = "diskmap_tests.rs"]
