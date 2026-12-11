@@ -61,19 +61,22 @@ pub fn relaunch_elevated_if_asked() -> bool {
     if !args.iter().any(|a| a == ELEVATE_ARG) {
         return false;
     }
+    let rest: Vec<String> = args.into_iter().filter(|a| a != ELEVATE_ARG).collect();
+    run_elevated(&rest);
+    true
+}
+
+/// Запустить Стрелу от имени администратора (окно UAC) с этими аргументами.
+/// `false` — отказались в окне UAC или запустить не удалось.
+pub fn run_elevated(args: &[String]) -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return true;
+        return false;
     };
-    let params = args
-        .iter()
-        .filter(|a| *a != ELEVATE_ARG)
-        .map(|a| quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let params = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let (verb, file, params, dir) = (wide("runas"), wide(&exe), wide(&params), wide(&dir));
     // Отказ в окне UAC — не ошибка: просто ничего не открываем.
-    unsafe {
+    let h = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
@@ -81,9 +84,9 @@ pub fn relaunch_elevated_if_asked() -> bool {
             PCWSTR(params.as_ptr()),
             PCWSTR(dir.as_ptr()),
             SW_SHOWNORMAL,
-        );
-    }
-    true
+        )
+    };
+    h.0 as isize > 32
 }
 
 /// Обновляет список задач значка в фоне; ошибки не мешают работе.
