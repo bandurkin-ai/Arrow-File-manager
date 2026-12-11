@@ -9,6 +9,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Key, Margin, Modifiers, RichTe
 use egui_phosphor::regular as ic;
 use strela_core::cleanup::{self, Category, DupGroup, DupSearch, Found};
 use strela_core::diskmap::{self, Scan, Tree};
+use strela_core::sunburst::{self, Arc};
 use strela_core::treemap::{self, Cell};
 use strela_core::{format_size, format_time};
 
@@ -67,6 +68,10 @@ pub struct DiskView {
     focus: u32,
     /// Раскладка карты: (корень, прямоугольник, поколение дерева) и клетки.
     map: Option<(MapKey, Vec<Cell>)>,
+    /// Вид справа от дерева: кольца (sunburst) вместо прямоугольников (Ctrl+M).
+    pub rings: bool,
+    /// Раскладка колец: (корень, число колец, поколение дерева) и дуги.
+    arcs: Option<((u32, u16, u64), Vec<Arc>)>,
     /// Растёт при каждом изменении дерева: раскладку надо пересчитать.
     gen: u64,
     /// «Что удалить»: найденный мусор (для поколения дерева `junk_gen`).
@@ -106,6 +111,8 @@ impl DiskView {
             scroll_to_cursor: false,
             focus: Tree::ROOT,
             map: None,
+            rings: false,
+            arcs: None,
             gen: 0,
             elevated: strela_core::sys::is_elevated(),
             junk: Vec::new(),
@@ -389,6 +396,9 @@ impl DiskView {
         }
         if k(Modifiers::ALT, Key::ArrowUp) {
             self.zoom_out();
+        }
+        if k(Modifiers::COMMAND, Key::M) {
+            self.rings = !self.rings;
         }
         let page = self.page.max(1) as isize;
         if k(Modifiers::NONE, Key::ArrowDown) {
@@ -1028,6 +1038,7 @@ impl DiskView {
         }
         chain.reverse();
         let mut go = None;
+        let mut toggle = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.set_min_height(26.0);
@@ -1063,11 +1074,38 @@ impl DiskView {
                     .size(theme::fs(12.5))
                     .color(theme::text_faint()),
             );
+            theme::right_row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (rings, icon, tip) in [
+                    (true, ic::CHART_DONUT, "Кольца (Ctrl+M)"),
+                    (false, ic::SQUARES_FOUR, "Прямоугольники (Ctrl+M)"),
+                ] {
+                    let on = self.rings == rings;
+                    let b = egui::Button::new(theme::icon(icon).size(theme::fs(14.0)).color(if on {
+                        theme::text()
+                    } else {
+                        theme::text_faint()
+                    }))
+                    .fill(if on { theme::surface_3() } else { Color32::TRANSPARENT })
+                    .min_size(egui::vec2(30.0, 24.0));
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        toggle = Some(rings);
+                    }
+                }
+            });
         });
         if let Some(g) = go {
             self.focus = g;
         }
+        if let Some(r) = toggle {
+            self.rings = r;
+        }
         ui.add_space(2.0);
+        if self.rings {
+            self.rings_ui(ui);
+            return;
+        }
+        let Some(t) = &self.tree else { return };
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click());
         let painter = ui.painter_at(rect);
@@ -1173,20 +1211,7 @@ impl DiskView {
                 egui::StrokeKind::Inside,
             );
         }
-        let total = t.size(self.focus).max(1);
-        let tip = hovered.map(|c| {
-            format!(
-                "{}\n{} · {} от «{}»",
-                t.path(c.id).display(),
-                format_size(t.size(c.id)),
-                pct(t.size(c.id) as f32 / total as f32),
-                if self.focus == Tree::ROOT {
-                    t.root_path().display().to_string()
-                } else {
-                    t.name(self.focus).to_string()
-                }
-            )
-        });
+        let tip = hovered.map(|c| self.map_tip(t, c.id));
         let clicked = resp.clicked();
         let double = resp.double_clicked();
         let secondary = resp.secondary_clicked();
@@ -1208,7 +1233,253 @@ impl DiskView {
             self.zoom_out();
         }
     }
+
+    /// Подсказка при наведении: путь, размер и доля от корня карты.
+    fn map_tip(&self, t: &Tree, id: u32) -> String {
+        let total = t.size(self.focus).max(1);
+        format!(
+            "{}\n{} · {} от «{}»",
+            t.path(id).display(),
+            format_size(t.size(id)),
+            pct(t.size(id) as f32 / total as f32),
+            if self.focus == Tree::ROOT {
+                t.root_path().display().to_string()
+            } else {
+                t.name(self.focus).to_string()
+            }
+        )
+    }
+
+    /// Кольца (sunburst): в центре — корень карты, вокруг уровни вложенности.
+    fn rings_ui(&mut self, ui: &mut Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, theme::surface());
+        let Some(t) = &self.tree else { return };
+        let g = Rings::new(rect);
+        let key = (self.focus, g.count, self.gen);
+        if self.arcs.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.arcs = Some((key, sunburst::layout(t, self.focus, g.count)));
+        }
+        let arcs = &self.arcs.as_ref().unwrap().1;
+
+        let mut mesh = egui::Mesh::default();
+        for a in arcs {
+            let c = ring_color(t, self.focus, a.id);
+            g.fill(&mut mesh, a, c);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        // Подписи — где дуга достаточно длинная.
+        let small = FontId::proportional(theme::fs(11.0));
+        for a in arcs {
+            let (r_in, r_out) = g.radii(a.depth);
+            let mid_r = (r_in + r_out) / 2.0;
+            let len = a.span() * std::f32::consts::TAU * mid_r;
+            let name = t.name(a.id);
+            let need = name.chars().count() as f32 * theme::fs(11.0) * 0.55 + 8.0;
+            if len > need.max(40.0) && r_out - r_in >= 16.0 {
+                painter.text(
+                    g.point((a.a0 + a.a1) / 2.0, mid_r),
+                    Align2::CENTER_CENTER,
+                    name,
+                    small.clone(),
+                    Color32::from_white_alpha(235),
+                );
+            }
+        }
+        // Центр: корень карты, его размер; щелчок — наружу.
+        painter.circle_filled(g.c, g.r0 - 2.0, theme::surface_3());
+        let center_name = if self.focus == Tree::ROOT {
+            t.root_path().display().to_string()
+        } else {
+            t.name(self.focus).to_string()
+        };
+        let clip = painter.with_clip_rect(egui::Rect::from_center_size(g.c, egui::vec2(g.r0 * 1.8, g.r0 * 1.8)));
+        clip.text(
+            g.c - egui::vec2(0.0, 9.0),
+            Align2::CENTER_CENTER,
+            center_name,
+            FontId::new(theme::fs(12.0), theme::semibold()),
+            theme::text(),
+        );
+        clip.text(
+            g.c + egui::vec2(0.0, 9.0),
+            Align2::CENTER_CENTER,
+            format_size(t.size(self.focus)),
+            small.clone(),
+            theme::text_dim(),
+        );
+        // Отмеченные, курсор и наведение — поверх.
+        for a in arcs {
+            if self.marked.contains(&a.id) {
+                painter.add(egui::Shape::closed_line(g.outline(a), Stroke::new(2.5, theme::mark())));
+            }
+        }
+        if let Some(a) = arcs.iter().find(|a| a.id == self.cur) {
+            let pts = g.outline(a);
+            painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(3.0, Color32::BLACK)));
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, Color32::WHITE)));
+        }
+        let hovered = resp.hover_pos().and_then(|p| g.hit(arcs, p));
+        if let Some(Some(i)) = hovered {
+            painter.add(egui::Shape::closed_line(
+                g.outline(&arcs[i]),
+                Stroke::new(1.0, Color32::from_white_alpha(220)),
+            ));
+        }
+        let hovered_id = hovered.map(|h| h.map(|i| arcs[i].id));
+        let tip = match hovered_id {
+            Some(Some(id)) => Some(self.map_tip(t, id)),
+            Some(None) if self.focus != Tree::ROOT => Some("Щелчок — на уровень выше".to_string()),
+            _ => None,
+        };
+        let (clicked, double, secondary) = (resp.clicked(), resp.double_clicked(), resp.secondary_clicked());
+        if let Some(tip) = tip {
+            resp.on_hover_text_at_pointer(tip);
+        }
+        match hovered_id {
+            Some(Some(id)) => {
+                if clicked {
+                    if ui.input(|i| i.modifiers.command) && !self.marked.remove(&id) {
+                        self.marked.insert(id);
+                    }
+                    self.select(id);
+                }
+                if double {
+                    self.zoom_in(id);
+                }
+            }
+            Some(None) if clicked => self.zoom_out(),
+            _ => {}
+        }
+        if secondary {
+            self.zoom_out();
+        }
+    }
 }
+
+/// Геометрия колец в прямоугольнике: центр, радиус центра, ширина и число колец.
+struct Rings {
+    c: egui::Pos2,
+    r0: f32,
+    w: f32,
+    count: u16,
+}
+
+impl Rings {
+    fn new(rect: egui::Rect) -> Self {
+        let radius = (rect.width().min(rect.height()) / 2.0 - 10.0).max(40.0);
+        let r0 = (radius * 0.24).max(34.0).min(radius - 20.0);
+        let count = (((radius - r0) / 34.0) as u16).clamp(2, 8);
+        Self {
+            c: rect.center(),
+            r0,
+            w: (radius - r0) / count as f32,
+            count,
+        }
+    }
+
+    fn radii(&self, depth: u16) -> (f32, f32) {
+        let r_in = self.r0 + (depth - 1) as f32 * self.w;
+        (r_in, r_in + self.w)
+    }
+
+    /// Точка по доле круга (0 — «12 часов», по часовой стрелке) и радиусу.
+    fn point(&self, frac: f32, r: f32) -> egui::Pos2 {
+        let th = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        self.c + egui::vec2(th.cos(), th.sin()) * r
+    }
+
+    /// Края дуги с зазором ~1 точка между соседями.
+    fn bounds(&self, a: &Arc) -> (f32, f32, f32, f32, usize) {
+        let (r_in, r_out) = self.radii(a.depth);
+        let (r_in, r_out) = (r_in + 0.75, r_out - 0.75);
+        let gap = (0.5 / (std::f32::consts::TAU * r_in)).min(a.span() * 0.25);
+        let (a0, a1) = (a.a0 + gap, a.a1 - gap);
+        let steps = ((a1 - a0) * 180.0).ceil().clamp(1.0, 180.0) as usize;
+        (r_in, r_out, a0, a1, steps)
+    }
+
+    fn fill(&self, mesh: &mut egui::Mesh, a: &Arc, c: Color32) {
+        let (r_in, r_out, a0, a1, steps) = self.bounds(a);
+        let inner = lerp(c, Color32::WHITE, 0.16);
+        let outer = lerp(c, Color32::BLACK, 0.18);
+        let uv = egui::epaint::WHITE_UV;
+        let base = mesh.vertices.len() as u32;
+        for s in 0..=steps {
+            let f = a0 + (a1 - a0) * s as f32 / steps as f32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: self.point(f, r_in),
+                uv,
+                color: inner,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: self.point(f, r_out),
+                uv,
+                color: outer,
+            });
+        }
+        for s in 0..steps as u32 {
+            let i = base + s * 2;
+            mesh.indices.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
+        }
+    }
+
+    fn outline(&self, a: &Arc) -> Vec<egui::Pos2> {
+        let (r_in, r_out, a0, a1, steps) = self.bounds(a);
+        let f = |s: usize| a0 + (a1 - a0) * s as f32 / steps as f32;
+        let mut pts: Vec<_> = (0..=steps).map(|s| self.point(f(s), r_out)).collect();
+        pts.extend((0..=steps).rev().map(|s| self.point(f(s), r_in)));
+        pts
+    }
+
+    /// Что под точкой: `Some(None)` — центр, `Some(Some(i))` — дуга, `None` — мимо.
+    fn hit(&self, arcs: &[Arc], p: egui::Pos2) -> Option<Option<usize>> {
+        let d = p - self.c;
+        let r = d.length();
+        if r < self.r0 {
+            return Some(None);
+        }
+        let depth = ((r - self.r0) / self.w) as u16 + 1;
+        if depth > self.count {
+            return None;
+        }
+        let frac = ((d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2) / std::f32::consts::TAU).rem_euclid(1.0);
+        sunburst::hit(arcs, depth, frac).map(Some)
+    }
+}
+
+/// Цвет дуги: у файла — по типу; у папки — цвет её «ветки» (папки первого кольца),
+/// светлее с каждым уровнем, чтобы ветку было видно целиком.
+fn ring_color(t: &Tree, focus: u32, id: u32) -> Color32 {
+    if !t.is_dir(id) {
+        return cell_color(t, id);
+    }
+    let (mut top, mut depth) = (id, 0);
+    while let Some(p) = t.parent(top) {
+        if p == focus {
+            break;
+        }
+        top = p;
+        depth += 1;
+    }
+    let h = t.name(top).bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let c = PALETTE[h as usize % PALETTE.len()];
+    lerp(c, Color32::WHITE, (depth as f32 * 0.1).min(0.4))
+}
+
+/// Цвета для типов без своего цвета и для веток колец.
+const PALETTE: [Color32; 8] = [
+    Color32::from_rgb(0x4E, 0x9A, 0xC7),
+    Color32::from_rgb(0x8E, 0x7C, 0xC3),
+    Color32::from_rgb(0x4F, 0xA8, 0x8B),
+    Color32::from_rgb(0xC0, 0x8A, 0x4E),
+    Color32::from_rgb(0xB0, 0x5F, 0x7C),
+    Color32::from_rgb(0x6F, 0x9E, 0x4F),
+    Color32::from_rgb(0x5A, 0x78, 0xC8),
+    Color32::from_rgb(0xA8, 0x6E, 0xB8),
+];
 
 /// Цвет клетки: у файла — по типу, у нераскрытой папки — приглушённый.
 fn cell_color(t: &Tree, id: u32) -> Color32 {
@@ -1221,16 +1492,6 @@ fn cell_color(t: &Tree, id: u32) -> Color32 {
             return c;
         }
         // Тип без своего цвета: стабильный цвет по расширению, чтобы одинаковые файлы были видны группой.
-        const PALETTE: [Color32; 8] = [
-            Color32::from_rgb(0x4E, 0x9A, 0xC7),
-            Color32::from_rgb(0x8E, 0x7C, 0xC3),
-            Color32::from_rgb(0x4F, 0xA8, 0x8B),
-            Color32::from_rgb(0xC0, 0x8A, 0x4E),
-            Color32::from_rgb(0xB0, 0x5F, 0x7C),
-            Color32::from_rgb(0x6F, 0x9E, 0x4F),
-            Color32::from_rgb(0x5A, 0x78, 0xC8),
-            Color32::from_rgb(0xA8, 0x6E, 0xB8),
-        ];
         let h = ext.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
         PALETTE[h as usize % PALETTE.len()]
     }
@@ -1968,6 +2229,30 @@ mod tests {
         v.zoom_out();
         v.zoom_out();
         assert_eq!(v.focus, Tree::ROOT);
+    }
+
+    #[test]
+    fn rings_hit_and_geometry() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 400.0));
+        let g = Rings::new(rect);
+        assert!(g.count >= 2 && g.r0 >= 34.0);
+        let arcs = [
+            Arc { id: 5, depth: 1, a0: 0.0, a1: 0.5 },
+            Arc { id: 6, depth: 1, a0: 0.5, a1: 1.0 },
+            Arc { id: 7, depth: 2, a0: 0.0, a1: 0.25 },
+        ];
+        let (r1, r2) = g.radii(1);
+        let mid = (r1 + r2) / 2.0;
+        // Центр, правая половина (первая дуга), левая (вторая), снаружи.
+        assert_eq!(g.hit(&arcs, g.c), Some(None));
+        assert_eq!(g.hit(&arcs, g.c + egui::vec2(mid, 0.0)), Some(Some(0)));
+        assert_eq!(g.hit(&arcs, g.c - egui::vec2(mid, 0.0)), Some(Some(1)));
+        let (q1, q2) = g.radii(2);
+        assert_eq!(g.hit(&arcs, g.point(0.1, (q1 + q2) / 2.0)), Some(Some(2)));
+        assert_eq!(g.hit(&arcs, g.point(0.6, (q1 + q2) / 2.0)), None);
+        assert_eq!(g.hit(&arcs, g.c + egui::vec2(0.0, 199.0)), None);
+        // Контур замкнут вокруг дуги: внешняя и внутренняя кромки.
+        assert_eq!(g.outline(&arcs[0]).len() % 2, 0);
     }
 
     #[test]

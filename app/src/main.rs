@@ -23,7 +23,7 @@ mod tools_ui;
 
 use std::path::{Path, PathBuf};
 
-/// Номер версии: в CI — `0.2.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
+/// Номер версии: в CI — `1.0.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
 pub const VERSION: &str = match option_env!("STRELA_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
@@ -66,6 +66,7 @@ fn parse_args() -> app::Options {
         tools: None,
         sync: false,
         disk: false,
+        disk_rings: false,
         demo_queue: false,
         mass_rename: false,
         settings: false,
@@ -93,6 +94,10 @@ fn parse_args() -> app::Options {
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
             "--disk-usage" => opts.disk = true,
+            "--disk-rings" => {
+                opts.disk = true;
+                opts.disk_rings = true;
+            }
             "--demo-queue" => opts.demo_queue = true,
             "--mass-rename" => opts.mass_rename = true,
             "--settings" => opts.settings = true,
