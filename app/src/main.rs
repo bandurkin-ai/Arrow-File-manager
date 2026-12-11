@@ -23,7 +23,7 @@ mod tools_ui;
 
 use std::path::{Path, PathBuf};
 
-/// Номер версии: в CI — `0.2.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
+/// Номер версии: в CI — `1.0.<номер сборки>` (переменная `STRELA_VERSION`), при локальной сборке — из Cargo.toml.
 pub const VERSION: &str = match option_env!("STRELA_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),

@@ -30,8 +30,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Версия: MAJOR.MINOR из Cargo.toml + номер сборки, например 0.2.57.
-      # Main выкладывается под своим тегом v0.2.57, старые релизы не перезаписываются.
+      # Версия: MAJOR.MINOR из Cargo.toml + номер сборки, например 1.0.57.
+      # Main выкладывается под своим тегом v1.0.57, старые релизы не перезаписываются.
       - name: Номер версии
         run: |
           $m = Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)\.\d+"' | Select-Object -First 1
@@ -155,7 +155,7 @@ jobs:
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          # main — новый релиз v0.2.N на каждую сборку (помечается «Latest»);
+          # main — новый релиз v1.0.N на каждую сборку (помечается «Latest»);
           # другие ветки — один тестовый релиз preview, перезаписывается.
           tag_name: ${{ github.ref_name == 'main' && format('v{0}', env.STRELA_VERSION) || 'preview' }}
           name: ${{ github.ref_name == 'main' && format('Стрела {0}', env.STRELA_VERSION) || format('Стрела {0} — тестовая сборка ({1})', env.STRELA_VERSION, github.ref_name) }}
