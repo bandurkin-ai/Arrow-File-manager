@@ -558,7 +558,7 @@ impl DiskView {
                                     .color(theme::success()),
                             )
                             .on_hover_text("Прочитано напрямую из таблицы MFT тома NTFS");
-                        } else if cfg!(windows) && !self.elevated {
+                        } else if cfg!(windows) && !self.elevated && diskmap::uses_mft(&self.root) {
                             let b = egui::Button::new(
                                 RichText::new(format!("{} Быстрее от имени администратора", ic::LIGHTNING))
                                     .size(theme::fs(12.0))

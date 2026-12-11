@@ -305,6 +305,13 @@ pub fn is_protected(path: &Path) -> bool {
     false
 }
 
+/// Читать ли MFT для этой папки: том читается целиком, поэтому выгодно только для
+/// корня диска и папок до второго уровня (`C:\\Users\\Mike`). Глубже обычный обход быстрее.
+/// Нужны ещё права администратора и NTFS — их проверяет само чтение.
+pub fn uses_mft(root: &Path) -> bool {
+    mft::split_volume(root).is_some_and(|(_, rel)| rel.len() <= 2)
+}
+
 /// Промежуточное состояние обхода.
 #[derive(Clone, Debug, Default)]
 pub struct ScanProgress {
@@ -597,7 +604,12 @@ impl Scan {
                 done.clone(),
             );
             thread::spawn(move || {
-                let tree = match mft::scan(&root, &cancel, &counters) {
+                let via_mft = if uses_mft(&root) {
+                    mft::scan(&root, &cancel, &counters)
+                } else {
+                    None
+                };
+                let tree = match via_mft {
                     Some(t) => Some(t),
                     None if cancel.load(Ordering::Relaxed) => None,
                     None => scan_with(&root, threads_for(&root), &cancel, &counters),

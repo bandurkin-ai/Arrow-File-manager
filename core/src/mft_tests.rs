@@ -288,6 +288,11 @@ fn splits_volume_path() {
         assert_eq!(l, 'C');
         assert_eq!(rel, ["Users", "Mike"]);
         assert!(split_volume(Path::new(r"\\server\share\x")).is_none());
+        assert!(crate::diskmap::uses_mft(Path::new(r"C:\")));
+        assert!(crate::diskmap::uses_mft(Path::new(r"C:\Users\Mike")));
+        assert!(!crate::diskmap::uses_mft(Path::new(
+            r"C:\Users\Mike\AppData\Local\Temp"
+        )));
     } else {
         assert!(split_volume(Path::new("/home")).is_none());
     }
