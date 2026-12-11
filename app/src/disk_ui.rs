@@ -1,5 +1,5 @@
 //! «Анализ места» (Alt+F10): что занимает диск. Занимает место панелей, как редактор.
-//! Вкладки: дерево папок со столбиками долей и тысяча самых крупных файлов.
+//! Вкладки: карта (treemap) рядом с деревом папок и тысяча самых крупных файлов.
 //! Del — в корзину, Shift+Del — насовсем (через обычное окно удаления).
 
 use std::collections::HashSet;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Margin, Modifiers, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
 use strela_core::diskmap::{self, Scan, Tree};
+use strela_core::treemap::{self, Cell};
 use strela_core::{format_size, format_time};
 
 use crate::theme;
@@ -49,6 +50,12 @@ pub struct DiskView {
     pending: Vec<PathBuf>,
     space: (Option<u64>, Option<u64>),
     scroll_to_cursor: bool,
+    /// Корень карты (куда «зашли» двойным щелчком).
+    focus: u32,
+    /// Раскладка карты: (корень, прямоугольник, поколение дерева) и клетки.
+    map: Option<(MapKey, Vec<Cell>)>,
+    /// Растёт при каждом изменении дерева: раскладку надо пересчитать.
+    gen: u64,
     /// Строк на экране (для PgUp/PgDn).
     page: usize,
     events: Vec<Event>,
@@ -71,6 +78,9 @@ impl DiskView {
             pending: Vec::new(),
             space: (None, None),
             scroll_to_cursor: false,
+            focus: Tree::ROOT,
+            map: None,
+            gen: 0,
             page: 20,
             events: Vec::new(),
         };
@@ -110,6 +120,8 @@ impl DiskView {
         self.marked.clear();
         self.tree = Some(tree);
         self.rows_dirty = true;
+        self.focus = Tree::ROOT;
+        self.gen += 1;
     }
 
     fn rebuild_rows(&mut self) {
@@ -215,7 +227,43 @@ impl DiskView {
             }
             self.big = t.largest_files(BIG_LIMIT);
             self.big_cur = self.big_cur.min(self.big.len().saturating_sub(1));
+            while t.is_removed(self.focus) {
+                self.focus = t.parent(self.focus).unwrap_or(Tree::ROOT);
+            }
             self.rows_dirty = true;
+            self.gen += 1;
+        }
+    }
+
+    /// Поставить курсор дерева на узел и раскрыть путь к нему.
+    fn select(&mut self, id: u32) {
+        let Some(t) = &self.tree else { return };
+        let mut p = t.parent(id);
+        while let Some(x) = p {
+            self.expanded.insert(x);
+            p = t.parent(x);
+        }
+        self.cur = id;
+        self.rows_dirty = true;
+        self.scroll_to_cursor = true;
+    }
+
+    /// Зайти на карте в папку.
+    fn zoom_in(&mut self, id: u32) {
+        let Some(t) = &self.tree else { return };
+        let dir = if t.is_dir(id) {
+            id
+        } else {
+            t.parent(id).unwrap_or(Tree::ROOT)
+        };
+        if t.has_children(dir) {
+            self.focus = dir;
+        }
+    }
+
+    fn zoom_out(&mut self) {
+        if let Some(p) = self.tree.as_ref().and_then(|t| t.parent(self.focus)) {
+            self.focus = p;
         }
     }
 
@@ -276,6 +324,14 @@ impl DiskView {
         }
         if k(Modifiers::NONE, Key::Tab) {
             self.set_tab(if self.tab == Tab::Tree { Tab::Big } else { Tab::Tree });
+        }
+        if k(Modifiers::ALT, Key::ArrowDown) {
+            if let Some(id) = self.current() {
+                self.zoom_in(id);
+            }
+        }
+        if k(Modifiers::ALT, Key::ArrowUp) {
+            self.zoom_out();
         }
         let page = self.page.max(1) as isize;
         if k(Modifiers::NONE, Key::ArrowDown) {
@@ -494,7 +550,7 @@ impl DiskView {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let big = format!("Крупные файлы · {}", self.big.len());
                     for (tab, title, icon, key) in [
-                        (Tab::Tree, "Дерево папок", ic::TREE_STRUCTURE, "Ctrl+1"),
+                        (Tab::Tree, "Карта и дерево", ic::SQUARES_FOUR, "Ctrl+1"),
                         (Tab::Big, big.as_str(), ic::LIST_NUMBERS, "Ctrl+2"),
                     ] {
                         let on = self.tab == tab;
@@ -556,7 +612,7 @@ impl DiskView {
                         );
                     } else {
                         ui.label(
-                            RichText::new("Пробел — отметить, Enter — раскрыть, Ctrl+Enter — показать в панели")
+                            RichText::new("Пробел — отметить · Enter — раскрыть · Alt+↓ / Alt+↑ — карта внутрь / наружу · Ctrl+Enter — показать в панели")
                                 .size(theme::fs(12.5))
                                 .color(theme::text_faint()),
                         );
@@ -592,6 +648,23 @@ impl DiskView {
     }
 
     fn list_ui(&mut self, ui: &mut Ui) {
+        if self.tab != Tab::Tree {
+            self.rows_ui(ui);
+            return;
+        }
+        let full = ui.available_rect_before_wrap();
+        let gap = 10.0;
+        let left_w = (full.width() * 0.44).clamp(380.0, (full.width() - 320.0).max(380.0));
+        let lr = egui::Rect::from_min_size(full.min, egui::vec2(left_w, full.height()));
+        let rr = egui::Rect::from_min_max(egui::pos2(lr.right() + gap, full.top()), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lr), |ui| self.rows_ui(ui));
+        if rr.width() > 120.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rr), |ui| self.map_ui(ui));
+        }
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    fn rows_ui(&mut self, ui: &mut Ui) {
         let row_h = theme::row_h() + 4.0;
         let len = match self.tab {
             Tab::Tree => self.rows.len(),
@@ -702,7 +775,7 @@ impl DiskView {
         x += cols.bar_w;
         right_text(&painter, x + cols.pct_w - 6.0, y, &pct(frac), theme::text_dim(), false);
         x += cols.pct_w;
-        if t.is_dir(id) {
+        if t.is_dir(id) && cols.files_w > 0.0 {
             right_text(
                 &painter,
                 x + cols.files_w - 6.0,
@@ -713,14 +786,16 @@ impl DiskView {
             );
         }
         x += cols.files_w;
-        right_text(
-            &painter,
-            x + cols.time_w - 6.0,
-            y,
-            &format_time(t.mtime(id)),
-            theme::text_faint(),
-            false,
-        );
+        if cols.time_w > 0.0 {
+            right_text(
+                &painter,
+                x + cols.time_w - 6.0,
+                y,
+                &format_time(t.mtime(id)),
+                theme::text_faint(),
+                false,
+            );
+        }
 
         if resp.clicked() {
             let caret = has_kids
@@ -827,6 +902,255 @@ impl DiskView {
     }
 }
 
+/// Когда раскладку карты надо пересчитать: другой корень, размер или дерево.
+#[derive(Clone, Copy, PartialEq)]
+struct MapKey {
+    focus: u32,
+    rect: [i32; 4],
+    gen: u64,
+}
+
+impl DiskView {
+    fn map_ui(&mut self, ui: &mut Ui) {
+        let Some(t) = &self.tree else { return };
+        // Хлебные крошки: путь от корня анализа до корня карты.
+        let mut chain = vec![self.focus];
+        while let Some(p) = t.parent(*chain.last().unwrap()) {
+            chain.push(p);
+        }
+        chain.reverse();
+        let mut go = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.set_min_height(26.0);
+            if chain.len() > 1 {
+                let up = egui::Button::new(theme::icon(ic::ARROW_UP).size(theme::fs(13.0)).color(theme::text_dim()))
+                    .frame(false)
+                    .min_size(egui::vec2(24.0, 24.0));
+                if ui.add(up).on_hover_text("Наружу (Alt+↑, правый щелчок)").clicked() {
+                    go = t.parent(self.focus);
+                }
+            }
+            for (i, &id) in chain.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").size(theme::fs(12.5)).color(theme::text_faint()));
+                }
+                let last = i + 1 == chain.len();
+                let name = if id == Tree::ROOT {
+                    t.root_path().display().to_string()
+                } else {
+                    t.name(id).to_string()
+                };
+                let text = RichText::new(name).size(theme::fs(12.5)).color(if last {
+                    theme::text()
+                } else {
+                    theme::text_dim()
+                });
+                if ui.add(egui::Button::new(text).frame(false)).clicked() && !last {
+                    go = Some(id);
+                }
+            }
+            ui.label(
+                RichText::new(format!("  ·  {}", format_size(t.size(self.focus))))
+                    .size(theme::fs(12.5))
+                    .color(theme::text_faint()),
+            );
+        });
+        if let Some(g) = go {
+            self.focus = g;
+        }
+        ui.add_space(2.0);
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, theme::surface());
+        let area = rect.shrink(4.0);
+        let key = MapKey {
+            focus: self.focus,
+            rect: [
+                area.left() as i32,
+                area.top() as i32,
+                area.width() as i32,
+                area.height() as i32,
+            ],
+            gen: self.gen,
+        };
+        if self.map.as_ref().is_none_or(|(k, _)| *k != key) {
+            let r = treemap::Rect::new(area.left(), area.top(), area.width(), area.height());
+            self.map = Some((key, treemap::layout(t, self.focus, r)));
+        }
+        let cells = &self.map.as_ref().unwrap().1;
+        let to_rect =
+            |c: &Cell| egui::Rect::from_min_size(egui::pos2(c.rect.x, c.rect.y), egui::vec2(c.rect.w, c.rect.h));
+
+        // Сначала заливка одним мешем (тысячи клеток за один вызов), потом подписи и рамки.
+        let mut mesh = egui::Mesh::default();
+        for c in cells {
+            let r = to_rect(c);
+            if c.open {
+                let fill = if c.depth % 2 == 0 {
+                    theme::surface_2()
+                } else {
+                    theme::surface_3()
+                };
+                mesh.add_colored_rect(r, fill);
+            } else {
+                cushion(&mut mesh, r, cell_color(t, c.id));
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        let small = FontId::proportional(theme::fs(11.0));
+        for c in cells {
+            let r = to_rect(c);
+            if c.open {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+                let head = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), treemap::HEADER));
+                if head.width() > 40.0 {
+                    let name = if c.id == Tree::ROOT {
+                        t.root_path().display().to_string()
+                    } else {
+                        t.name(c.id).to_string()
+                    };
+                    painter.with_clip_rect(head.shrink2(egui::vec2(4.0, 0.0))).text(
+                        egui::pos2(head.left() + 5.0, head.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{name}  {}", format_size(t.size(c.id))),
+                        small.clone(),
+                        theme::text_dim(),
+                    );
+                }
+            } else if r.width() > 54.0 && r.height() > 30.0 {
+                let clip = painter.with_clip_rect(r.shrink(3.0));
+                clip.text(
+                    egui::pos2(r.left() + 5.0, r.top() + 4.0),
+                    Align2::LEFT_TOP,
+                    t.name(c.id),
+                    FontId::new(theme::fs(11.5), theme::semibold()),
+                    Color32::from_white_alpha(235),
+                );
+                clip.text(
+                    egui::pos2(r.left() + 5.0, r.top() + 18.0),
+                    Align2::LEFT_TOP,
+                    format_size(t.size(c.id)),
+                    small.clone(),
+                    Color32::from_white_alpha(190),
+                );
+            }
+        }
+        // Отмеченные, курсор и наведение — поверх всего.
+        for c in cells {
+            if self.marked.contains(&c.id) {
+                painter.rect_stroke(
+                    to_rect(c),
+                    0.0,
+                    Stroke::new(2.5, theme::mark()),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(c) = cells.iter().find(|c| c.id == self.cur && c.id != self.focus) {
+            let r = to_rect(c);
+            painter.rect_stroke(r, 0.0, Stroke::new(3.0, Color32::BLACK), egui::StrokeKind::Inside);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+        }
+        let hovered = resp
+            .hover_pos()
+            .and_then(|p| treemap::hit(cells, p.x, p.y))
+            .map(|i| cells[i]);
+        if let Some(c) = hovered {
+            painter.rect_stroke(
+                to_rect(&c),
+                0.0,
+                Stroke::new(1.0, Color32::from_white_alpha(200)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let total = t.size(self.focus).max(1);
+        let tip = hovered.map(|c| {
+            format!(
+                "{}\n{} · {} от «{}»",
+                t.path(c.id).display(),
+                format_size(t.size(c.id)),
+                pct(t.size(c.id) as f32 / total as f32),
+                if self.focus == Tree::ROOT {
+                    t.root_path().display().to_string()
+                } else {
+                    t.name(self.focus).to_string()
+                }
+            )
+        });
+        let clicked = resp.clicked();
+        let double = resp.double_clicked();
+        let secondary = resp.secondary_clicked();
+        if let Some(tip) = tip {
+            resp.on_hover_text_at_pointer(tip);
+        }
+        if let Some(c) = hovered {
+            if clicked {
+                if ui.input(|i| i.modifiers.command) && c.id != Tree::ROOT && !self.marked.remove(&c.id) {
+                    self.marked.insert(c.id);
+                }
+                self.select(c.id);
+            }
+            if double {
+                self.zoom_in(c.id);
+            }
+        }
+        if secondary {
+            self.zoom_out();
+        }
+    }
+}
+
+/// Цвет клетки: у файла — по типу, у нераскрытой папки — приглушённый.
+fn cell_color(t: &Tree, id: u32) -> Color32 {
+    if t.is_dir(id) {
+        theme::folder().gamma_multiply(0.55)
+    } else {
+        let ext = t.ext(id);
+        let (_, c) = theme::file_icon(&ext);
+        if c != theme::file_icon("").1 || ext.is_empty() {
+            return c;
+        }
+        // Тип без своего цвета: стабильный цвет по расширению, чтобы одинаковые файлы были видны группой.
+        const PALETTE: [Color32; 8] = [
+            Color32::from_rgb(0x4E, 0x9A, 0xC7),
+            Color32::from_rgb(0x8E, 0x7C, 0xC3),
+            Color32::from_rgb(0x4F, 0xA8, 0x8B),
+            Color32::from_rgb(0xC0, 0x8A, 0x4E),
+            Color32::from_rgb(0xB0, 0x5F, 0x7C),
+            Color32::from_rgb(0x6F, 0x9E, 0x4F),
+            Color32::from_rgb(0x5A, 0x78, 0xC8),
+            Color32::from_rgb(0xA8, 0x6E, 0xB8),
+        ];
+        let h = ext.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+        PALETTE[h as usize % PALETTE.len()]
+    }
+}
+
+/// «Подушка»: светлый левый верхний угол, тёмный правый нижний — клетки видно даже без рамок.
+fn cushion(mesh: &mut egui::Mesh, r: egui::Rect, c: Color32) {
+    let light = lerp(c, Color32::WHITE, 0.28);
+    let mid = c;
+    let dark = lerp(c, Color32::BLACK, 0.38);
+    let i = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    for (pos, col) in [
+        (r.left_top(), light),
+        (r.right_top(), mid),
+        (r.right_bottom(), dark),
+        (r.left_bottom(), mid),
+    ] {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: col });
+    }
+    mesh.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
+}
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
 /// Корень тома: `C:\` для `C:\Users\Mike`.
 fn volume_root(p: &Path) -> PathBuf {
     p.ancestors()
@@ -846,8 +1170,18 @@ struct Cols {
 
 impl Cols {
     fn new(w: f32, tab: Tab) -> Self {
-        let (size_w, bar_w, pct_w, files_w, time_w) = (88.0, 150.0, 64.0, 96.0, 132.0);
-        let files_w = if tab == Tab::Big { 0.0 } else { files_w };
+        let (size_w, mut bar_w, pct_w, mut files_w, mut time_w) = (88.0, 150.0, 64.0, 96.0, 132.0);
+        if tab == Tab::Big {
+            files_w = 0.0;
+        }
+        // Узкое дерево рядом с картой: сначала прячем дату, потом число файлов.
+        if w < 820.0 {
+            time_w = 0.0;
+            bar_w = 110.0;
+        }
+        if w < 600.0 {
+            files_w = 0.0;
+        }
         let fixed = size_w + bar_w + pct_w + files_w + time_w;
         Self {
             name_w: (w - fixed).max(200.0),
@@ -911,13 +1245,15 @@ fn header_row(ui: &mut Ui, c: &Cols, tab: Tab) {
         );
     }
     x += c.files_w;
-    p.text(
-        egui::pos2(x + c.time_w - 6.0, y),
-        Align2::RIGHT_CENTER,
-        "Изменён",
-        font,
-        col,
-    );
+    if c.time_w > 0.0 {
+        p.text(
+            egui::pos2(x + c.time_w - 6.0, y),
+            Align2::RIGHT_CENTER,
+            "Изменён",
+            font,
+            col,
+        );
+    }
     p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::border()));
 }
 
@@ -1087,6 +1423,39 @@ fn plural(n: u64, one: &str, few: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_select_and_zoom() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+        std::fs::write(t.path().join("a/b/x.bin"), vec![0u8; 500]).unwrap();
+        std::fs::write(t.path().join("y.txt"), vec![0u8; 100]).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = DiskView::new(&ctx, t.path().to_path_buf());
+        while v.is_scanning() {
+            v.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tree = v.tree.as_ref().unwrap();
+        let (x, b, a) = (
+            tree.find(&t.path().join("a/b/x.bin")).unwrap(),
+            tree.find(&t.path().join("a/b")).unwrap(),
+            tree.find(&t.path().join("a")).unwrap(),
+        );
+        // Щелчок по клетке на карте раскрывает путь к ней в дереве.
+        v.select(x);
+        v.rebuild_rows();
+        assert_eq!(v.rows[v.cur_row()].0, x);
+        assert!(v.expanded.contains(&b) && v.expanded.contains(&a));
+        // Двойной щелчок по файлу — карта заходит в его папку; наружу — на уровень выше.
+        v.zoom_in(x);
+        assert_eq!(v.focus, b);
+        v.zoom_out();
+        assert_eq!(v.focus, a);
+        v.zoom_out();
+        v.zoom_out();
+        assert_eq!(v.focus, Tree::ROOT);
+    }
 
     #[test]
     fn percent_and_words() {
