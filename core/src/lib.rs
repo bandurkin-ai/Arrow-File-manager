@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod dircmp;
 pub mod dirsize;
+pub mod diskmap;
 pub mod drives;
 pub mod guard;
 pub mod jobs;

@@ -14,6 +14,7 @@ use strela_core::{
 };
 
 use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
+use crate::disk_ui::{self, DiskView};
 use crate::editor::{self, Editor};
 use crate::ops_ui::{self, DeleteMode, OpsSettings, RenameDialog};
 use crate::panel::{Panel, PanelAction};
@@ -147,6 +148,8 @@ pub struct Options {
     pub tools: Option<usize>,
     /// Сразу открыть «Синхронизацию папок» (для скриншотов).
     pub sync: bool,
+    /// Сразу открыть «Анализ места» для левой панели (для скриншотов).
+    pub disk: bool,
     /// Для скриншотов: очередь заданий, массовое переименование, настройки, конфликт, удаление.
     pub demo_queue: bool,
     pub mass_rename: bool,
@@ -343,6 +346,10 @@ pub struct StrelaApp {
     tools_on_start: Option<usize>,
     /// `--sync`: открыть синхронизацию папок.
     sync_on_start: bool,
+    /// `--disk-usage`: открыть анализ места.
+    disk_on_start: bool,
+    /// «Анализ места»: пока открыт, занимает место панелей.
+    disk: Option<Box<DiskView>>,
     /// Последние настройки синхронизации папок (на время работы программы).
     sync_opts: strela_core::dircmp::CmpOptions,
     sync_mode: strela_core::dircmp::Mode,
@@ -499,6 +506,7 @@ impl StrelaApp {
             robocopy: false,
             tools: None,
             sync: false,
+            disk: false,
             demo_queue: opts.demo_queue,
             mass_rename: opts.mass_rename,
             settings: opts.settings,
@@ -530,6 +538,8 @@ impl StrelaApp {
             pack_level: archive::Level::Normal,
             tools_on_start: opts.tools,
             sync_on_start: opts.sync,
+            disk_on_start: opts.disk,
+            disk: None,
             sync_opts: Default::default(),
             sync_mode: Default::default(),
             active: if opts.select.is_some() || opts.measure {
@@ -633,6 +643,7 @@ impl StrelaApp {
             cmd,
             Cmd::Robocopy
                 | Cmd::Tools
+                | Cmd::DiskUsage
                 | Cmd::MassRename
                 | Cmd::Undo
                 | Cmd::Explorer
@@ -854,6 +865,11 @@ impl StrelaApp {
                     checked_dest: String::new(),
                     disks: String::new(),
                 });
+            }
+            Cmd::DiskUsage => {
+                let root = self.panels[a].cur();
+                self.disk = Some(Box::new(DiskView::new(ctx, root)));
+                self.editor_in_panel = false;
             }
             Cmd::SyncDirs => {
                 if self.panels[0].is_virtual() || self.panels[1].is_virtual() {
@@ -2124,6 +2140,43 @@ impl StrelaApp {
                 }
                 editor::Event2::Toast(t, err) => self.toast(&ctx, t, err),
                 editor::Event2::Saved => self.refresh_at = Some(ctx.input(|i| i.time) + 0.2),
+            }
+        }
+    }
+
+    fn disk_ui(&mut self, ui: &mut Ui) {
+        let keys = self.dialog.is_none() && self.palette.is_none();
+        let Some(d) = self.disk.as_mut() else {
+            return;
+        };
+        let events = d.show(ui, keys);
+        let ctx = ui.ctx().clone();
+        for ev in events {
+            match ev {
+                disk_ui::Event::Close => {
+                    self.disk = None;
+                    self.reload_all(&ctx);
+                }
+                disk_ui::Event::Toast(t, err) => self.toast(&ctx, t, err),
+                disk_ui::Event::Delete { paths, permanent } => {
+                    self.open_dialog(Dialog::Remove {
+                        sources: paths,
+                        permanent,
+                        wipe: permanent && self.ops.delete == DeleteMode::Wipe,
+                        passes: self.ops.copy.wipe_passes,
+                    });
+                }
+                disk_ui::Event::Reveal(path) => {
+                    self.disk = None;
+                    let a = self.active;
+                    match (path.parent(), path.file_name()) {
+                        (Some(dir), Some(name)) => {
+                            let name = name.to_string_lossy().into_owned();
+                            self.panels[a].go_local(&ctx, dir.to_path_buf(), Some(name));
+                        }
+                        _ => self.panels[a].go_local(&ctx, path, None),
+                    }
+                }
             }
         }
     }
@@ -3715,6 +3768,11 @@ impl eframe::App for StrelaApp {
                 }
             }
         }
+        if self.disk_on_start && !self.panels[0].is_loading() {
+            self.disk_on_start = false;
+            self.active = 0;
+            self.run(ctx, Cmd::DiskUsage);
+        }
         if self.sync_on_start && !self.panels[0].is_loading() && !self.panels[1].is_loading() {
             self.sync_on_start = false;
             self.run(ctx, Cmd::SyncDirs);
@@ -3757,7 +3815,13 @@ impl eframe::App for StrelaApp {
             self.undo.push(title, op);
         }
         let now = ctx.input(|i| i.time);
-        for f in self.jobs.take_finished() {
+        let finished = self.jobs.take_finished();
+        if !finished.is_empty() {
+            if let Some(d) = self.disk.as_mut() {
+                d.settle();
+            }
+        }
+        for f in finished {
             let long = self.ops.notify_after > 0 && f.duration.as_secs() >= self.ops.notify_after as u64;
             if !long || f.state == JobState::Cancelled {
                 continue;
@@ -3855,7 +3919,12 @@ impl eframe::App for StrelaApp {
         }
 
         // В диалоге работают только Esc (через Modal) и Enter; при перетаскивании Esc его отменяет.
-        if self.palette.is_none() && self.dialog.is_none() && self.drag.is_none() && self.editor.is_none() {
+        if self.palette.is_none()
+            && self.dialog.is_none()
+            && self.drag.is_none()
+            && self.editor.is_none()
+            && self.disk.is_none()
+        {
             self.handle_keys(ctx);
         }
     }
@@ -3879,6 +3948,10 @@ impl eframe::App for StrelaApp {
             self.bottom_bar(ui);
             self.jobs_bar(ui);
             self.panels_ui(ui);
+        } else if self.disk.is_some() && self.editor.is_none() {
+            ui.add_enabled_ui(false, |ui| self.top_bar(ui));
+            self.jobs_bar(ui);
+            self.disk_ui(ui);
         } else if self.editor.is_some() {
             // Редактор занимает место панелей; шапка (недоступная) и полоса заданий остаются.
             ui.add_enabled_ui(false, |ui| self.top_bar(ui));

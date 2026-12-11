@@ -58,6 +58,7 @@ pub enum Cmd {
     Disconnect,
     Tools,
     SyncDirs,
+    DiskUsage,
     Pack,
     Unpack,
 }
@@ -149,6 +150,13 @@ pub const COMMANDS: &[CmdInfo] = &[
         FOLDERS,
         "Ctrl+F10",
         "sync synchronize compare diff сравнить синхронизация каталоги папки зеркало различия новее"
+    ),
+    cmd!(
+        DiskUsage,
+        "Анализ места: что занимает диск",
+        CHART_PIE_SLICE,
+        "Alt+F10",
+        "disk usage space size treemap wiztree windirstat treesize место диск размер анализ крупные большие файлы освободить"
     ),
     cmd!(
         Tools,
@@ -397,6 +405,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND, Key::Tab, Cmd::NextTab),
     (Modifiers::NONE, Key::F9, Cmd::Theme),
     (Modifiers::COMMAND, Key::F10, Cmd::SyncDirs),
+    (Modifiers::ALT, Key::F10, Cmd::DiskUsage),
     (Modifiers::NONE, Key::F10, Cmd::Tools),
     (Modifiers::SHIFT, Key::Delete, Cmd::Delete),
     (Modifiers::NONE, Key::Delete, Cmd::Trash),
