@@ -19,6 +19,7 @@ pub mod sys;
 pub mod textfile;
 pub mod throttle;
 pub mod tools;
+pub mod treemap;
 pub mod undo;
 pub mod util;
 
