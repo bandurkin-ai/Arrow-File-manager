@@ -10,7 +10,7 @@ use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
@@ -116,21 +116,25 @@ unsafe fn build() -> windows::core::Result<()> {
         let dir = wide(dir);
         link.SetWorkingDirectory(PCWSTR(dir.as_ptr()))?;
     }
-    // Подпись пункта в меню — свойство Title ярлыка.
-    let mut title = wide("Запуск от имени администратора");
+    // Подпись пункта в меню — свойство Title ярлыка. Строку выделяем через CoTaskMemAlloc
+    // и не освобождаем сами: оболочка забирает её себе и освобождает. Буфер из Vec здесь
+    // приводил к двойному освобождению и падению при запуске (0xC0000374, 0.2.18).
+    let src = wide("Запуск от имени администратора");
+    let title = CoTaskMemAlloc(src.len() * 2) as *mut u16;
+    if title.is_null() {
+        return Err(windows::core::Error::empty());
+    }
+    std::ptr::copy_nonoverlapping(src.as_ptr(), title, src.len());
     let store: IPropertyStore = link.cast()?;
     let pv = PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_LPWSTR,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    pwszVal: PWSTR(title.as_mut_ptr()),
-                },
+                Anonymous: PROPVARIANT_0_0_0 { pwszVal: PWSTR(title) },
                 ..Default::default()
             }),
         },
     };
-    // SetValue копирует строку; свой буфер `title` освобождается обычным образом.
     store.SetValue(&PKEY_Title, &pv)?;
     store.Commit()?;
 
