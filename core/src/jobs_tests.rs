@@ -211,6 +211,131 @@ fn missing_source_is_reported_but_others_are_copied() {
 }
 
 #[test]
+fn retry_failed_copy_retries_only_failed_source_target_pairs_once() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("ok.txt"), b"already copied").unwrap();
+    let missing = src.join("late.txt");
+
+    let mut m = JobManager::new(|| {});
+    let spec = JobSpec::new(
+        JobKind::Copy,
+        vec![missing.clone(), src.join("ok.txt")],
+        Some(dst.clone()),
+        CopyOptions {
+            conflict: Conflict::Rename,
+            ..Default::default()
+        },
+    );
+    let first = m.start_spec(spec);
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().progress().errors.len(), 1);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    assert_eq!(fs::read(dst.join("ok.txt")).unwrap(), b"already copied");
+
+    // A conflict at the retained intended target still follows the configured rename policy.
+    fs::write(&missing, b"arrived later").unwrap();
+    fs::write(dst.join("late.txt"), b"keep this existing file").unwrap();
+    let retry = m.retry_failed_copy(first).expect("failed copy should be retryable");
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 0);
+    assert!(m.retry_failed_copy(first).is_none(), "one job must not enqueue twice");
+    wait(&m);
+
+    assert_eq!(m.job(retry).unwrap().progress().state, JobState::Done);
+    assert_eq!(fs::read(dst.join("late.txt")).unwrap(), b"keep this existing file");
+    assert_eq!(fs::read(dst.join("late (2).txt")).unwrap(), b"arrived later");
+    assert!(!dst.join("ok (2).txt").exists(), "successful files are not retried");
+    let undo = m.take_undo();
+    assert!(undo
+        .iter()
+        .any(|(_, op)| matches!(op, UndoOp::Copy(paths) if paths.contains(&dst.join("late (2).txt")))));
+}
+
+#[test]
+fn retry_excludes_missing_source_when_success_already_used_its_target() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b, dst) = (t.path().join("a"), t.path().join("b"), t.path().join("dst"));
+    for dir in [&a, &b, &dst] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let missing = a.join("same.txt");
+    fs::write(b.join("same.txt"), b"successful").unwrap();
+    let mut m = JobManager::new(|| {});
+    let first = m.start(
+        JobKind::Copy,
+        vec![missing.clone(), b.join("same.txt")],
+        Some(dst.clone()),
+        Conflict::Overwrite,
+    );
+    wait(&m);
+    assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"successful");
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 0);
+    fs::write(&missing, b"late source").unwrap();
+    assert!(m.retry_failed_copy(first).is_none());
+    assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"successful");
+}
+
+#[test]
+fn nested_failed_file_retry_recreates_parent_without_repeating_successes() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(src.join("tree/sub")).unwrap();
+    fs::create_dir_all(dst.join("tree")).unwrap();
+    fs::write(src.join("tree/ok.txt"), b"already copied").unwrap();
+    let missing = src.join("tree/sub/late.txt");
+    let intended = dst.join("tree/sub/late.txt");
+    let mut spec = JobSpec::new(
+        JobKind::Copy,
+        vec![missing.clone(), src.join("tree/ok.txt")],
+        Some(dst.clone()),
+        opts(Conflict::Rename),
+    );
+    spec.pairs = Some(vec![
+        (missing.clone(), intended.clone()),
+        (src.join("tree/ok.txt"), dst.join("tree/ok.txt")),
+    ]);
+    let mut m = JobManager::new(|| {});
+    let first = m.start_spec(spec);
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    assert_eq!(fs::read(dst.join("tree/ok.txt")).unwrap(), b"already copied");
+    assert!(!intended.parent().unwrap().exists());
+
+    fs::write(&missing, b"late nested file").unwrap();
+    let retry = m.retry_failed_copy(first).unwrap();
+    wait(&m);
+    assert_eq!(m.job(retry).unwrap().progress().state, JobState::Done);
+    assert_eq!(fs::read(&intended).unwrap(), b"late nested file");
+    assert!(!dst.join("tree/ok (2).txt").exists());
+}
+
+#[test]
+fn retry_does_not_traverse_a_failed_file_that_became_a_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let changed = src.join("changed");
+    let mut m = JobManager::new(|| {});
+    let first = m.start(
+        JobKind::Copy,
+        vec![changed.clone()],
+        Some(dst.clone()),
+        Conflict::Rename,
+    );
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    fs::create_dir_all(changed.join("nested")).unwrap();
+    fs::write(changed.join("nested/file.txt"), b"do not recurse").unwrap();
+    let retry = m.retry_failed_copy(first).unwrap();
+    wait(&m);
+    assert_eq!(m.job(retry).unwrap().progress().errors.len(), 1);
+    assert!(!dst.join("changed").exists());
+}
+
+#[test]
 fn cancelled_copy_leaves_no_partial_file() {
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("s.bin");

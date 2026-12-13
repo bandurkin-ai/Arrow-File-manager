@@ -1,8 +1,9 @@
 //! Команды: одна таблица для горячих клавиш, палитры и нижней панели.
 
 use egui::{Key, Modifiers};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmd {
     Open,
     Up,
@@ -54,11 +55,13 @@ pub enum Cmd {
     MassRename,
     OpsSettings,
     Appearance,
+    Customization,
     Journal,
     Connections,
     Disconnect,
     Tools,
     SyncDirs,
+    Backup,
     Workspaces,
     Duplicates,
     DiskUsage,
@@ -147,7 +150,15 @@ pub const COMMANDS: &[CmdInfo] = &[
         "Ctrl+Shift+,",
         "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
     ),
+    cmd!(
+        Customization,
+        "Клавиши, столбцы и цвета",
+        SLIDERS_HORIZONTAL,
+        "",
+        "hotkeys shortcuts keys columns colors customization settings клавиши сочетания столбцы цвета настройка"
+    ),
     cmd!(Duplicates, "Найти дубликаты файлов", COPY, "", "duplicates одинаковые файлы поиск копий"),
+    cmd!(Backup, "Резервное копирование по расписанию", COPY, "", "ежедневная копия бэкап backup schedule"),
     cmd!(Workspaces, "Рабочие пространства", FOLDERS, "", "наборы вкладок рабочие области workspaces tabs"),
     cmd!(
         SyncDirs,

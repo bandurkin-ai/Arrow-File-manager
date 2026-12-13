@@ -151,6 +151,9 @@ pub struct JobSpec {
     /// Удаление навсегда в фоне: объекты сразу прячутся и пропадают из списка.
     #[serde(default)]
     pub background: bool,
+    /// Повторная попытка для отдельных файлов с ошибкой.
+    #[serde(default)]
+    pub retry_failed: bool,
 }
 
 impl JobSpec {
@@ -163,6 +166,7 @@ impl JobSpec {
             pairs: None,
             resume: false,
             background: false,
+            retry_failed: false,
         }
     }
 }
@@ -307,6 +311,8 @@ pub struct Job {
     pub dest: Option<PathBuf>,
     pub started: Instant,
     progress: Arc<Mutex<Progress>>,
+    failed_copy_pairs: Arc<Mutex<Option<Vec<(PathBuf, PathBuf)>>>>,
+    opts: CopyOptions,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     log: Arc<Mutex<Vec<String>>>,
@@ -332,6 +338,10 @@ impl Job {
     }
     pub fn progress(&self) -> Progress {
         self.progress.lock().unwrap().clone()
+    }
+    /// Number of failed local copy pairs available for a one-time retry.
+    pub fn failed_copy_count(&self) -> usize {
+        self.failed_copy_pairs.lock().unwrap().as_ref().map_or(0, Vec::len)
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -427,6 +437,28 @@ impl JobManager {
         if let Some(j) = self.job(id) {
             j.cancel();
         }
+    }
+
+    /// Retry only the failed source-to-target pairs from a completed local copy.
+    /// Each completed job can be retried once; another failure creates a new job
+    /// with its own retry set.
+    pub fn retry_failed_copy(&mut self, id: u64) -> Option<u64> {
+        let (pairs, dest, opts) = {
+            let job = self.job(id)?;
+            if job.kind != JobKind::Copy || job.progress().state != JobState::Done {
+                return None;
+            }
+            let pairs = job.failed_copy_pairs.lock().unwrap().take()?;
+            if pairs.is_empty() {
+                return None;
+            }
+            (pairs, job.dest.clone()?, job.opts.clone())
+        };
+        let sources = pairs.iter().map(|(src, _)| src.clone()).collect();
+        let mut spec = JobSpec::new(JobKind::Copy, sources, Some(dest), opts);
+        spec.pairs = Some(pairs);
+        spec.retry_failed = true;
+        Some(self.start_spec(spec))
     }
 
     pub fn set_paused(&self, id: u64, on: bool) {
@@ -541,6 +573,7 @@ impl JobManager {
             ..Default::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
+        let failed_copy_pairs = Arc::new(Mutex::new(None));
         let paused = Arc::new(AtomicBool::new(false));
         let limiter = Arc::new(Limiter::new(spec.opts.speed_limit));
         let asker = Arc::new(Asker::default());
@@ -574,6 +607,8 @@ impl JobManager {
         if heavy {
             self.sched.enqueue(id);
         }
+        let failed_copy_worker = failed_copy_pairs.clone();
+        let job_opts = spec.opts.clone();
         let (gen, notify, sched, finished) = (
             self.finished_gen.clone(),
             self.notify.clone(),
@@ -609,7 +644,9 @@ impl JobManager {
                         }
                     };
                     let r = match kind {
-                        JobKind::Copy | JobKind::Move => run_copy(&ctx, &spec, kind == JobKind::Move, &save_pairs),
+                        JobKind::Copy | JobKind::Move => {
+                            run_copy(&ctx, &spec, kind == JobKind::Move, &save_pairs, &failed_copy_worker)
+                        }
                         JobKind::Trash => crate::remove::run_trash(&ctx, &spec.sources),
                         JobKind::Delete => crate::remove::run_delete(&ctx, &spec),
                         JobKind::Wipe => crate::remove::run_wipe(&ctx, &spec.sources),
@@ -672,6 +709,8 @@ impl JobManager {
             dest,
             started: Instant::now(),
             progress,
+            failed_copy_pairs,
+            opts: job_opts,
             cancel,
             paused,
             log: Arc::default(),
@@ -767,6 +806,8 @@ impl JobManager {
             dest,
             started: Instant::now(),
             progress,
+            failed_copy_pairs: Arc::new(Mutex::new(None)),
+            opts: CopyOptions::default(),
             cancel,
             paused,
             log: Arc::default(),
@@ -889,6 +930,8 @@ impl JobManager {
             dest,
             started: Instant::now(),
             progress,
+            failed_copy_pairs: Arc::new(Mutex::new(None)),
+            opts: CopyOptions::default(),
             cancel,
             paused: Arc::default(),
             log,
@@ -1242,15 +1285,21 @@ enum Step {
 struct Planner<'a> {
     ctx: &'a Ctx,
     is_move: bool,
+    retry_failed: bool,
     resume: bool,
     /// Мгновенный перенос невозможен (другой том) — больше не пробуем.
     cross: bool,
     steps: Vec<Step>,
+    failed_copy_pairs: HashSet<(PathBuf, PathBuf)>,
     /// Имена, уже занятые этим заданием.
     reserved: HashSet<PathBuf>,
 }
 
 impl Planner<'_> {
+    fn record_failed_copy(&mut self, src: &Path, dst: &Path) {
+        record_failed_copy(&mut self.failed_copy_pairs, src, dst);
+    }
+
     fn unique(&mut self, dst: &Path) -> PathBuf {
         let dir = dst.parent().unwrap_or(Path::new(""));
         let name = file_name(dst);
@@ -1290,7 +1339,19 @@ impl Planner<'_> {
         if self.ctx.cancelled() {
             return Err(cancelled_err());
         }
-        let smd = fs::symlink_metadata(src)?;
+        let smd = match fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                if !self.is_move {
+                    self.record_failed_copy(src, dst);
+                }
+                return Err(e);
+            }
+        };
+        // Повтор не должен начать обход папки, появившейся вместо файла.
+        if self.retry_failed && !smd.is_file() {
+            return Err(io::Error::other("Для повтора требуется обычный файл"));
+        }
         let mut dst = dst.to_path_buf();
         match fs::symlink_metadata(&dst) {
             Err(_) => {
@@ -1394,6 +1455,10 @@ impl Planner<'_> {
     }
 }
 
+fn record_failed_copy(failures: &mut HashSet<(PathBuf, PathBuf)>, src: &Path, dst: &Path) {
+    failures.insert((src.to_path_buf(), dst.to_path_buf()));
+}
+
 /// Сколько потоков копировать: из настроек или по типу дисков.
 fn workers_for(opts: &CopyOptions, src: Option<&Path>, dest: &Path) -> usize {
     if opts.economy {
@@ -1412,7 +1477,13 @@ fn workers_for(opts: &CopyOptions, src: Option<&Path>, dest: &Path) -> usize {
 /// Сохранить выбранные цели (для продолжения после сбоя).
 type SavePairs<'a> = dyn Fn(&[(PathBuf, PathBuf)]) + 'a;
 
-fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>) -> io::Result<Option<UndoOp>> {
+fn run_copy(
+    ctx: &Ctx,
+    spec: &JobSpec,
+    is_move: bool,
+    save_pairs: &SavePairs<'_>,
+    failed_copy_pairs: &Mutex<Option<Vec<(PathBuf, PathBuf)>>>,
+) -> io::Result<Option<UndoOp>> {
     let dest = spec
         .dest
         .as_deref()
@@ -1426,9 +1497,11 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
     let mut planner = Planner {
         ctx,
         is_move,
+        retry_failed: spec.retry_failed,
         resume: spec.resume,
         cross: false,
         steps: Vec::new(),
+        failed_copy_pairs: HashSet::new(),
         reserved: HashSet::new(),
     };
     // 1. Верхний уровень: выбрать цель для каждого источника.
@@ -1450,6 +1523,9 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
                     Ok(m) => m,
                     Err(e) => {
                         ctx.error(format!("{}: {e}", src.display()));
+                        if !is_move {
+                            planner.record_failed_copy(src, &dest.join(&name));
+                        }
                         continue;
                     }
                 };
@@ -1484,7 +1560,11 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
             pairs
         }
     };
-    save_pairs(&pairs);
+    if spec.retry_failed {
+        planner.reserved.extend(pairs.iter().map(|(_, dst)| path_key(dst)));
+    } else {
+        save_pairs(&pairs);
+    }
     let existed: Vec<bool> = pairs.iter().map(|(_, t)| t.symlink_metadata().is_ok()).collect();
 
     // 2. План: что копировать; в пределах тома перемещение — мгновенное переименование.
@@ -1537,11 +1617,42 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
         p.total_items += (files.len() + done_srcs.len()) as u64;
         p.done_items += done_srcs.len() as u64;
     });
+    if spec.retry_failed {
+        // A failed file may have been blocked by a parent directory that could not be
+        // created in the original run. Recreate parents without touching successful siblings.
+        for (_, dst, _, _) in &files {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+    }
+    let retry_undo = spec.retry_failed.then(|| {
+        let pairs: Vec<_> = files
+            .iter()
+            .map(|(src, dst, _, _)| ((*src).to_path_buf(), (*dst).to_path_buf()))
+            .collect();
+        let existed = files
+            .iter()
+            .map(|(_, dst, _, _)| dst.symlink_metadata().is_ok())
+            .collect::<Vec<_>>();
+        save_pairs(&pairs);
+        (pairs, existed)
+    });
     let workers = workers_for(&ctx.opts, pairs.first().map(|p| p.0.as_path()), dest);
-    let copied = copy_files(ctx, &files, workers);
+    let copied: HashSet<usize> = copy_files(ctx, &files, workers).into_iter().collect();
     if ctx.cancelled() {
         // Уже перенесённое при отмене остаётся перенесённым — его тоже можно вернуть.
-        return Ok(undo_for(is_move, &pairs, &existed));
+        let (undo_pairs, undo_existed) = retry_undo
+            .as_ref()
+            .map_or((&pairs[..], &existed[..]), |(p, e)| (p.as_slice(), e.as_slice()));
+        return Ok(undo_for(is_move, undo_pairs, undo_existed));
+    }
+    if !is_move {
+        for (i, (src, dst, _, _)) in files.iter().enumerate() {
+            if !copied.contains(&i) {
+                record_failed_copy(&mut planner.failed_copy_pairs, src, dst);
+            }
+        }
     }
 
     // 4. Перемещение: удаляем только то, что точно есть в назначении.
@@ -1568,7 +1679,36 @@ fn run_copy(ctx: &Ctx, spec: &JobSpec, is_move: bool, save_pairs: &SavePairs<'_>
             }
         }
     }
-    Ok(undo_for(is_move, &pairs, &existed))
+    if !is_move {
+        let failed = if planner.failed_copy_pairs.is_empty() {
+            Vec::new()
+        } else {
+            let mut successful_targets: HashSet<PathBuf> = copied.iter().map(|&i| path_key(files[i].1)).collect();
+            for step in &planner.steps {
+                if let Step::Dir { dst, .. } | Step::Done { dst, .. } = step {
+                    successful_targets.insert(path_key(dst));
+                }
+            }
+            // При неоднозначном назначении выбор файла остаётся за пользователем.
+            let mut seen = HashSet::new();
+            for (_, dst) in &planner.failed_copy_pairs {
+                let key = path_key(dst);
+                if !seen.insert(key.clone()) {
+                    successful_targets.insert(key);
+                }
+            }
+            planner
+                .failed_copy_pairs
+                .into_iter()
+                .filter(|(_, dst)| !successful_targets.contains(&path_key(dst)))
+                .collect()
+        };
+        *failed_copy_pairs.lock().unwrap() = Some(failed);
+    }
+    let (undo_pairs, undo_existed) = retry_undo
+        .as_ref()
+        .map_or((&pairs[..], &existed[..]), |(p, e)| (p.as_slice(), e.as_slice()));
+    Ok(undo_for(is_move, undo_pairs, undo_existed))
 }
 
 /// Что откатывать: перенесённое целиком или созданные копии.

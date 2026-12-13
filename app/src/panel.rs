@@ -1385,6 +1385,7 @@ impl Panel {
 
     fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
         let mut actions = Vec::new();
+        let columns = crate::columns::Columns::from_context(ui.ctx());
         let stroke = if active {
             Stroke::new(1.0, theme::accent().gamma_multiply(0.65))
         } else {
@@ -1400,8 +1401,8 @@ impl Panel {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 self.path_bar(ui, id, &mut actions);
-                self.column_header(ui);
-                self.rows(ui, active, id, &mut actions);
+                self.column_header(ui, &columns);
+                self.rows(ui, active, id, &columns, &mut actions);
                 self.footer(ui, id, &mut actions);
             })
             .response;
@@ -1527,6 +1528,29 @@ impl Panel {
                                     self.error = Some(format!("Путь не найден: {t}"));
                                 }
                             }
+                        }
+                        return;
+                    }
+
+                    if ui.available_width() < 390.0 {
+                        // Не позволяем длинному имени папки расширять таблицу за край панели.
+                        let path = self.cur();
+                        let width = ui.available_width();
+                        let filter_w = (width * 0.36).clamp(80.0, 132.0);
+                        let show_filter = width > 155.0 || self.filter_open || !self.filter.is_empty();
+                        let name_w = width - if show_filter { filter_w + 6.0 } else { 0.0 };
+                        if name_w > 25.0 {
+                            let name = crumb_label(&path, self.remote.as_ref().map(|r| r.title.as_str()));
+                            if ui
+                                .add_sized([name_w, 26.], egui::Button::new(name).truncate().frame(false))
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                self.open_path_edit();
+                            }
+                        }
+                        if show_filter {
+                            self.header_filter(ui, id, filter_w.min(width.max(60.)));
                         }
                         return;
                     }
@@ -1683,9 +1707,9 @@ impl Panel {
             });
     }
 
-    fn column_header(&mut self, ui: &mut Ui) {
+    fn column_header(&mut self, ui: &mut Ui, settings: &crate::columns::Columns) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-        let cols = Columns::new(rect);
+        let cols = ColumnRects::new(rect, settings);
         let painter = ui.painter();
         painter.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
@@ -1724,12 +1748,25 @@ impl Panel {
         };
         let _ = painter;
         header(cols.name, "Имя", SortKey::Name, Align2::LEFT_CENTER);
-        header(cols.ext, "Тип", SortKey::Ext, Align2::LEFT_CENTER);
-        header(cols.size, "Размер", SortKey::Size, Align2::RIGHT_CENTER);
-        header(cols.date, "Изменён", SortKey::Modified, Align2::LEFT_CENTER);
+        if settings.show_type {
+            header(cols.ext, "Тип", SortKey::Ext, Align2::LEFT_CENTER);
+        }
+        if settings.show_size {
+            header(cols.size, "Размер", SortKey::Size, Align2::RIGHT_CENTER);
+        }
+        if settings.show_modified {
+            header(cols.date, "Изменён", SortKey::Modified, Align2::LEFT_CENTER);
+        }
     }
 
-    fn rows(&mut self, ui: &mut Ui, active: bool, id: &str, actions: &mut Vec<PanelAction>) {
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        active: bool,
+        id: &str,
+        columns: &crate::columns::Columns,
+        actions: &mut Vec<PanelAction>,
+    ) {
         let height = (ui.available_height() - self.footer_h).max(40.0);
         let total = self.view.len();
         let mut clicked: Option<(usize, Modifiers, bool, bool)> = None;
@@ -1825,7 +1862,7 @@ impl Panel {
                         },
                         max_size,
                     };
-                    paint_row(ui, rect, e, &look);
+                    paint_row(ui, rect, e, &look, columns);
                     if resp.clicked() || resp.secondary_clicked() {
                         clicked = Some((row, ui.input(|i| i.modifiers), false, resp.secondary_clicked()));
                     }
@@ -2071,26 +2108,29 @@ fn crumb_label(p: &Path, server: Option<&str>) -> String {
     }
 }
 
-struct Columns {
+struct ColumnRects {
     name: Rect,
     ext: Rect,
     size: Rect,
     date: Rect,
 }
 
-impl Columns {
+impl ColumnRects {
     /// Узкая панель: сначала прячется «Тип», затем «Изменён», затем «Размер».
-    fn new(r: Rect) -> Self {
+    fn new(r: Rect, settings: &crate::columns::Columns) -> Self {
         let name_min = 170.0;
-        let avail = r.width() - name_min;
-        let mut date_w = 132.0;
-        let size_w = if avail >= 92.0 { 92.0 } else { 0.0 };
-        let mut ext_w = 62.0;
+        let avail = (r.width() - name_min).max(0.0);
+        let mut date_w = if settings.show_modified { 132.0 } else { 0.0 };
+        let mut size_w = if settings.show_size && avail >= 92.0 { 92.0 } else { 0.0 };
+        let mut ext_w = if settings.show_type { 62.0 } else { 0.0 };
         if size_w + date_w + ext_w > avail {
             ext_w = 0.0;
         }
         if size_w + date_w + ext_w > avail {
             date_w = 0.0;
+        }
+        if size_w + date_w + ext_w > avail {
+            size_w = 0.0;
         }
         let date = Rect::from_min_max(egui::pos2(r.right() - date_w, r.top()), r.max);
         let size = Rect::from_min_max(
@@ -2125,7 +2165,7 @@ struct RowLook {
     max_size: u64,
 }
 
-fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
+fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook, settings: &crate::columns::Columns) {
     let &RowLook {
         cursor,
         active,
@@ -2158,11 +2198,14 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
         painter.rect_stroke(inner, 6.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
     }
 
-    let cols = Columns::new(rect);
+    let cols = ColumnRects::new(rect, settings);
+    let ext_color = (!e.is_dir).then(|| settings.color_for_extension(&e.ext)).flatten();
     let text_color = if marked {
         theme::mark()
     } else if e.hidden {
         theme::text_dim()
+    } else if let Some(color) = ext_color {
+        color
     } else {
         theme::text()
     };
@@ -2227,6 +2270,8 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
 
     let dim = if marked {
         theme::mark().gamma_multiply(0.8)
+    } else if let Some(color) = ext_color {
+        color.gamma_multiply(0.82)
     } else {
         theme::text_dim()
     };
@@ -2283,6 +2328,22 @@ mod tests {
 
     const W: f32 = 1000.0;
     const H: f32 = 600.0;
+
+    #[test]
+    fn column_visibility_keeps_name_and_hides_disabled_columns() {
+        let config = crate::columns::Columns {
+            show_type: false,
+            show_size: false,
+            show_modified: false,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 24.0));
+        let cols = ColumnRects::new(rect, &config);
+        assert!(cols.name.width() > 390.0);
+        assert_eq!(cols.ext.width(), 0.0);
+        assert_eq!(cols.size.width(), 0.0);
+        assert_eq!(cols.date.width(), 0.0);
+    }
 
     /// Две панели бок о бок, как в главном окне; возвращает действия панелей за кадр.
     fn frame(ctx: &egui::Context, panels: &mut [Panel; 2], events: Vec<Event>) -> Vec<Vec<PanelAction>> {

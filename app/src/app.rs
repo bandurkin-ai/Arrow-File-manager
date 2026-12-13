@@ -13,7 +13,7 @@ use strela_core::{
     Question, Search, SortKey, Store, UndoOp, UndoStack,
 };
 
-use crate::commands::{self, info, Cmd, BINDINGS, COMMANDS};
+use crate::commands::{self, info, Cmd, COMMANDS};
 use crate::disk_ui::{self, DiskView};
 use crate::editor::{self, Editor};
 use crate::ops_ui::{self, DeleteMode, OpsSettings, RenameDialog};
@@ -58,6 +58,8 @@ struct Saved {
     /// Настройки операций.
     ops: OpsSettings,
     sync_presets: sync_ui::SyncPresets,
+    columns: crate::columns::Columns,
+    hotkeys: crate::hotkeys::Hotkeys,
     workspaces: Workspaces,
     /// Последняя маска массового переименования.
     rename_rule: strela_core::rename::RenameRule,
@@ -86,6 +88,8 @@ impl Default for Saved {
             robocopy: None,
             ops: OpsSettings::default(),
             sync_presets: Default::default(),
+            columns: Default::default(),
+            hotkeys: Default::default(),
             workspaces: Default::default(),
             rename_rule: Default::default(),
             connections: Vec::new(),
@@ -235,6 +239,7 @@ pub struct Options {
     pub scale: Option<f32>,
     pub font: Option<f32>,
     pub density: Option<String>,
+    pub compact: bool,
 }
 
 enum Dialog {
@@ -270,6 +275,12 @@ enum Dialog {
     },
     MassRename(Box<RenameDialog>),
     Journal(ops_ui::JournalView),
+    Customization {
+        columns: crate::columns::Columns,
+        hotkeys: crate::hotkeys::Hotkeys,
+        keys_tab: bool,
+    },
+    Backup(Option<crate::backup::Schedule>),
     Workspaces,
     Duplicates(Box<crate::duplicates::DuplicateDialog>),
     Resume(Vec<Pending>),
@@ -377,6 +388,7 @@ struct Toast {
 }
 
 pub struct StrelaApp {
+    backup: crate::backup::Scheduler,
     panels: Panels,
     active: usize,
     jobs: JobManager,
@@ -435,6 +447,8 @@ pub struct StrelaApp {
     sync_mode: strela_core::dircmp::Mode,
     ops: OpsSettings,
     sync_presets: sync_ui::SyncPresets,
+    columns: crate::columns::Columns,
+    hotkeys: crate::hotkeys::Hotkeys,
     workspaces: Workspaces,
     rename_rule: strela_core::rename::RenameRule,
     connections: Vec<Profile>,
@@ -502,10 +516,13 @@ impl StrelaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
-        let saved: Saved = cc
+        let mut saved: Saved = cc
             .storage
             .and_then(|s| eframe::get_value(s, "strela"))
             .unwrap_or_default();
+        if saved.hotkeys.validate().is_err() {
+            saved.hotkeys = Default::default();
+        }
         let home = home_dir();
         let args_given = (opts.left.is_some(), opts.right.is_some());
         let left = valid_dir(opts.left)
@@ -542,6 +559,8 @@ impl StrelaApp {
         };
         let theme_mode = if opts.light { ThemeMode::Light } else { saved.theme };
         let mut view = saved.view.sane();
+        view.compact |= opts.compact;
+        saved.columns.apply(&cc.egui_ctx);
         if let Some(p) = opts.font {
             view.font = p / 100.0;
         }
@@ -626,6 +645,7 @@ impl StrelaApp {
             scale: None,
             font: None,
             density: None,
+            compact: false,
         };
         let any_demo = demo.demo_queue
             || demo.mass_rename
@@ -686,6 +706,9 @@ impl StrelaApp {
             volumes: Volumes::default(),
             ops: saved.ops.clone(),
             sync_presets: saved.sync_presets,
+            backup: Default::default(),
+            columns: saved.columns,
+            hotkeys: saved.hotkeys,
             workspaces: saved.workspaces,
             rename_rule: saved.rename_rule.clone(),
             connections: saved.connections.clone(),
@@ -1160,6 +1183,12 @@ impl StrelaApp {
                     root, ctx,
                 ))));
             }
+            Cmd::Customization => self.open_dialog(Dialog::Customization {
+                columns: self.columns.clone(),
+                hotkeys: self.hotkeys.clone(),
+                keys_tab: false,
+            }),
+            Cmd::Backup => self.open_dialog(Dialog::Backup(None)),
             Cmd::Workspaces => self.open_dialog(Dialog::Workspaces),
             Cmd::Edit => self.edit_cursor(ctx),
             Cmd::Search => {
@@ -1615,30 +1644,52 @@ impl StrelaApp {
         let text_focus = ctx.text_edit_focused();
         let mut fired = Vec::new();
         ctx.input_mut(|i| {
-            for (m, k, c) in BINDINGS {
-                let nav_only = matches!(
-                    c,
-                    Cmd::Up | Cmd::SwitchPanel | Cmd::Trash | Cmd::Rename | Cmd::SelectAll
-                ) || (*m == Modifiers::NONE);
-                // Пока идёт ввод в поле, сочетания не должны закрывать вкладки и открывать диалоги.
-                let disruptive = matches!(
-                    c,
-                    Cmd::NewTab
-                        | Cmd::CloseTab
-                        | Cmd::NextTab
-                        | Cmd::QuickView
-                        | Cmd::NewFile
-                        | Cmd::Search
-                        | Cmd::MeasureAll
-                        | Cmd::Theme
-                );
-                if text_focus && (nav_only || disruptive) && *c != Cmd::Palette {
-                    continue;
-                }
-                if i.consume_key(*m, *k) {
-                    fired.push(*c);
+            // В Windows egui-winit преобразует Shift+Delete в Cut. Ctrl+X остаётся в буфере обмена.
+            #[cfg(windows)]
+            if !text_focus
+                && i.modifiers.matches_exact(Modifiers::SHIFT)
+                && i.events.iter().any(|e| matches!(e, egui::Event::Cut))
+            {
+                if let Some((_, _, cmd)) = self
+                    .hotkeys
+                    .bindings()
+                    .find(|(m, k, _)| *m == Modifiers::SHIFT && *k == Key::Delete)
+                {
+                    fired.push(cmd);
+                    i.events.retain(|e| !matches!(e, egui::Event::Cut));
                 }
             }
+            // Сопоставляем модификаторы точно, независимо от порядка строк в настройках.
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some((_, _, cmd)) = self
+                    .hotkeys
+                    .bindings()
+                    .find(|(m, k, _)| k == key && modifiers.matches_exact(*m))
+                else {
+                    return true;
+                };
+                if text_focus
+                    && !matches!(
+                        cmd,
+                        Cmd::Palette | Cmd::Filter | Cmd::EditPath | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset
+                    )
+                {
+                    return true;
+                }
+                if !fired.contains(&cmd) {
+                    fired.push(cmd);
+                }
+                false
+            });
         });
         for c in fired {
             self.run(ctx, c);
@@ -1675,6 +1726,37 @@ impl StrelaApp {
     // ---------- отрисовка ----------
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        if self.view.compact {
+            egui::Panel::top("compact_commands")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::bg())
+                        .inner_margin(egui::Margin::symmetric(6, 3)),
+                )
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        for group in [
+                            &[Cmd::Palette, Cmd::Appearance, Cmd::Customization][..],
+                            &[Cmd::Back, Cmd::Up, Cmd::Refresh, Cmd::Filter, Cmd::Search],
+                            &[Cmd::QuickView, Cmd::Edit, Cmd::Copy, Cmd::Move, Cmd::MkDir, Cmd::Trash],
+                            &[Cmd::Tools, Cmd::Connections, Cmd::Backup],
+                        ] {
+                            for &cmd in group {
+                                let c = info(cmd);
+                                if icon_button(ui, c.icon, &format!("{}  {}", c.title, self.hotkeys.label(cmd)))
+                                    .clicked()
+                                {
+                                    self.run(ui.ctx(), cmd);
+                                }
+                            }
+                            ui.add_space(6.);
+                        }
+                    });
+                });
+            return;
+        }
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
@@ -1846,7 +1928,11 @@ impl StrelaApp {
                         kbd(
                             ui,
                             rect.right_center() - egui::vec2(10.0, 0.0),
-                            "Ctrl+P",
+                            self.hotkeys
+                                .label(Cmd::Palette)
+                                .split(" / ")
+                                .min_by_key(|s| s.len())
+                                .unwrap_or_default(),
                             Align2::RIGHT_CENTER,
                         );
                         if resp.clicked() {
@@ -1858,6 +1944,9 @@ impl StrelaApp {
     }
 
     fn favorites_bar(&mut self, ui: &mut Ui) {
+        if self.view.compact {
+            return;
+        }
         if self.favorites.is_empty() {
             self.fav_drag = None;
         }
@@ -2047,6 +2136,9 @@ impl StrelaApp {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
+        if self.view.compact {
+            return;
+        }
         egui::Panel::bottom("fkeys")
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 12,
@@ -2073,10 +2165,15 @@ impl StrelaApp {
                         ("Ctrl+F", Cmd::Filter, "Фильтр"),
                         ("Ctrl+P", Cmd::Palette, "Команды"),
                     ] {
+                        let shortcuts = self.hotkeys.label(cmd);
+                        let shown = shortcuts
+                            .split(" / ")
+                            .find(|s| *s == key)
+                            .unwrap_or_else(|| shortcuts.split(" / ").next().unwrap_or_default());
                         let job = {
                             let mut j = egui::text::LayoutJob::default();
                             j.append(
-                                key,
+                                shown,
                                 0.0,
                                 egui::TextFormat {
                                     font_id: FontId::new(theme::fs(12.0), theme::semibold()),
@@ -2125,7 +2222,11 @@ impl StrelaApp {
                     {
                         self.run(ui.ctx(), Cmd::Tools);
                     }
-                    ui.label(RichText::new("F10").size(theme::fs(11.5)).color(theme::text_faint()));
+                    ui.label(
+                        RichText::new(self.hotkeys.label(Cmd::Tools))
+                            .size(theme::fs(11.5))
+                            .color(theme::text_faint()),
+                    );
                 });
             });
     }
@@ -2137,6 +2238,7 @@ impl StrelaApp {
         let mut cancel = None;
         let mut dismiss = None;
         let mut show_log = None;
+        let mut retry = None;
         let mut pause: Option<(u64, bool)> = None;
         let mut first = None;
         let mut speed: Option<(u64, u64)> = None;
@@ -2189,6 +2291,17 @@ impl StrelaApp {
                                 ui.add(egui::Label::new(title).truncate());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if p.state.is_finished() {
+                                        let count = job.failed_copy_count();
+                                        if count > 0
+                                            && ui
+                                                .button(format!("Повторить ошибки ({count})"))
+                                                .on_hover_text(
+                                                    "Снова скопировать только файлы с ошибками в те же места",
+                                                )
+                                                .clicked()
+                                        {
+                                            retry = Some(job.id);
+                                        }
                                         if icon_button(ui, ic::X, "Скрыть").clicked() {
                                             dismiss = Some(job.id);
                                         }
@@ -2338,6 +2451,11 @@ impl StrelaApp {
             });
         if let Some(id) = cancel {
             self.jobs.cancel(id);
+        }
+        if let Some(id) = retry {
+            if self.jobs.retry_failed_copy(id).is_some() {
+                self.jobs.dismiss(id);
+            }
         }
         if let Some(id) = dismiss {
             self.jobs.dismiss(id);
@@ -2864,7 +2982,13 @@ impl StrelaApp {
         for c in COMMANDS {
             let hay = format!("{} {}", c.title, c.aliases);
             if let Some(s) = commands::fuzzy_score(q, &hay) {
-                items.push((s, PItem::Cmd(c.cmd), c.title.to_string(), c.icon, c.keys.to_string()));
+                items.push((
+                    s,
+                    PItem::Cmd(c.cmd),
+                    c.title.to_string(),
+                    c.icon,
+                    self.hotkeys.label(c.cmd),
+                ));
             }
         }
         for d in self.volumes.drives() {
@@ -3130,6 +3254,8 @@ impl StrelaApp {
                 Dialog::RoboLog(_) => 860.0,
                 Dialog::MassRename(_) => 760.0,
                 Dialog::Journal(_) => (ctx.content_rect().width() - 60.0).clamp(360.0, 860.0),
+                Dialog::Customization {..} => (ctx.content_rect().width()-70.).clamp(340.,680.),
+                Dialog::Backup(_) => (ctx.content_rect().width()-70.).clamp(340.,580.),
                 Dialog::Workspaces => 610.0,
                 Dialog::Duplicates(_) => (ctx.content_rect().width() - 72.0).clamp(360.0, 810.0),
                 Dialog::Settings(_) => 600.0,
@@ -3638,6 +3764,50 @@ impl StrelaApp {
                 Dialog::Duplicates(d) => {
                     if d.ui(ui) { keep = false; }
                 }
+                Dialog::Customization {columns,hotkeys,keys_tab} => {
+                    heading(ui,ic::KEYBOARD,"Клавиши, столбцы и цвета",theme::accent());
+                    ui.horizontal(|ui|{
+                        ui.selectable_value(keys_tab,false,"Столбцы и цвета");
+                        ui.selectable_value(keys_tab,true,"Горячие клавиши");
+                    });
+                    ui.separator();
+                    egui::ScrollArea::both().id_salt(("customize", *keys_tab)).max_height((ctx.content_rect().height()-204.).clamp(90.,430.)).show(ui,|ui|{
+                        ui.set_width(ui.available_width());
+                        if *keys_tab {hotkeys.ui(ui);} else {columns.ui(ui);}
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui|{
+                        if ui.button("Сбросить эту вкладку").clicked() {
+                            if *keys_tab {*hotkeys=Default::default();}else{*columns=Default::default();}
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            if ui.add_enabled(hotkeys.validate().is_ok(),egui::Button::new("Сохранить")).clicked(){
+                                self.columns=columns.clone();
+                                self.columns.apply(ctx);
+                                self.hotkeys=hotkeys.clone();
+                                keep=false;
+                            }
+                            if ui.button("Отмена").clicked(){keep=false;}
+                        });
+                    });
+                }
+                Dialog::Backup(draft) => {
+                    use crate::backup_ui::{show, Action};
+                    if self.backup.loaded || self.screenshot.is_some() {
+                        let draft=draft.get_or_insert_with(||self.backup.draft(&self.panels[self.active].path,&self.panels[1-self.active].path));
+                        let action=egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-70.).max(180.)).show(ui, |ui|{
+                            ui.add_enabled_ui(!self.backup.saving, |ui|show(ui,draft,&self.backup.status,self.backup.running())).inner
+                        }).inner;
+                        match action {
+                            Action::Save => if let Err(e)=self.backup.settings_io(ctx,Some(draft.clone())){
+                                self.backup.status=format!("Ошибка сохранения: {e}");
+                            },
+                            Action::Stop => self.backup.stop(),
+                            Action::Cancel => keep = false,
+                            Action::None => {}
+                        }
+                    } else {ui.spinner();}
+                }
                 Dialog::Workspaces => {
                     heading(ui, ic::FOLDERS, "Рабочие пространства", theme::accent());
                     ui.label("Сохраняются пути вкладок обеих панелей. Для серверов и архивов используется локальная папка. Открытие заменяет текущие вкладки.");
@@ -3699,7 +3869,7 @@ impl StrelaApp {
                                     ui.end_row();
                                 }
                                 for c in COMMANDS {
-                                    kbd_label(ui, c.keys);
+                                    kbd_label(ui, &self.hotkeys.label(c.cmd));
                                     ui.label(theme::icon_job(c.icon, c.title, 13.5, theme::text_dim(), theme::text()));
                                     ui.end_row();
                                 }
@@ -3736,6 +3906,8 @@ impl StrelaApp {
                     | Dialog::Conflict { .. }
                     | Dialog::MassRename(_)
                     | Dialog::Duplicates(_)
+                    | Dialog::Customization { .. }
+                    | Dialog::Backup(_)
                     | Dialog::Workspaces
                     | Dialog::Journal(_)
                     | Dialog::Resume(_)
@@ -4137,6 +4309,8 @@ impl StrelaApp {
                 true
             }
             Dialog::Duplicates(_)
+            | Dialog::Customization { .. }
+            | Dialog::Backup(_)
             | Dialog::Workspaces
             | Dialog::Shortcuts
             | Dialog::RoboLog(_)
@@ -4153,6 +4327,28 @@ impl eframe::App for StrelaApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.screenshot.is_none() {
+            let saving = self.backup.saving;
+            let outcome = self.backup.tick(ctx);
+            if saving && !self.backup.saving && outcome.is_none() {
+                self.toast(ctx, "Расписание сохранено", false);
+                if matches!(self.dialog, Some(Dialog::Backup(_))) {
+                    self.dialog = None;
+                }
+            }
+            if let Some(error) = outcome {
+                let message = self.backup.status.clone();
+                if let Some(store) = self.jobs.store() {
+                    let status = if error { "сбой: " } else { "" };
+                    let time = strela_core::format_time(Some(std::time::SystemTime::now()));
+                    store.log(&[format!("{time} | Резервное копирование | {status}{message}")]);
+                }
+                self.toast(ctx, message, error);
+                if !error {
+                    self.reload_all(ctx);
+                }
+            }
+        }
         self.preview.set_economy(self.ops.copy.economy);
         self.panels.load_visible(ctx);
         for p in self.panels.all_mut() {
@@ -4216,6 +4412,18 @@ impl eframe::App for StrelaApp {
         }
         // Окно закрывают, а в редакторе есть несохранённое: не закрываем, а предупреждаем.
         if ctx.input(|i| i.viewport().close_requested()) && self.screenshot.is_none() {
+            if self.backup.saving {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast(ctx, "Дождитесь сохранения расписания", false);
+            }
+            if self.backup.running() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast(
+                    ctx,
+                    "Идёт резервное копирование. Дождитесь завершения или остановите его в окне расписания.",
+                    true,
+                );
+            }
             if let Some(ed) = self.editor.as_mut().filter(|e| e.has_unsaved()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ed.note_close_attempt();
@@ -4424,6 +4632,8 @@ impl eframe::App for StrelaApp {
                 robocopy: Some(self.robo_opts.clone()),
                 ops: self.ops.clone(),
                 sync_presets: self.sync_presets.clone(),
+                columns: self.columns.clone(),
+                hotkeys: self.hotkeys.clone(),
                 workspaces: self.workspaces.clone(),
                 rename_rule: self.rename_rule.clone(),
                 connections: self.connections.clone(),

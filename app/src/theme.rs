@@ -265,6 +265,7 @@ pub struct View {
     /// Множитель размера шрифта (1,0 = 13,5 пикселя).
     pub font: f32,
     pub density: Density,
+    pub compact: bool,
 }
 
 impl Default for View {
@@ -272,6 +273,7 @@ impl Default for View {
         Self {
             font: 1.0,
             density: Density::Normal,
+            compact: false,
         }
     }
 }
@@ -602,6 +604,7 @@ mod view_tests {
         let v = View {
             font: f32::NAN,
             density: Density::Roomy,
+            compact: true,
         }
         .sane();
         assert_eq!(v.font, 1.0);
@@ -627,6 +630,7 @@ mod view_tests {
         let back: View = serde_json::from_str("{}").unwrap();
         assert_eq!(back, View::default());
         let back: View = serde_json::from_str(r#"{"font":1.25,"density":"Compact"}"#).unwrap();
+        assert!(!back.compact);
         assert_eq!((back.font, back.density), (1.25, Density::Compact));
     }
 

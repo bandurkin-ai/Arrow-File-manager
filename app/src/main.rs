@@ -1,12 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod backup;
+mod backup_ui;
+mod columns;
 mod commands;
 mod crash;
 mod disk_ui;
 mod duplicates;
 mod editor;
 mod highlight;
+mod hotkeys;
 #[cfg(windows)]
 mod jumplist;
 #[cfg(windows)]
@@ -86,6 +90,7 @@ fn parse_args() -> app::Options {
         scale: None,
         font: None,
         density: None,
+        compact: false,
     };
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
@@ -100,6 +105,9 @@ fn parse_args() -> app::Options {
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
             "--duplicates" => opts.start_dialog = Some(commands::Cmd::Duplicates),
+            "--customize" => opts.start_dialog = Some(commands::Cmd::Customization),
+            "--compact" => opts.compact = true,
+            "--backup" => opts.start_dialog = Some(commands::Cmd::Backup),
             "--workspaces" => opts.start_dialog = Some(commands::Cmd::Workspaces),
             "--journal" => opts.start_dialog = Some(commands::Cmd::Journal),
             "--disk-usage" => opts.disk = true,
@@ -186,7 +194,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Стрела")
             .with_app_id("strela")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(if opts.compact { [800.0, 480.0] } else { [1280.0, 800.0] })
             .with_min_inner_size([720.0, 420.0])
             .with_icon(icon()),
         // Скриншоты для CI не должны зависеть от сохранённого состояния.
