@@ -19,6 +19,9 @@ use crate::theme;
 pub const MAX_TABS: usize = 20;
 /// Выше этого размера подсветка синтаксиса отключается: раскладка всего текста слишком дорога.
 const HL_LIMIT: usize = 1_000_000;
+/// Temporarily skip syntax tokenization while editing larger source files.
+const INTERACTIVE_HL_LIMIT: usize = 256_000;
+const HL_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
 /// Больше совпадений на экране не подсвечиваем (счётчик и переходы работают).
 const PAINT_MATCHES: usize = 50_000;
 
@@ -47,6 +50,7 @@ struct GalleyKey {
     font: u32,
     dark: bool,
     lang: Lang,
+    plain: bool,
 }
 
 struct GalleyCache {
@@ -82,13 +86,14 @@ struct Tab {
     stats: Option<(u64, usize, usize)>,
     /// Выделение и положение курсора: (primary, secondary) в символах.
     cursor: (usize, usize),
-    /// (rev, primary) → (строка, столбец)
+    /// (rev, primary, byte offset, строка, столбец)
     pos_cache: Option<(u64, usize, usize, usize)>,
     scroll_to: Option<usize>,
     want_focus: bool,
     /// Первый кадр: поставить курсор в начало файла.
     init_cursor: bool,
     text_w: f32,
+    last_edit: Option<std::time::Instant>,
 }
 
 impl Tab {
@@ -114,13 +119,17 @@ impl Tab {
     /// Текст изменился (набором, заменой, перекодированием).
     fn touched(&mut self) {
         self.rev += 1;
-        self.dirty = self.text != self.base;
-        self.stats = None;
+        // Most edits change the byte length, so avoid comparing the entire
+        // document on every keystroke. Equal lengths still need an exact check
+        // to recognize when undo returns to the saved contents.
+        self.dirty = self.text.len() != self.base.len() || self.text != self.base;
+        self.last_edit = Some(std::time::Instant::now());
     }
 
     fn stats(&mut self) -> (usize, usize) {
         match self.stats {
             Some((r, c, l)) if r == self.rev => (c, l),
+            Some((_, c, l)) if self.last_edit.is_some_and(|at| at.elapsed() < HL_IDLE) => (c, l),
             _ => {
                 let c = self.text.chars().count();
                 let l = self.text.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -367,6 +376,7 @@ impl Editor {
             want_focus: true,
             init_cursor: true,
             text_w: 0.0,
+            last_edit: None,
         };
         // Смешанные окончания: файл «изменён» только если пользователь сохранит — не помечаем.
         t.meta_dirty = false;
@@ -1125,6 +1135,8 @@ impl Editor {
         let Some(g) = &mut self.goto else {
             return;
         };
+        // Переход к строке требует точного числа строк даже сразу после вставки.
+        self.tabs[self.active].stats = None;
         let lines = self.tabs[self.active].stats().1;
         let mut go = false;
         let mut close = false;
@@ -1560,6 +1572,70 @@ fn dialog_buttons(ui: &mut Ui, ok_text: &str, danger: bool, ok: &mut bool, cance
     });
 }
 
+/// Builds one simple text section for large unmarked documents. The regular
+/// highlighter splits the whole file into lines and token runs, which makes
+/// each TextEdit relayout unnecessarily expensive while typing.
+fn editor_layout_job(
+    lang: Lang,
+    text: &str,
+    font: FontId,
+    wrap_width: f32,
+    overlay: &Overlay,
+    plain: bool,
+) -> egui::text::LayoutJob {
+    let plain = plain || text.len() > HL_LIMIT;
+    if plain {
+        plain_layout_job(text, font, wrap_width, overlay)
+    } else {
+        highlight::build_job(lang, text, font, wrap_width, overlay)
+    }
+}
+
+fn plain_layout_job(text: &str, font: FontId, wrap_width: f32, overlay: &Overlay) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        text: String::with_capacity(text.len()),
+        ..Default::default()
+    };
+    job.wrap.max_width = wrap_width;
+    let hit_bg = theme::mark().gamma_multiply(0.38);
+    let current_bg = theme::accent().gamma_multiply(0.6);
+    let format = |background| egui::text::TextFormat {
+        font_id: font.clone(),
+        color: theme::text(),
+        background,
+        ..Default::default()
+    };
+    let matches: Vec<_> = overlay
+        .matches
+        .iter()
+        .filter(|m| m.end <= text.len() && text.is_char_boundary(m.start) && text.is_char_boundary(m.end))
+        .collect();
+    let mut pos = 0;
+    for m in matches {
+        if m.end <= pos {
+            continue;
+        }
+        if m.start > pos {
+            job.append(&text[pos..m.start], 0.0, format(egui::Color32::TRANSPARENT));
+        }
+        let start = m.start.max(pos);
+        let background = if overlay.current.as_ref() == Some(m) {
+            current_bg
+        } else {
+            hit_bg
+        };
+        job.append(&text[start..m.end], 0.0, format(background));
+        pos = m.end;
+    }
+    if pos < text.len() {
+        job.append(&text[pos..], 0.0, format(egui::Color32::TRANSPARENT));
+    }
+    if job.sections.is_empty() {
+        job.append("", 0.0, format(egui::Color32::TRANSPARENT));
+    }
+    job
+}
+
 /// Текстовое поле с номерами строк, подсветкой текущей строки и синтаксиса.
 fn draw_text(ui: &mut Ui, t: &mut Tab, prefs: Prefs, dialog_open: bool) {
     let ctx = ui.ctx().clone();
@@ -1580,6 +1656,32 @@ fn draw_text(ui: &mut Ui, t: &mut Tab, prefs: Prefs, dialog_open: bool) {
         t.cursor = (0, 0);
     }
     let text_w = t.text_w;
+    let idle_for = t.last_edit.map(|at| at.elapsed());
+    let pending_edit = ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            Event::Text(_) | Event::Paste(_) => true,
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab)
+                    || (modifiers.command && matches!(key, Key::Z | Key::V | Key::X | Key::Y))
+            }
+            _ => false,
+        })
+    });
+    let typing_big =
+        t.text.len() > INTERACTIVE_HL_LIMIT && (pending_edit || idle_for.is_some_and(|elapsed| elapsed < HL_IDLE));
+    if let Some(elapsed) = idle_for.filter(|elapsed| *elapsed < HL_IDLE) {
+        ctx.request_repaint_after(HL_IDLE.saturating_sub(elapsed));
+    }
+    if typing_big {
+        if idle_for.is_none() {
+            ctx.request_repaint_after(HL_IDLE);
+        }
+    }
 
     let scroll = if wrap {
         egui::ScrollArea::vertical()
@@ -1609,18 +1711,18 @@ fn draw_text(ui: &mut Ui, t: &mut Tab, prefs: Prefs, dialog_open: bool) {
                     font: font.size.to_bits(),
                     dark,
                     lang,
+                    plain: typing_big || s.len() > HL_LIMIT,
                 };
                 if let Some(c) = galley_cache.as_ref() {
                     if c.key == key && c.galley.job.text == s {
                         return c.galley.clone();
                     }
                 }
-                let big = s.len() > HL_LIMIT;
                 let overlay = Overlay {
                     matches: if matches.len() > PAINT_MATCHES { &[] } else { matches },
                     current: current.clone(),
                 };
-                let job = highlight::build_job(if big { Lang::Plain } else { lang }, s, font.clone(), ww, &overlay);
+                let job = editor_layout_job(lang, s, font.clone(), ww, &overlay, typing_big);
                 let galley = ui.fonts_mut(|f| f.layout_job(job));
                 *galley_cache = Some(GalleyCache {
                     key,
@@ -2048,6 +2150,93 @@ mod tests {
     }
 
     #[test]
+    fn large_document_uses_one_plain_layout_section_and_keeps_dirty_exact() {
+        let large = "x".repeat(HL_LIMIT + 1);
+        let job = editor_layout_job(
+            Lang::Rust,
+            &large,
+            FontId::monospace(13.0),
+            f32::INFINITY,
+            &Overlay::default(),
+            false,
+        );
+        assert_eq!(job.text, large);
+        assert_eq!(job.sections.len(), 1, "large plain text avoids per-token sections");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "large.rs", b"saved");
+        let mut ed = Editor::new(Prefs::default());
+        ed.open(&path).unwrap();
+        {
+            let tab = &mut ed.tabs[0];
+            tab.text.push('!');
+            tab.touched();
+            assert!(tab.is_dirty());
+            tab.text.pop();
+            tab.touched();
+            assert!(!tab.is_dirty(), "equal-length restoration still checks exact contents");
+        }
+    }
+
+    #[test]
+    fn large_files_keep_highlighting_when_idle_and_current_match_overlay_when_plain() {
+        let medium = "fn main() { let value = 42; }\n".repeat(12_000);
+        assert!(medium.len() > INTERACTIVE_HL_LIMIT && medium.len() < HL_LIMIT);
+        let highlighted = editor_layout_job(
+            Lang::Rust,
+            &medium,
+            FontId::monospace(13.0),
+            f32::INFINITY,
+            &Overlay::default(),
+            false,
+        );
+        assert!(
+            highlighted.sections.len() > 1,
+            "idle medium files retain syntax coloring"
+        );
+
+        let hit = 2..4;
+        let overlay = Overlay {
+            matches: std::slice::from_ref(&hit),
+            current: Some(hit.clone()),
+        };
+        let plain = editor_layout_job(
+            Lang::Rust,
+            "abcdef",
+            FontId::monospace(13.0),
+            f32::INFINITY,
+            &overlay,
+            true,
+        );
+        assert_eq!(plain.text, "abcdef");
+        assert_eq!(plain.sections.len(), 3);
+        assert_ne!(plain.sections[1].format.background, egui::Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn cursor_tracks_inserts_and_replaced_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "cursor.txt", b"abc");
+        let mut ed = Editor::new(Prefs::default());
+        ed.open(&path).unwrap();
+        let tab = &mut ed.tabs[0];
+        tab.cursor = (3, 3);
+        assert_eq!(tab.line_col(), (1, 4));
+        tab.text.insert_str(3, "я");
+        tab.cursor = (4, 4);
+        tab.touched();
+        assert_eq!(tab.line_col(), (1, 5));
+        tab.text.insert(5, '\n');
+        tab.cursor = (5, 5);
+        tab.touched();
+        assert_eq!(tab.line_col(), (2, 1));
+        tab.text = "abcdef".into();
+        tab.cursor = (6, 6);
+        tab.touched();
+        assert_eq!(tab.line_col(), (1, 7));
+    }
+
+    #[test]
     fn tab_key_inserts_four_spaces_or_a_tab_character() {
         let t = tempfile::tempdir().unwrap();
         let p = file(t.path(), "a.txt", b"");
@@ -2099,7 +2288,9 @@ mod tests {
         assert!(per < std::time::Duration::from_millis(40), "кадр {per:?}");
         let s = Instant::now();
         h.type_text("x");
-        eprintln!("кадр с набором символа: {:?}", s.elapsed());
+        let typed = s.elapsed();
+        eprintln!("кадр с набором символа: {typed:?}");
+        assert!(typed < std::time::Duration::from_millis(250), "набор в 3 МБ: {typed:?}");
         // Файл чуть меньше предела подсветки: правка с полной подсветкой синтаксиса.
         let hl_text: String = line.repeat(900_000 / line.len());
         let hp = file(t.path(), "hl.rs", hl_text.as_bytes());
@@ -2107,7 +2298,12 @@ mod tests {
         h.settle();
         let s = Instant::now();
         h.type_text("y");
-        eprintln!("кадр с набором символа (900 КБ, подсветка): {:?}", s.elapsed());
+        let typed = s.elapsed();
+        eprintln!("кадр с набором символа (900 КБ, временно без подсветки): {typed:?}");
+        assert!(
+            typed < std::time::Duration::from_millis(250),
+            "набор в 900 КБ: {typed:?}"
+        );
         let s = Instant::now();
         h.key(Key::F, Modifiers::COMMAND);
         h.ed.find.opts.query = "комментарий".into();

@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -19,6 +19,11 @@ const DEBOUNCE: f64 = 0.12;
 const TEXT_LIMIT: usize = 256 * 1024;
 /// Картинки крупнее уменьшаются перед показом.
 const IMAGE_SIDE: u32 = 1600;
+/// Максимальный объём памяти декодера изображения.
+const IMAGE_MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
+/// В экономном режиме уменьшаем и миниатюры, и допустимый объём декодирования.
+const ECONOMY_IMAGE_SIDE: u32 = 1024;
+const ECONOMY_IMAGE_MEMORY_LIMIT: u64 = 32 * 1024 * 1024;
 
 enum Loaded {
     Text {
@@ -62,17 +67,74 @@ pub struct Preview {
     cancel: Arc<AtomicBool>,
     /// Файл выбран, но чтение ещё не начато: ждём, пока курсор остановится.
     pending: Option<(Entry, f64)>,
+    selected: Option<Entry>,
+    image_tx: Sender<ImageRequest>,
+    economy: bool,
+}
+
+struct ImageRequest {
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    side: u32,
+    memory_limit: u64,
+    result_tx: Sender<Loaded>,
+    ctx: egui::Context,
+}
+
+fn newest_queued<T>(rx: &Receiver<T>, mut request: T) -> T {
+    loop {
+        match rx.try_recv() {
+            Ok(newest) => request = newest,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return request,
+        }
+    }
+}
+
+fn image_policy(economy: bool) -> (u32, u64) {
+    if economy {
+        (ECONOMY_IMAGE_SIDE, ECONOMY_IMAGE_MEMORY_LIMIT)
+    } else {
+        (IMAGE_SIDE, IMAGE_MEMORY_LIMIT)
+    }
 }
 
 impl Default for Preview {
     fn default() -> Self {
+        let (image_tx, image_rx) = mpsc::channel::<ImageRequest>();
+        std::thread::spawn(move || {
+            while let Ok(request) = image_rx.recv() {
+                // During a decode, selections can queue up. Skip all obsolete jobs and
+                // decode only the newest image once this worker becomes available.
+                let request = newest_queued(&image_rx, request);
+                let loaded = if request.cancel.load(Ordering::Relaxed) {
+                    Loaded::Error("отменено".into())
+                } else {
+                    load_image(&request.path, request.side, request.memory_limit, &request.cancel)
+                };
+                let _ = request.result_tx.send(loaded);
+                request.ctx.request_repaint();
+            }
+        });
         Self {
             shown: None,
             content: Content::Empty,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             pending: None,
+            selected: None,
+            image_tx,
+            economy: false,
         }
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.pending = None;
+        self.rx = None;
+        // Dropping image_tx closes the queue. The worker drains it to the newest job,
+        // observes the cancellation flag, and exits without starting more decodes.
     }
 }
 
@@ -143,27 +205,7 @@ fn load(path: &Path, is_dir: bool, ext: &str, cancel: &AtomicBool) -> Loaded {
         };
     }
     if is_image(ext) {
-        let decoded = image::ImageReader::open(path)
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
-            .and_then(|r| r.decode().map_err(|e| e.to_string()));
-        return match decoded {
-            Ok(img) => {
-                let original = [img.width(), img.height()];
-                let img = if img.width() > IMAGE_SIDE || img.height() > IMAGE_SIDE {
-                    img.thumbnail(IMAGE_SIDE, IMAGE_SIDE)
-                } else {
-                    img
-                };
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                Loaded::Image {
-                    pixels: egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                    original,
-                }
-            }
-            Err(e) => Loaded::Error(format!("Не удалось открыть картинку: {e}")),
-        };
+        return load_image(path, IMAGE_SIDE, IMAGE_MEMORY_LIMIT, cancel);
     }
     let mut buf = Vec::with_capacity(64 * 1024);
     let read = std::fs::File::open(path).and_then(|f| f.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut buf));
@@ -183,6 +225,43 @@ fn load(path: &Path, is_dir: bool, ext: &str, cancel: &AtomicBool) -> Loaded {
     }
 }
 
+fn load_image(path: &Path, side: u32, memory_limit: u64, cancel: &AtomicBool) -> Loaded {
+    if cancel.load(Ordering::Relaxed) {
+        return Loaded::Error("отменено".into());
+    }
+    let decoded = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
+        .and_then(|mut r| {
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(16_384);
+            limits.max_image_height = Some(16_384);
+            limits.max_alloc = Some(memory_limit);
+            r.limits(limits);
+            r.decode().map_err(|e| e.to_string())
+        });
+    match decoded {
+        Ok(img) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Loaded::Error("отменено".into());
+            }
+            let original = [img.width(), img.height()];
+            let img = if img.width() > side || img.height() > side {
+                img.thumbnail(side, side)
+            } else {
+                img
+            };
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            Loaded::Image {
+                pixels: egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                original,
+            }
+        }
+        Err(e) => Loaded::Error(format!("Не удалось открыть картинку: {e}")),
+    }
+}
+
 impl Preview {
     fn start(&mut self, ctx: &egui::Context, e: &Entry) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -192,11 +271,47 @@ impl Preview {
         self.rx = Some(rx);
         let (path, is_dir, ext) = (e.path.clone(), e.is_dir, e.ext.clone());
         let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
+        if !is_dir && is_image(&ext) {
+            let (side, memory_limit) = image_policy(self.economy);
+            // The worker serializes image decodes and discards queued obsolete requests.
+            let _ = self.image_tx.send(ImageRequest {
+                path,
+                cancel,
+                side,
+                memory_limit,
+                result_tx: tx,
+                ctx,
+            });
+            return;
+        }
         std::thread::spawn(move || {
             let loaded = load(&path, is_dir, &ext, &cancel);
             let _ = tx.send(loaded);
             ctx.request_repaint();
         });
+    }
+
+    /// Остановить текущую загрузку и освободить текстуру при закрытии просмотра.
+    pub fn clear(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.pending = None;
+        self.rx = None;
+        self.selected = None;
+        self.shown = None;
+        self.content = Content::Empty;
+    }
+
+    pub fn set_economy(&mut self, enabled: bool) {
+        if self.economy == enabled {
+            return;
+        }
+        self.economy = enabled;
+        if self.selected.as_ref().is_some_and(|e| !e.is_dir && is_image(&e.ext)) {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.rx = None;
+            self.content = Content::Loading;
+            self.pending = self.selected.clone().map(|e| (e, f64::NEG_INFINITY));
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -232,6 +347,7 @@ impl Preview {
         let stamp = entry.map(|e| (e.path.clone(), if e.is_dir { 0 } else { e.size }, e.modified));
         let now = ui.input(|i| i.time);
         if stamp != self.shown {
+            self.selected = entry.cloned();
             self.shown = stamp;
             self.cancel.store(true, Ordering::Relaxed);
             self.rx = None;
@@ -450,6 +566,18 @@ impl Preview {
 mod tests {
     use super::*;
 
+    fn image_entry() -> Entry {
+        Entry {
+            name: "photo.png".into(),
+            path: PathBuf::from("photo.png"),
+            is_dir: false,
+            size: 1,
+            modified: None,
+            hidden: false,
+            ext: "png".into(),
+        }
+    }
+
     #[test]
     fn decodes_utf8_and_windows_1251() {
         assert_eq!(decode_text("Привет".as_bytes()), ("Привет".to_string(), "UTF-8"));
@@ -477,5 +605,37 @@ mod tests {
     fn zero_bytes_mean_binary() {
         assert!(looks_binary(&[0x4D, 0x5A, 0x00, 0x03]));
         assert!(!looks_binary(b"plain text"));
+    }
+
+    #[test]
+    fn image_worker_keeps_only_the_latest_queued_request() {
+        let (tx, rx) = mpsc::channel();
+        tx.send("first").unwrap();
+        tx.send("second").unwrap();
+        tx.send("latest").unwrap();
+        assert_eq!(newest_queued(&rx, "active"), "latest");
+    }
+
+    #[test]
+    fn economy_mode_uses_smaller_images_and_refreshes_the_selected_image() {
+        let mut preview = Preview::default();
+        preview.selected = Some(image_entry());
+        assert_eq!(image_policy(false), (1600, 128 * 1024 * 1024));
+        assert_eq!(image_policy(true), (1024, 32 * 1024 * 1024));
+
+        preview.set_economy(true);
+        assert!(preview.economy);
+        assert!(matches!(preview.content, Content::Loading));
+        assert!(preview.pending.is_some());
+        assert!(preview.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn dropping_preview_cancels_its_outstanding_request() {
+        let mut preview = Preview::default();
+        let cancel = preview.cancel.clone();
+        preview.pending = Some((image_entry(), 0.0));
+        drop(preview);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

@@ -49,6 +49,32 @@ impl Default for OpsSettings {
     }
 }
 
+impl OpsSettings {
+    pub fn parallel_limit(&self) -> usize {
+        if self.copy.economy {
+            1
+        } else {
+            self.max_parallel
+        }
+    }
+
+    pub fn options(&self) -> CopyOptions {
+        let mut opts = self.copy.clone();
+        if opts.economy {
+            opts.priority = IoPriority::Low;
+            opts.threads = 1;
+        }
+        opts
+    }
+
+    fn reliable_copy(&mut self) {
+        self.copy.conflict = Conflict::Ask;
+        self.copy.verify = true;
+        self.copy.immediate = false;
+        self.max_parallel = 1;
+    }
+}
+
 const MB: u64 = 1 << 20;
 /// Готовые ограничения скорости.
 pub const SPEEDS: [u64; 7] = [0, 10 * MB, 25 * MB, 50 * MB, 100 * MB, 200 * MB, 500 * MB];
@@ -114,6 +140,11 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
     crate::app::heading_pub(ui, ic::GEAR_SIX, "Настройки операций", theme::accent());
     egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
+        ui.checkbox(&mut s.copy.economy, "Экономичный режим");
+        hint(ui, "Один поток копирования и удаления, низкий приоритет, одно задание в очереди за раз, уменьшенный предпросмотр. Ручные настройки сохраняются.");
+        if ui.button("Надёжное копирование").on_hover_text("Проверять копии, спрашивать при совпадении имён и выполнять задания по очереди").clicked() {
+            s.reliable_copy();
+        }
         section(ui, ic::COPY, "Копирование и перемещение");
         egui::Grid::new("ops-grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label("Если файл уже есть");
@@ -147,7 +178,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
             ui.end_row();
             ui.label("Потоков");
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut s.copy.threads).range(0..=32));
+                ui.add_enabled(!s.copy.economy, egui::DragValue::new(&mut s.copy.threads).range(0..=32));
                 hint(ui, if s.copy.threads == 0 { "по типу диска" } else { "вручную" });
             });
             ui.end_row();
@@ -169,18 +200,18 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
         );
 
         section(ui, ic::GAUGE, "Под нагрузкой");
-        ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!s.copy.economy, |ui| ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut s.copy.priority, IoPriority::Normal, "Обычный приоритет");
             ui.radio_value(&mut s.copy.priority, IoPriority::Auto, "Низкий, когда ПК занят");
             ui.radio_value(&mut s.copy.priority, IoPriority::Low, "Всегда низкий");
-        });
+        }));
         hint(
             ui,
             "Низкий — фоновый ввод-вывод, как у Windows Update. «ПК занят» — вы работаете в другой программе или процессор загружен больше чем на 60 %.",
         );
         ui.horizontal(|ui| {
             ui.label("Заданий одновременно");
-            ui.add(egui::DragValue::new(&mut s.max_parallel).range(1..=4));
+            ui.add_enabled(!s.copy.economy, egui::DragValue::new(&mut s.max_parallel).range(1..=4));
             hint(ui, "остальные ждут в очереди");
         });
 
@@ -275,6 +306,8 @@ pub fn appearance_ui(ui: &mut Ui, zoom: &mut f32, view: &mut theme::View) -> Out
             });
             ui.end_row();
         });
+    ui.checkbox(&mut view.compact, "Компактный режим для небольших экранов")
+        .on_hover_text("Одна полоса команд вместо верхней и нижней. Диски и избранное доступны через палитру.");
     hint(
         ui,
         "Масштаб меняет всё окно, шрифт — только текст, плотность — высоту строк. Ctrl+колесо и Ctrl +/− тоже меняют масштаб.",
@@ -596,8 +629,37 @@ impl RenameDialog {
     }
 }
 
-/// Журнал операций. true — закрыть.
-pub fn journal_ui(ui: &mut Ui, lines: &[String], path: Option<&std::path::Path>) -> bool {
+/// Фильтруем сохранённый снимок журнала только при изменении запроса.
+#[derive(Default)]
+pub struct JournalView {
+    lines: Vec<String>,
+    query: String,
+    errors_only: bool,
+    visible: Vec<usize>,
+}
+
+impl JournalView {
+    pub fn new(lines: Vec<String>) -> Self {
+        Self {
+            visible: (0..lines.len()).collect(),
+            lines,
+            ..Default::default()
+        }
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.trim().to_lowercase();
+        self.visible.clear();
+        for (index, line) in self.lines.iter().enumerate() {
+            let error = line.trim_start().starts_with('!') || line.contains("| сбой:") || line.contains("ошибок:");
+            if (!self.errors_only || error) && (query.is_empty() || line.to_lowercase().contains(&query)) {
+                self.visible.push(index);
+            }
+        }
+    }
+}
+
+pub fn journal_ui(ui: &mut Ui, view: &mut JournalView, path: Option<&std::path::Path>) -> bool {
     let mut close = false;
     crate::app::heading_pub(ui, ic::CLOCK_COUNTER_CLOCKWISE, "Журнал операций", theme::accent());
     if let Some(p) = path {
@@ -606,6 +668,33 @@ pub fn journal_ui(ui: &mut Ui, lines: &[String], path: Option<&std::path::Path>)
                 .size(theme::fs(11.5))
                 .color(theme::text_faint()),
         );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let search = ui.add(egui::TextEdit::singleline(&mut view.query).hint_text("Поиск по журналу"));
+        let errors = ui.checkbox(&mut view.errors_only, "Только ошибки");
+        if search.changed() || errors.changed() {
+            view.filter();
+        }
+        ui.label(format!("Строк {} из {}", view.visible.len(), view.lines.len()));
+        if ui
+            .add_enabled(!view.visible.is_empty(), egui::Button::new("Скопировать отчёт"))
+            .clicked()
+        {
+            ui.ctx().copy_text(
+                view.visible
+                    .iter()
+                    .map(|&i| view.lines[i].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+    });
+    if view.visible.is_empty() {
+        ui.label(if view.lines.is_empty() {
+            "Здесь появятся итоги заданий."
+        } else {
+            "Совпадений нет."
+        });
     }
     egui::Frame::new()
         .fill(theme::surface_2())
@@ -616,21 +705,28 @@ pub fn journal_ui(ui: &mut Ui, lines: &[String], path: Option<&std::path::Path>)
                 .max_height(420.0)
                 .auto_shrink([false, true])
                 .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if lines.is_empty() {
-                        ui.label(RichText::new("Пока пусто: здесь появятся итоги заданий.").color(theme::text_dim()));
-                    }
-                    for l in lines {
-                        let color = if l.trim_start().starts_with('!') {
-                            theme::danger()
-                        } else if l.contains("| отменено") {
-                            theme::text_dim()
-                        } else {
-                            theme::text()
-                        };
-                        ui.label(RichText::new(l).monospace().size(theme::fs(12.0)).color(color));
-                    }
-                });
+                .show_rows(
+                    ui,
+                    ui.text_style_height(&egui::TextStyle::Monospace).max(theme::fs(15.0)),
+                    view.visible.len(),
+                    |ui, rows| {
+                        for row in rows {
+                            let l = &view.lines[view.visible[row]];
+                            let color = if l.trim_start().starts_with('!') {
+                                theme::danger()
+                            } else if l.contains("| отменено") {
+                                theme::text_dim()
+                            } else {
+                                theme::text()
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(l).monospace().size(theme::fs(12.0)).color(color))
+                                    .truncate(),
+                            )
+                            .on_hover_text(l);
+                        }
+                    },
+                );
         });
     ui.horizontal(|ui| {
         if let Some(p) = path {
@@ -739,6 +835,41 @@ mod tests {
     }
 
     #[test]
+    fn journal_search_filters_cyrillic_and_errors() {
+        let mut view = JournalView::new(vec![
+            "Фото | готово".into(),
+            "    ! Фото.jpg".into(),
+            "Архив | сбой: диск".into(),
+        ]);
+        view.query = "фОТО".into();
+        view.filter();
+        assert_eq!(view.visible, [0, 1]);
+        view.errors_only = true;
+        view.filter();
+        assert_eq!(view.visible, [1]);
+        view.query.clear();
+        view.filter();
+        assert_eq!(view.visible, [1, 2]);
+    }
+
+    #[test]
+    fn profiles_preserve_manual_settings_and_old_configs() {
+        let mut s: OpsSettings = serde_json::from_str(r#"{"max_parallel":3,"copy":{"threads":6}}"#).unwrap();
+        assert!(!s.copy.economy);
+        s.copy.economy = true;
+        assert_eq!(s.options().threads, 1);
+        assert_eq!(s.options().priority, IoPriority::Low);
+        assert_eq!(s.parallel_limit(), 1);
+        s.copy.economy = false;
+        assert_eq!(s.options().threads, 6);
+        assert_eq!(s.parallel_limit(), 3);
+        s.reliable_copy();
+        assert!(s.copy.verify);
+        assert_eq!(s.copy.conflict, Conflict::Ask);
+        assert_eq!(s.parallel_limit(), 1);
+    }
+
+    #[test]
     fn settings_and_conflict_render() {
         let ctx = egui::Context::default();
         let mut s = OpsSettings::default();
@@ -756,7 +887,11 @@ mod tests {
         frame(&ctx, |ui| {
             assert!(matches!(settings_ui(ui, &mut s), Outcome::Stay));
             assert!(conflict_ui(ui, &q, &mut all).is_none());
-            assert!(!journal_ui(ui, &["x | готово".into(), "    ! ошибка".into()], None));
+            assert!(!journal_ui(
+                ui,
+                &mut JournalView::new(vec!["x | готово".into(), "    ! ошибка".into()]),
+                None
+            ));
         });
         assert_eq!(s, OpsSettings::default());
         assert_eq!(speed_label(0), "без ограничения");

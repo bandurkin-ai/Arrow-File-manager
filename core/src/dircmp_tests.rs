@@ -279,3 +279,22 @@ fn background_comparison_reports_result() {
     }
     panic!("timeout");
 }
+
+#[test]
+fn failed_listing_is_not_an_empty_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let missing = t.path().join("missing");
+    assert_eq!(read_side(&missing).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(read_side(t.path()).unwrap().is_empty());
+}
+
+#[test]
+fn nested_roots_cannot_be_mirrored_in_either_direction() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = root.path().join("a/backup");
+    fs::create_dir_all(&inner).unwrap();
+    for (left, right) in [(root.path(), inner.as_path()), (inner.as_path(), root.path())] {
+        let error = compare(left, right, &CmpOptions::default(), &no, &Counter::default()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

@@ -170,7 +170,13 @@ pub(crate) fn run_delete(ctx: &Ctx, spec: &JobSpec) -> io::Result<Option<UndoOp>
             p.total_items = (tree.files.len() + tree.dirs.len()) as u64;
         });
         let kind = pairs.first().map(|(t, _)| sys::disk_kind(t)).unwrap_or_default();
-        let workers = if kind == DiskKind::Hdd { 2 } else { 8 };
+        let workers = if ctx.opts.economy {
+            1
+        } else if kind == DiskKind::Hdd {
+            2
+        } else {
+            8
+        };
         let next = AtomicUsize::new(0);
         let files = &tree.files;
         let work = || {

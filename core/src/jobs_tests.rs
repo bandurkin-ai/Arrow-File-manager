@@ -158,6 +158,9 @@ fn bench_copy() {
     }
     let p = m.jobs()[0].progress();
     let secs = start.elapsed().as_secs_f64();
+    assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert_eq!(p.done_items, p.total_items);
     println!("BENCH {} files, {} MB in {secs:.2} s", p.done_items, p.done_bytes >> 20);
 }
 
@@ -205,6 +208,131 @@ fn missing_source_is_reported_but_others_are_copied() {
     assert_eq!(p.state, JobState::Done);
     assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
     assert_eq!(fs::read(b.join("ok.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn retry_failed_copy_retries_only_failed_source_target_pairs_once() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("ok.txt"), b"already copied").unwrap();
+    let missing = src.join("late.txt");
+
+    let mut m = JobManager::new(|| {});
+    let spec = JobSpec::new(
+        JobKind::Copy,
+        vec![missing.clone(), src.join("ok.txt")],
+        Some(dst.clone()),
+        CopyOptions {
+            conflict: Conflict::Rename,
+            ..Default::default()
+        },
+    );
+    let first = m.start_spec(spec);
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().progress().errors.len(), 1);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    assert_eq!(fs::read(dst.join("ok.txt")).unwrap(), b"already copied");
+
+    // A conflict at the retained intended target still follows the configured rename policy.
+    fs::write(&missing, b"arrived later").unwrap();
+    fs::write(dst.join("late.txt"), b"keep this existing file").unwrap();
+    let retry = m.retry_failed_copy(first).expect("failed copy should be retryable");
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 0);
+    assert!(m.retry_failed_copy(first).is_none(), "one job must not enqueue twice");
+    wait(&m);
+
+    assert_eq!(m.job(retry).unwrap().progress().state, JobState::Done);
+    assert_eq!(fs::read(dst.join("late.txt")).unwrap(), b"keep this existing file");
+    assert_eq!(fs::read(dst.join("late (2).txt")).unwrap(), b"arrived later");
+    assert!(!dst.join("ok (2).txt").exists(), "successful files are not retried");
+    let undo = m.take_undo();
+    assert!(undo
+        .iter()
+        .any(|(_, op)| matches!(op, UndoOp::Copy(paths) if paths.contains(&dst.join("late (2).txt")))));
+}
+
+#[test]
+fn retry_excludes_missing_source_when_success_already_used_its_target() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b, dst) = (t.path().join("a"), t.path().join("b"), t.path().join("dst"));
+    for dir in [&a, &b, &dst] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let missing = a.join("same.txt");
+    fs::write(b.join("same.txt"), b"successful").unwrap();
+    let mut m = JobManager::new(|| {});
+    let first = m.start(
+        JobKind::Copy,
+        vec![missing.clone(), b.join("same.txt")],
+        Some(dst.clone()),
+        Conflict::Overwrite,
+    );
+    wait(&m);
+    assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"successful");
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 0);
+    fs::write(&missing, b"late source").unwrap();
+    assert!(m.retry_failed_copy(first).is_none());
+    assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"successful");
+}
+
+#[test]
+fn nested_failed_file_retry_recreates_parent_without_repeating_successes() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(src.join("tree/sub")).unwrap();
+    fs::create_dir_all(dst.join("tree")).unwrap();
+    fs::write(src.join("tree/ok.txt"), b"already copied").unwrap();
+    let missing = src.join("tree/sub/late.txt");
+    let intended = dst.join("tree/sub/late.txt");
+    let mut spec = JobSpec::new(
+        JobKind::Copy,
+        vec![missing.clone(), src.join("tree/ok.txt")],
+        Some(dst.clone()),
+        opts(Conflict::Rename),
+    );
+    spec.pairs = Some(vec![
+        (missing.clone(), intended.clone()),
+        (src.join("tree/ok.txt"), dst.join("tree/ok.txt")),
+    ]);
+    let mut m = JobManager::new(|| {});
+    let first = m.start_spec(spec);
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    assert_eq!(fs::read(dst.join("tree/ok.txt")).unwrap(), b"already copied");
+    assert!(!intended.parent().unwrap().exists());
+
+    fs::write(&missing, b"late nested file").unwrap();
+    let retry = m.retry_failed_copy(first).unwrap();
+    wait(&m);
+    assert_eq!(m.job(retry).unwrap().progress().state, JobState::Done);
+    assert_eq!(fs::read(&intended).unwrap(), b"late nested file");
+    assert!(!dst.join("tree/ok (2).txt").exists());
+}
+
+#[test]
+fn retry_does_not_traverse_a_failed_file_that_became_a_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let changed = src.join("changed");
+    let mut m = JobManager::new(|| {});
+    let first = m.start(
+        JobKind::Copy,
+        vec![changed.clone()],
+        Some(dst.clone()),
+        Conflict::Rename,
+    );
+    wait(&m);
+    assert_eq!(m.job(first).unwrap().failed_copy_count(), 1);
+    fs::create_dir_all(changed.join("nested")).unwrap();
+    fs::write(changed.join("nested/file.txt"), b"do not recurse").unwrap();
+    let retry = m.retry_failed_copy(first).unwrap();
+    wait(&m);
+    assert_eq!(m.job(retry).unwrap().progress().errors.len(), 1);
+    assert!(!dst.join("changed").exists());
 }
 
 #[test]
@@ -833,34 +961,86 @@ fn destination_that_is_a_file_is_an_error_and_nothing_is_lost() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_file_and_read_only_destination_report_errors_and_keep_everything() {
+fn same_volume_move_renames_unreadable_file_without_reading_its_contents() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir().unwrap();
     if !permissions_enforced(t.path()) {
         return;
     }
-    let (a, b, ro) = (t.path().join("a"), t.path().join("b"), t.path().join("ro"));
-    for d in [&a, &b, &ro] {
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    for d in [&a, &b] {
         fs::create_dir_all(d).unwrap();
     }
-    fs::write(a.join("good.txt"), b"good").unwrap();
     fs::write(a.join("secret.txt"), b"secret").unwrap();
     fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
     let mut m = JobManager::new(|| {});
     m.start_spec(JobSpec::new(
         JobKind::Move,
+        vec![a.join("secret.txt")],
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    // В пределах одного тома перенос — rename: права на чтение содержимого не нужны.
+    assert!(!a.join("secret.txt").exists());
+    assert!(
+        m.jobs()[0].progress().errors.is_empty(),
+        "{:?}",
+        m.jobs()[0].progress().errors
+    );
+    assert_eq!(
+        fs::metadata(b.join("secret.txt")).unwrap().permissions().mode() & 0o777,
+        0
+    );
+    fs::set_permissions(b.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(b.join("secret.txt")).unwrap(), b"secret");
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_unreadable_file_reports_error_and_keeps_everything() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    if !permissions_enforced(t.path()) {
+        return;
+    }
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    for d in [&a, &b] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(a.join("secret.txt"), b"secret").unwrap();
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(a.join("good.txt"), b"good").unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Copy,
         vec![a.join("secret.txt"), a.join("good.txt")],
         Some(b.clone()),
         opts(Conflict::Rename),
     ));
     wait(&m);
-    // Недоступный файл остаётся на месте, остальное перенесено.
-    assert!(a.join("secret.txt").exists());
-    assert!(!m.jobs()[0].progress().errors.is_empty());
     assert_eq!(fs::read(b.join("good.txt")).unwrap(), b"good");
-    // Папка только для чтения: ошибка, источник цел.
+    assert!(a.join("secret.txt").exists());
+    assert!(!b.join("secret.txt").exists());
+    assert!(!m.jobs()[0].progress().errors.is_empty());
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_to_read_only_destination_reports_error_and_keeps_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    if !permissions_enforced(t.path()) {
+        return;
+    }
+    let a = t.path().join("a");
+    let ro = t.path().join("ro");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&ro).unwrap();
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
     fs::write(a.join("more.txt"), b"more").unwrap();
+    let mut m = JobManager::new(|| {});
     m.start_spec(JobSpec::new(
         JobKind::Move,
         vec![a.join("more.txt")],
@@ -871,7 +1051,6 @@ fn unreadable_file_and_read_only_destination_report_errors_and_keep_everything()
     assert_eq!(fs::read(a.join("more.txt")).unwrap(), b"more");
     assert!(!m.jobs().last().unwrap().progress().errors.is_empty());
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 #[test]

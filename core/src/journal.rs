@@ -166,7 +166,7 @@ impl Store {
         let path = self.log_path();
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
             if let Ok(text) = fs::read_to_string(&path) {
-                let cut = text.len() / 2;
+                let cut = text.floor_char_boundary(text.len() / 2);
                 let start = text[cut..].find('\n').map_or(text.len(), |i| cut + i + 1);
                 let _ = fs::write(&path, &text[start..]);
             }
@@ -212,6 +212,18 @@ pub fn now_stamp() -> String {
 mod tests {
     use super::*;
     use crate::jobs::{CopyOptions, JobKind};
+
+    #[test]
+    fn rotates_utf8_log_when_midpoint_splits_a_character() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().into());
+        let mut body = "я".repeat(MAX_LOG as usize / 2 + 1);
+        body.push_str("\nabc\n");
+        assert!(!body.is_char_boundary(body.len() / 2));
+        fs::write(s.log_path(), body).unwrap();
+        s.log(&["новая запись".into()]);
+        assert_eq!(s.log_tail(2), ["abc", "новая запись"]);
+    }
 
     #[test]
     fn pending_survive_and_log_appends() {

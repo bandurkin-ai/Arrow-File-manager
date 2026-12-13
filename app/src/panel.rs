@@ -75,11 +75,13 @@ pub struct Panel {
     pub path: PathBuf,
     pub remote: Option<RemoteLoc>,
     pub archive: Option<ArchiveLoc>,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
+    order: Vec<usize>,
+    sorting: Option<Receiver<(SortKey, bool, Vec<usize>)>>,
     /// Индексы `entries`, видимые после фильтра. Индекс 0 может быть «..».
     view: Vec<usize>,
     pub cursor: usize,
-    pub marked: HashSet<PathBuf>,
+    marked: HashSet<PathBuf>,
     pub sort: SortKey,
     pub desc: bool,
     pub filter: String,
@@ -121,10 +123,17 @@ pub struct Panel {
     pub rect: Rect,
     /// Высота подвала в прошлом кадре: список занимает всё остальное.
     footer_h: f32,
+    /// Статистика подвала пересчитывается только после изменения списка/отметок.
+    stats_cache: Option<(usize, usize, usize, u64)>,
+    max_size_cache: Option<u64>,
+    /// Сколько отметок снято из-за фильтра; показываем это в подвале.
+    filtered_marks_notice: Option<usize>,
     /// Файл из архива распаковывается во временную папку, чтобы открыть его программой.
     opening: Option<Receiver<Result<PathBuf, String>>>,
     /// Уникальный номер панели: состояние egui (прокрутка, поля ввода) у каждой вкладки своё.
     uid: u64,
+    /// Приложение выставляет этот флаг после файловых операций.
+    pub needs_reload: bool,
 }
 
 /// Что панель просит сделать приложение.
@@ -157,11 +166,20 @@ fn parent_entry(parent: &Path) -> Entry {
 
 impl Panel {
     pub fn new(ctx: &egui::Context, path: PathBuf, show_hidden: bool) -> Self {
-        let mut p = Self {
+        let mut p = Self::new_lazy(path, show_hidden);
+        p.reload(ctx);
+        p
+    }
+
+    /// Создать панель без начала чтения каталога. Приложение может отложить загрузку.
+    pub fn new_lazy(path: PathBuf, show_hidden: bool) -> Self {
+        let p = Self {
             path: path.clone(),
             remote: None,
             archive: None,
-            entries: Vec::new(),
+            entries: Arc::default(),
+            order: Vec::new(),
+            sorting: None,
             view: Vec::new(),
             cursor: 0,
             marked: HashSet::new(),
@@ -195,23 +213,27 @@ impl Panel {
             drop_hover: None,
             rect: Rect::NOTHING,
             footer_h: 30.0,
+            stats_cache: None,
+            max_size_cache: None,
+            filtered_marks_notice: None,
             opening: None,
             uid: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            needs_reload: true,
         };
-        p.reload(ctx);
         p
     }
 
     // ---------- данные ----------
 
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some()
+        self.loading.is_some() || self.sorting.is_some()
     }
 
     pub fn reload(&mut self, ctx: &egui::Context) {
+        self.needs_reload = false;
         if self.pending_select.is_none() {
             self.pending_select = self.cursor_entry().map(|e| e.name.clone());
         }
@@ -306,7 +328,7 @@ impl Panel {
         if strela_core::guard::is_hung(&strela_core::guard::volume_key(&path)) {
             let err = std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "Путь не отвечает. Повторите позже (F5 или Ctrl+R)",
+                "Путь не отвечает. Повторите позже (Ctrl+R)",
             );
             let _ = tx.send((path, Err(err), (None, None), None));
             self.loading = Some(rx);
@@ -339,6 +361,18 @@ impl Panel {
         });
         self.loading = Some(rx);
         self.loading_since = Some(std::time::Instant::now());
+    }
+
+    /// Пока вкладка загружается, старые строки недоступны. Отметки сверим с новым списком.
+    pub fn reload_deferred(&mut self, ctx: &egui::Context) {
+        if self.pending_select.is_none() {
+            self.pending_select = self.cursor_entry().map(|e| e.name.clone());
+        }
+        self.replace_entries(Vec::new());
+        self.view.clear();
+        self.cursor = 0;
+        self.invalidate_stats();
+        self.reload(ctx);
     }
 
     /// Загрузка идёт дольше трёх секунд — вероятно, сеть не отвечает.
@@ -376,7 +410,10 @@ impl Panel {
 
     /// Забирает результаты фоновой работы: чтение каталога и размеры папок.
     pub fn poll(&mut self) {
-        self.poll_sizes();
+        self.poll_sort();
+        if self.sorting.is_none() {
+            self.poll_sizes();
+        }
         if let Some(rx) = &self.opening {
             if let Ok(r) = rx.try_recv() {
                 self.opening = None;
@@ -407,6 +444,7 @@ impl Panel {
         }
         self.loaded_path = path.clone();
         self.space = space;
+        let mut resort = false;
         match result {
             Ok(mut list) => {
                 self.error = None;
@@ -419,20 +457,22 @@ impl Panel {
                     }
                 }
                 // Порядок могли сменить, пока список читался; или поменялись размеры папок.
-                if (resize && self.sort == SortKey::Size) || self.load_sort != (self.sort, self.desc) {
-                    sort_entries(&mut list, self.sort, self.desc);
-                }
+                resort = (resize && self.sort == SortKey::Size) || self.load_sort != (self.sort, self.desc);
                 if let Some(parent) = self.parent_of_cur() {
                     list.insert(0, parent_entry(&parent));
                 }
-                self.entries = list;
-                let alive: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
-                self.marked.retain(|p| alive.contains(p));
+                self.replace_entries(list);
+                if !self.marked.is_empty() {
+                    let alive: HashSet<_> = self.entries.iter().map(|e| &e.path).collect();
+                    self.marked.retain(|p| alive.contains(p));
+                }
+                self.invalidate_stats();
             }
             Err(e) => {
                 self.error = Some(e.to_string());
-                self.entries = self.parent_of_cur().map(|p| vec![parent_entry(&p)]).unwrap_or_default();
+                self.replace_entries(self.parent_of_cur().map(|p| vec![parent_entry(&p)]).unwrap_or_default());
                 self.marked.clear();
+                self.invalidate_stats();
             }
         }
         self.rebuild_view();
@@ -446,6 +486,9 @@ impl Panel {
             .unwrap_or(0)
             .min(self.view.len().saturating_sub(1));
         self.scroll_to_cursor = true;
+        if resort {
+            self.sort_keeping_cursor();
+        }
     }
 
     fn poll_sizes(&mut self) {
@@ -455,13 +498,24 @@ impl Panel {
             return;
         }
         let mut finished = false;
-        for u in updates {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.path == u.path) {
-                e.size = u.size.bytes;
-            }
+        // Индексируем только обновившиеся папки, а не все файлы каталога.
+        let mut changed = HashMap::with_capacity(updates.len());
+        for u in &updates {
             finished |= u.done;
+            changed.insert(u.path.as_path(), u.size.bytes);
+        }
+        for e in Arc::make_mut(&mut self.entries).iter_mut().filter(|e| e.is_dir) {
+            if let Some(bytes) = changed.remove(e.path.as_path()) {
+                e.size = bytes;
+                if changed.is_empty() {
+                    break;
+                }
+            }
+        }
+        for u in updates {
             self.sizes.insert(u.path, (u.size, u.done));
         }
+        self.invalidate_stats();
         // Размер папки изменился — порядок «по размеру» мог устареть.
         if finished && self.sort == SortKey::Size {
             self.sort_keeping_cursor();
@@ -517,38 +571,77 @@ impl Panel {
     pub fn forget_sizes(&mut self) {
         self.sizes.clear();
         self.size_queue = None;
-        for e in self.entries.iter_mut().filter(|e| e.is_dir) {
-            e.size = 0;
-        }
+        // При обновлении список заменится целиком. Не копируем его, пока идёт сортировка.
+    }
+
+    fn replace_entries(&mut self, entries: Vec<Entry>) {
+        self.sorting = None;
+        self.order = Vec::new();
+        self.entries = Arc::new(entries);
     }
 
     fn sort_keeping_cursor(&mut self) {
-        let name = self.cursor_entry().map(|e| e.name.clone());
-        let parent = if self.entries.first().is_some_and(|e| e.name == "..") {
-            Some(self.entries.remove(0))
-        } else {
-            None
-        };
-        sort_entries(&mut self.entries, self.sort, self.desc);
-        if let Some(p) = parent {
-            self.entries.insert(0, p);
+        // Не запускаем ещё один поток при повторных нажатиях на заголовок.
+        if self.sorting.is_some() {
+            return;
         }
+        let entries = self.entries.clone();
+        let (key, desc) = (self.sort, self.desc);
+        let sort = move || {
+            let mut order: Vec<_> = (0..entries.len()).collect();
+            let first = usize::from(entries.first().is_some_and(|e| e.name == ".."));
+            order[first..].sort_by(|&i, &j| strela_core::listing::compare_entries(&entries[i], &entries[j], key, desc));
+            drop(entries);
+            order
+        };
+        if self.entries.len() >= 10_000 {
+            let (tx, rx) = mpsc::channel();
+            self.sorting = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send((key, desc, sort()));
+            });
+        } else {
+            self.apply_order(sort());
+        }
+    }
+
+    fn poll_sort(&mut self) {
+        let Some(rx) = &self.sorting else { return };
+        let result = rx.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.sorting = None;
+        match result {
+            Ok((key, desc, order)) if (key, desc) == (self.sort, self.desc) => self.apply_order(order),
+            Ok(_) => self.sort_keeping_cursor(),
+            Err(_) => self.error = Some("Не удалось отсортировать список".into()),
+        }
+    }
+
+    fn apply_order(&mut self, order: Vec<usize>) {
+        // За время сортировки могли поменяться и фильтр, и текущая строка.
+        let current = self.view.get(self.cursor).copied();
+        self.order = order;
         self.rebuild_view();
-        if let Some(n) = name {
-            self.select_name(&n);
+        if let Some(i) = current {
+            self.cursor = self.view.iter().position(|&j| j == i).unwrap_or(0);
+            self.scroll_to_cursor = true;
         }
     }
 
     fn rebuild_view(&mut self) {
-        let f = strela_core::search::NameFilter::new(&self.filter);
-        let any = self.filter.trim().is_empty();
-        self.view = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| any || e.name == ".." || f.matches(&e.name))
-            .map(|(i, _)| i)
-            .collect();
+        if self.order.is_empty() {
+            self.view.clear();
+            self.view.extend(0..self.entries.len());
+        } else {
+            self.view.clone_from(&self.order);
+        }
+        if !self.filter.trim().is_empty() {
+            let f = strela_core::search::NameFilter::new(&self.filter);
+            self.view
+                .retain(|&i| self.entries[i].name == ".." || f.matches(&self.entries[i].name));
+        }
         self.cursor = self.cursor.min(self.view.len().saturating_sub(1));
     }
 
@@ -563,8 +656,30 @@ impl Panel {
     }
 
     pub fn set_filter(&mut self, f: String) {
+        // Уточнение простой подстроки может только сократить предыдущий результат.
+        let narrower =
+            !self.filter.trim().is_empty() && !f.contains(['*', '?']) && f.starts_with(&self.filter) && f.is_ascii();
         self.filter = f;
-        self.rebuild_view();
+        if narrower {
+            let matcher = strela_core::search::NameFilter::new(&self.filter);
+            self.view
+                .retain(|&i| self.entries[i].name == ".." || matcher.matches(&self.entries[i].name));
+            self.cursor = self.cursor.min(self.view.len().saturating_sub(1));
+        } else {
+            self.rebuild_view();
+        }
+        self.filtered_marks_notice = None;
+        if !self.marked.is_empty() && !self.filter.trim().is_empty() {
+            let matcher = strela_core::search::NameFilter::new(&self.filter);
+            let before = self.marked.len();
+            self.marked
+                .retain(|p| p.file_name().is_some_and(|n| matcher.matches(&n.to_string_lossy())));
+            let removed = before - self.marked.len();
+            if removed > 0 {
+                self.filtered_marks_notice = Some(removed);
+                self.invalidate_stats();
+            }
+        }
         self.scroll_to_cursor = true;
     }
 
@@ -584,15 +699,13 @@ impl Panel {
     /// Выделенные файлы, а если их нет — файл под курсором.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.marked.is_empty() {
-            let mut v: Vec<PathBuf> = self
-                .entries
+            let v: Vec<PathBuf> = self
+                .view
                 .iter()
+                .map(|&i| &self.entries[i])
                 .filter(|e| self.marked.contains(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
-            if v.is_empty() {
-                v = self.marked.iter().cloned().collect();
-            }
             return v;
         }
         self.cursor_entry()
@@ -601,16 +714,41 @@ impl Panel {
             .unwrap_or_default()
     }
 
-    pub fn stats(&self) -> (usize, usize, usize, u64) {
-        let dirs = self.entries.iter().filter(|e| e.is_dir && e.name != "..").count();
-        let files = self.entries.iter().filter(|e| !e.is_dir).count();
-        let marked_size = self
-            .entries
-            .iter()
-            .filter(|e| self.marked.contains(&e.path))
-            .map(|e| e.size)
-            .sum();
-        (dirs, files, self.marked.len(), marked_size)
+    fn invalidate_stats(&mut self) {
+        self.stats_cache = None;
+        self.max_size_cache = None;
+    }
+
+    pub fn clear_marks(&mut self) {
+        if !self.marked.is_empty() {
+            self.marked.clear();
+            if let Some((_, _, count, size)) = &mut self.stats_cache {
+                *count = 0;
+                *size = 0;
+            }
+        }
+    }
+
+    pub fn stats(&mut self) -> (usize, usize, usize, u64) {
+        if let Some(stats) = self.stats_cache {
+            return stats;
+        }
+        let mut dirs = 0;
+        let mut files = 0;
+        let mut marked_size = 0u64;
+        for e in self.entries.iter() {
+            if !e.is_dir {
+                files += 1;
+            } else if e.name != ".." {
+                dirs += 1;
+            }
+            if !self.marked.is_empty() && self.marked.contains(&e.path) {
+                marked_size = marked_size.saturating_add(e.size);
+            }
+        }
+        let stats = (dirs, files, self.marked.len(), marked_size);
+        self.stats_cache = Some(stats);
+        stats
     }
 
     // ---------- навигация ----------
@@ -778,7 +916,7 @@ impl Panel {
             self.loaded_path = PathBuf::new();
             self.reset_view();
             if let Some(p) = self.parent_of_cur() {
-                self.entries = vec![parent_entry(&p)];
+                self.replace_entries(vec![parent_entry(&p)]);
                 self.rebuild_view();
             }
         }
@@ -800,16 +938,19 @@ impl Panel {
     fn reset_view(&mut self) {
         self.sizes.clear();
         self.size_queue = None;
-        self.marked.clear();
+        self.clear_marks();
         self.filter.clear();
+        self.filtered_marks_notice = None;
         self.filter_open = false;
         self.cursor = 0;
-        self.entries.clear();
+        self.replace_entries(Vec::new());
         self.view.clear();
+        self.invalidate_stats();
     }
 
     /// Объекты с этими путями (точное совпадение, регистр важен).
     pub fn remote_items_for(&self, paths: &[PathBuf]) -> Vec<RemoteItem> {
+        let paths: HashSet<_> = paths.iter().collect();
         self.entries
             .iter()
             .filter(|e| paths.contains(&e.path))
@@ -832,8 +973,9 @@ impl Panel {
         };
         if !self.marked.is_empty() {
             return self
-                .entries
+                .view
                 .iter()
+                .map(|&i| &self.entries[i])
                 .filter(|e| self.marked.contains(&e.path))
                 .map(pick)
                 .collect();
@@ -855,8 +997,9 @@ impl Panel {
         if path != self.path {
             self.sizes.clear();
             self.size_queue = None;
-            self.marked.clear();
+            self.clear_marks();
             self.filter.clear();
+            self.filtered_marks_notice = None;
             self.filter_open = false;
             self.cursor = 0;
         }
@@ -947,32 +1090,42 @@ impl Panel {
     }
 
     pub fn toggle_mark_cursor(&mut self) {
-        if let Some(e) = self.cursor_entry() {
-            if e.name == ".." {
-                return;
-            }
-            let p = e.path.clone();
-            if !self.marked.remove(&p) {
-                self.marked.insert(p);
+        let Some(&i) = self.view.get(self.cursor) else { return };
+        self.change_mark(i, true);
+    }
+
+    /// При изменении отметок не обходим каталог заново ради одной строки.
+    fn change_mark(&mut self, i: usize, toggle: bool) {
+        let entry = &self.entries[i];
+        if entry.name == ".." {
+            return;
+        }
+        let removed = toggle && self.marked.remove(&entry.path);
+        if !removed && !self.marked.insert(entry.path.clone()) {
+            return;
+        }
+        if let Some((_, _, count, bytes)) = &mut self.stats_cache {
+            *count = self.marked.len();
+            if removed && *bytes == u64::MAX {
+                self.stats_cache = None;
+            } else if removed {
+                *bytes = bytes.saturating_sub(entry.size);
+            } else {
+                *bytes = bytes.saturating_add(entry.size);
             }
         }
     }
 
     pub fn select_all(&mut self) {
-        for &i in &self.view {
-            let e = &self.entries[i];
-            if e.name != ".." {
-                self.marked.insert(e.path.clone());
-            }
+        self.marked.reserve(self.view.len().saturating_sub(self.marked.len()));
+        for row in 0..self.view.len() {
+            self.change_mark(self.view[row], false);
         }
     }
 
     pub fn invert_selection(&mut self) {
-        for &i in &self.view {
-            let e = &self.entries[i];
-            if e.name != ".." && !self.marked.remove(&e.path) {
-                self.marked.insert(e.path.clone());
-            }
+        for row in 0..self.view.len() {
+            self.change_mark(self.view[row], true);
         }
     }
 
@@ -1080,7 +1233,7 @@ impl Panel {
                             .frame(egui::Frame::NONE)
                             .hint_text("Фильтр")
                             .margin(egui::Margin::ZERO)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .min_size(egui::vec2(0.0, 22.0))
                             .desired_width((ui.available_width() - clear_w).max(20.0)),
                     );
@@ -1176,7 +1329,7 @@ impl Panel {
                     self.filter_open = false;
                     self.set_filter(String::new());
                 } else {
-                    self.marked.clear();
+                    self.clear_marks();
                 }
             }
             // Быстрый переход по первым буквам имени.
@@ -1232,6 +1385,7 @@ impl Panel {
 
     fn ui(&mut self, ui: &mut Ui, active: bool, id: &str) -> Vec<PanelAction> {
         let mut actions = Vec::new();
+        let columns = crate::columns::Columns::from_context(ui.ctx());
         let stroke = if active {
             Stroke::new(1.0, theme::accent().gamma_multiply(0.65))
         } else {
@@ -1247,8 +1401,8 @@ impl Panel {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 self.path_bar(ui, id, &mut actions);
-                self.column_header(ui);
-                self.rows(ui, active, id, &mut actions);
+                self.column_header(ui, &columns);
+                self.rows(ui, active, id, &columns, &mut actions);
                 self.footer(ui, id, &mut actions);
             })
             .response;
@@ -1374,6 +1528,29 @@ impl Panel {
                                     self.error = Some(format!("Путь не найден: {t}"));
                                 }
                             }
+                        }
+                        return;
+                    }
+
+                    if ui.available_width() < 390.0 {
+                        // Не позволяем длинному имени папки расширять таблицу за край панели.
+                        let path = self.cur();
+                        let width = ui.available_width();
+                        let filter_w = (width * 0.36).clamp(80.0, 132.0);
+                        let show_filter = width > 155.0 || self.filter_open || !self.filter.is_empty();
+                        let name_w = width - if show_filter { filter_w + 6.0 } else { 0.0 };
+                        if name_w > 25.0 {
+                            let name = crumb_label(&path, self.remote.as_ref().map(|r| r.title.as_str()));
+                            if ui
+                                .add_sized([name_w, 26.], egui::Button::new(name).truncate().frame(false))
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                self.open_path_edit();
+                            }
+                        }
+                        if show_filter {
+                            self.header_filter(ui, id, filter_w.min(width.max(60.)));
                         }
                         return;
                     }
@@ -1530,9 +1707,9 @@ impl Panel {
             });
     }
 
-    fn column_header(&mut self, ui: &mut Ui) {
+    fn column_header(&mut self, ui: &mut Ui, settings: &crate::columns::Columns) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-        let cols = Columns::new(rect);
+        let cols = ColumnRects::new(rect, settings);
         let painter = ui.painter();
         painter.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
@@ -1571,12 +1748,25 @@ impl Panel {
         };
         let _ = painter;
         header(cols.name, "Имя", SortKey::Name, Align2::LEFT_CENTER);
-        header(cols.ext, "Тип", SortKey::Ext, Align2::LEFT_CENTER);
-        header(cols.size, "Размер", SortKey::Size, Align2::RIGHT_CENTER);
-        header(cols.date, "Изменён", SortKey::Modified, Align2::LEFT_CENTER);
+        if settings.show_type {
+            header(cols.ext, "Тип", SortKey::Ext, Align2::LEFT_CENTER);
+        }
+        if settings.show_size {
+            header(cols.size, "Размер", SortKey::Size, Align2::RIGHT_CENTER);
+        }
+        if settings.show_modified {
+            header(cols.date, "Изменён", SortKey::Modified, Align2::LEFT_CENTER);
+        }
     }
 
-    fn rows(&mut self, ui: &mut Ui, active: bool, id: &str, actions: &mut Vec<PanelAction>) {
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        active: bool,
+        id: &str,
+        columns: &crate::columns::Columns,
+        actions: &mut Vec<PanelAction>,
+    ) {
         let height = (ui.available_height() - self.footer_h).max(40.0);
         let total = self.view.len();
         let mut clicked: Option<(usize, Modifiers, bool, bool)> = None;
@@ -1602,7 +1792,9 @@ impl Panel {
         let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|p| list_rect.contains(*p));
         // Полоски размера показываем при сортировке по размеру: видно, кто занимает место.
         let max_size = if self.sort == SortKey::Size {
-            self.entries.iter().map(|e| e.size).max().unwrap_or(0)
+            *self
+                .max_size_cache
+                .get_or_insert_with(|| self.entries.iter().map(|e| e.size).max().unwrap_or(0))
         } else {
             0
         };
@@ -1670,7 +1862,7 @@ impl Panel {
                         },
                         max_size,
                     };
-                    paint_row(ui, rect, e, &look);
+                    paint_row(ui, rect, e, &look, columns);
                     if resp.clicked() || resp.secondary_clicked() {
                         clicked = Some((row, ui.input(|i| i.modifiers), false, resp.secondary_clicked()));
                     }
@@ -1706,7 +1898,7 @@ impl Panel {
         if let Some(row) = drag_row {
             // Как в Проводнике: тянем всё отмеченное, а неотмеченную строку — только её.
             if !self.marked.contains(&self.entries[self.view[row]].path) {
-                self.marked.clear();
+                self.clear_marks();
             }
             self.cursor = row;
             actions.push(PanelAction::Activate);
@@ -1728,10 +1920,7 @@ impl Panel {
                     (row, self.cursor)
                 };
                 for idx in a..=b {
-                    let e = &self.entries[self.view[idx]];
-                    if e.name != ".." {
-                        self.marked.insert(e.path.clone());
-                    }
+                    self.change_mark(self.view[idx], false);
                 }
                 self.cursor = row;
             } else {
@@ -1739,7 +1928,7 @@ impl Panel {
                 // по неотмеченному — работает только с ним.
                 let path = &self.entries[self.view[row]].path;
                 if !secondary || !self.marked.contains(path) {
-                    self.marked.clear();
+                    self.clear_marks();
                 }
                 self.cursor = row;
             }
@@ -1770,7 +1959,11 @@ impl Panel {
                 let (dirs, files, marked, size) = self.stats();
                 ui.horizontal(|ui| {
                     // «cmd» — PowerShell внизу этой панели, в её папке.
-                    let color = if self.term_open { theme::accent() } else { theme::text_dim() };
+                    let color = if self.term_open {
+                        theme::accent()
+                    } else {
+                        theme::text_dim()
+                    };
                     let label = theme::icon_job(egui_phosphor::regular::TERMINAL_WINDOW, "cmd", 12.0, color, color);
                     let b = ui
                         .add_enabled(
@@ -1784,6 +1977,15 @@ impl Panel {
                     ui.add_space(4.0);
                     let t = if marked > 0 {
                         format!("Выделено {marked} · {}", format_size(size))
+                    } else if !self.filter.trim().is_empty() {
+                        {
+                            let parent = usize::from(self.entries.first().is_some_and(|e| e.name == ".."));
+                            format!(
+                                "Показано {} из {}",
+                                self.view.len().saturating_sub(parent),
+                                dirs + files
+                            )
+                        }
                     } else {
                         format!("Папок: {dirs} · Файлов: {files}")
                     };
@@ -1812,6 +2014,13 @@ impl Panel {
                             RichText::new(format!("· фильтр «{}»", self.filter))
                                 .size(theme::fs(12.0))
                                 .color(theme::accent()),
+                        );
+                    }
+                    if let Some(count) = self.filtered_marks_notice {
+                        ui.label(
+                            RichText::new(format!("Снято отметок вне фильтра: {count}"))
+                                .size(theme::fs(12.0))
+                                .color(theme::mark()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1899,26 +2108,29 @@ fn crumb_label(p: &Path, server: Option<&str>) -> String {
     }
 }
 
-struct Columns {
+struct ColumnRects {
     name: Rect,
     ext: Rect,
     size: Rect,
     date: Rect,
 }
 
-impl Columns {
+impl ColumnRects {
     /// Узкая панель: сначала прячется «Тип», затем «Изменён», затем «Размер».
-    fn new(r: Rect) -> Self {
+    fn new(r: Rect, settings: &crate::columns::Columns) -> Self {
         let name_min = 170.0;
-        let avail = r.width() - name_min;
-        let mut date_w = 132.0;
-        let size_w = if avail >= 92.0 { 92.0 } else { 0.0 };
-        let mut ext_w = 62.0;
+        let avail = (r.width() - name_min).max(0.0);
+        let mut date_w = if settings.show_modified { 132.0 } else { 0.0 };
+        let mut size_w = if settings.show_size && avail >= 92.0 { 92.0 } else { 0.0 };
+        let mut ext_w = if settings.show_type { 62.0 } else { 0.0 };
         if size_w + date_w + ext_w > avail {
             ext_w = 0.0;
         }
         if size_w + date_w + ext_w > avail {
             date_w = 0.0;
+        }
+        if size_w + date_w + ext_w > avail {
+            size_w = 0.0;
         }
         let date = Rect::from_min_max(egui::pos2(r.right() - date_w, r.top()), r.max);
         let size = Rect::from_min_max(
@@ -1953,7 +2165,7 @@ struct RowLook {
     max_size: u64,
 }
 
-fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
+fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook, settings: &crate::columns::Columns) {
     let &RowLook {
         cursor,
         active,
@@ -1986,11 +2198,14 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
         painter.rect_stroke(inner, 6.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
     }
 
-    let cols = Columns::new(rect);
+    let cols = ColumnRects::new(rect, settings);
+    let ext_color = (!e.is_dir).then(|| settings.color_for_extension(&e.ext)).flatten();
     let text_color = if marked {
         theme::mark()
     } else if e.hidden {
         theme::text_dim()
+    } else if let Some(color) = ext_color {
+        color
     } else {
         theme::text()
     };
@@ -2055,6 +2270,8 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook) {
 
     let dim = if marked {
         theme::mark().gamma_multiply(0.8)
+    } else if let Some(color) = ext_color {
+        color.gamma_multiply(0.82)
     } else {
         theme::text_dim()
     };
@@ -2111,6 +2328,22 @@ mod tests {
 
     const W: f32 = 1000.0;
     const H: f32 = 600.0;
+
+    #[test]
+    fn column_visibility_keeps_name_and_hides_disabled_columns() {
+        let config = crate::columns::Columns {
+            show_type: false,
+            show_size: false,
+            show_modified: false,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 24.0));
+        let cols = ColumnRects::new(rect, &config);
+        assert!(cols.name.width() > 390.0);
+        assert_eq!(cols.ext.width(), 0.0);
+        assert_eq!(cols.size.width(), 0.0);
+        assert_eq!(cols.date.width(), 0.0);
+    }
 
     /// Две панели бок о бок, как в главном окне; возвращает действия панелей за кадр.
     fn frame(ctx: &egui::Context, panels: &mut [Panel; 2], events: Vec<Event>) -> Vec<Vec<PanelAction>> {
@@ -2389,6 +2622,109 @@ mod tests {
         assert_eq!(panels[1].cursor, 2);
         assert_eq!(panels[0].cursor, 0, "щелчок справа не должен двигать курсор слева");
     }
+
+    #[test]
+    fn deferred_reload_keeps_existing_marks_without_exposing_stale_targets() {
+        let (_t, ctx, mut panels) = setup();
+        let p = &mut panels[0];
+        p.select_name("f0.txt");
+        p.toggle_mark_cursor();
+        p.select_name("f1.txt");
+        p.toggle_mark_cursor();
+        let remaining = p.path.join("f0.txt");
+        std::fs::remove_file(p.path.join("f1.txt")).unwrap();
+        p.reload_deferred(&ctx);
+        assert!(p.targets().is_empty());
+        settle(&mut panels);
+        assert_eq!(panels[0].targets(), vec![remaining]);
+        assert_eq!(panels[0].stats().2, 1);
+    }
+
+    #[test]
+    fn large_sort_keeps_latest_direction_filter_cursor_and_marks() {
+        let (_t, _ctx, mut panels) = setup();
+        let p = &mut panels[0];
+        let sample = p.entries.iter().find(|e| e.name == "f0.txt").unwrap().clone();
+        let mut list = vec![p.entries[0].clone()];
+        for i in 0..10_000 {
+            let mut e = sample.clone();
+            e.size = i;
+            e.name = format!("row{i}");
+            e.path = PathBuf::from(&e.name);
+            list.push(e);
+        }
+        p.replace_entries(list);
+        p.rebuild_view();
+        p.resort(SortKey::Size);
+        assert!(p.sorting.is_some());
+        let snapshot = p.entries.clone();
+        p.forget_sizes();
+        assert!(Arc::ptr_eq(&snapshot, &p.entries));
+        p.resort(SortKey::Size);
+        p.set_filter("row12".into());
+        p.select_name("row123");
+        p.toggle_mark_cursor();
+        settle(&mut panels);
+        let p = &mut panels[0];
+        assert_eq!(names(p)[..2], ["..", "row1299"]);
+        assert_eq!(p.cursor_entry().unwrap().name, "row123");
+        assert_eq!(p.targets(), vec![PathBuf::from("row123")]);
+        p.set_filter(String::new());
+        assert_eq!(names(p)[1], "row9999");
+    }
+
+    #[test]
+    fn filtering_clears_hidden_marks_before_targets_are_built() {
+        let (_t, _ctx, mut panels) = setup();
+        let p = &mut panels[0];
+        let visible = p.entries.iter().find(|e| e.name == "f0.txt").unwrap().path.clone();
+        let hidden = p.entries.iter().find(|e| e.name == "f1.txt").unwrap().path.clone();
+        p.marked.insert(visible.clone());
+        p.marked.insert(hidden.clone());
+        p.invalidate_stats();
+
+        p.set_filter("f0".into());
+
+        assert_eq!(p.marked, HashSet::from([visible.clone()]));
+        assert_eq!(p.targets(), vec![visible]);
+        assert_eq!(p.filtered_marks_notice, Some(1));
+        assert_eq!(p.stats().2, 1);
+    }
+
+    #[test]
+    fn stats_stay_correct_when_selection_changes_without_count_change() {
+        let (_t, _ctx, mut panels) = setup();
+        let p = &mut panels[0];
+        let paths: Vec<_> = p
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .take(2)
+            .map(|e| e.path.clone())
+            .collect();
+        Arc::make_mut(&mut p.entries)
+            .iter_mut()
+            .find(|e| e.path == paths[0])
+            .unwrap()
+            .size = 1;
+        Arc::make_mut(&mut p.entries)
+            .iter_mut()
+            .find(|e| e.path == paths[1])
+            .unwrap()
+            .size = 2;
+        p.set_filter("f0.txt; f1.txt*".into());
+        p.select_name("f0.txt");
+        p.toggle_mark_cursor();
+        let first = p.stats();
+        p.invert_selection();
+        let second = p.stats();
+        assert_eq!(first.2, second.2);
+        assert_ne!(first.3, second.3);
+        p.select_all();
+        assert_eq!(p.stats().3, 3);
+        p.clear_marks();
+        assert_eq!(p.stats().3, 0);
+    }
     #[test]
     fn space_marks_folder_and_measures_it() {
         let (_t, ctx, mut panels) = setup();
@@ -2494,5 +2830,35 @@ mod tests {
         let per = s.elapsed() / 20;
         eprintln!("кадр с 100k файлов: {per:?}");
         assert!(per < std::time::Duration::from_millis(40), "кадр {per:?}");
+
+        let selection = Instant::now();
+        panels[0].select_all();
+        eprintln!("выделение 100k: {:?}", selection.elapsed());
+        let first = Instant::now();
+        assert_eq!(panels[0].stats().2, 100_000);
+        eprintln!("статистика отмеченных 100k: {:?}", first.elapsed());
+        let cached = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(panels[0].stats());
+        }
+        let per_cached = cached.elapsed() / 1000;
+        eprintln!("кэшированная статистика 100k: {per_cached:?}");
+        assert!(per_cached < std::time::Duration::from_micros(100));
+        let selected = Instant::now();
+        for _ in 0..20 {
+            frame(&ctx, &mut panels, vec![]);
+        }
+        let per_selected = selected.elapsed() / 20;
+        eprintln!("кадр с выделением 100k: {per_selected:?}");
+        assert!(per_selected < std::time::Duration::from_millis(40));
+
+        let sort = Instant::now();
+        panels[0].resort(SortKey::Name);
+        eprintln!("запуск сортировки 100k: {:?}", sort.elapsed());
+        assert!(panels[0].sorting.is_some());
+        settle(&mut panels);
+        eprintln!("смена порядка 100k с ожиданием: {:?}", sort.elapsed());
+        assert_eq!(panels[0].stats().2, 100_000);
+        assert_eq!(panels[0].entries[panels[0].view[1]].name, "файл 099999.txt");
     }
 }

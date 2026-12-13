@@ -2,11 +2,13 @@
 //! в фоновых потоках с прогрессом и отменой. Не зависит от GUI.
 
 pub mod archive;
+pub mod backup;
 pub mod cleanup;
 pub mod dircmp;
 pub mod dirsize;
 pub mod diskmap;
 pub mod drives;
+pub mod duplicates;
 pub mod guard;
 pub mod jobs;
 pub mod journal;
@@ -16,12 +18,12 @@ pub mod remove;
 pub mod rename;
 pub mod robocopy;
 pub mod search;
+pub mod sunburst;
 pub mod sys;
 pub mod textfile;
 pub mod throttle;
 pub mod tools;
 pub mod treemap;
-pub mod sunburst;
 pub mod undo;
 pub mod util;
 

@@ -3,9 +3,11 @@
 //! Копирование идёт обычной очередью (с заменой), лишнее при зеркале — в корзину.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
+use serde::{Deserialize, Serialize};
 use strela_core::dircmp::{self, CmpOptions, Comparison, Item, Mode, Plan, State, SyncAction};
 use strela_core::{format_size, format_time};
 
@@ -15,6 +17,24 @@ pub enum Outcome {
     Stay,
     Close,
     Run(Plan),
+}
+
+/// Stored reusable folder pair and comparison settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPreset {
+    pub name: String,
+    pub left: PathBuf,
+    pub right: PathBuf,
+    pub mode: Mode,
+    pub options: CmpOptions,
+}
+
+/// Profiles saved by the sync dialog. Applications can serialize this value as part of
+/// their own persisted settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncPresets {
+    pub profiles: Vec<SyncPreset>,
 }
 
 /// Какие строки показывать.
@@ -45,6 +65,10 @@ pub struct SyncDialog {
     cmp: Option<Comparison>,
     items: Vec<Item>,
     actions: Vec<SyncAction>,
+    counts: Option<[usize; 4]>,
+    visible_indices: Option<Arc<Vec<usize>>>,
+    cached_plan: Option<Plan>,
+    cached_summary: Option<String>,
     error: Option<String>,
     show: Show,
     /// Сравнение уже было (чтобы отличить «нет различий» от «ещё не сравнивали»).
@@ -53,6 +77,8 @@ pub struct SyncDialog {
     scanned: CmpOptions,
     /// Первый щелчок по «Синхронизировать» с удалением только предупреждает.
     armed_delete: bool,
+    preset_name: String,
+    selected_preset: Option<usize>,
     notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -66,6 +92,10 @@ impl SyncDialog {
             cmp: None,
             items: Vec::new(),
             actions: Vec::new(),
+            counts: None,
+            visible_indices: None,
+            cached_plan: None,
+            cached_summary: None,
             error: None,
             show: Show {
                 same: false,
@@ -76,6 +106,8 @@ impl SyncDialog {
             compared: false,
             scanned: CmpOptions::default(),
             armed_delete: false,
+            preset_name: String::new(),
+            selected_preset: None,
             notify: None,
         }
     }
@@ -88,6 +120,14 @@ impl SyncDialog {
     }
 
     fn rescan(&mut self) {
+        if let Some(cmp) = &self.cmp {
+            cmp.cancel();
+        }
+        self.cmp = None;
+        self.items.clear();
+        self.actions.clear();
+        self.compared = false;
+        self.invalidate_items();
         let n = self.notify.clone();
         self.error = None;
         self.armed_delete = false;
@@ -114,9 +154,63 @@ impl SyncDialog {
         self.actions = self
             .items
             .iter()
-            .map(|i| dircmp::default_action(i.state, self.mode))
+            .map(|i| {
+                // Маска выбирает файлы, но действие над папкой затрагивает её целиком.
+                if i.is_dir() && !self.opts.mask.trim().is_empty() {
+                    SyncAction::Skip
+                } else {
+                    dircmp::default_action(i.state, self.mode)
+                }
+            })
             .collect();
         self.armed_delete = false;
+        self.invalidate_plan();
+    }
+
+    fn invalidate_plan(&mut self) {
+        self.cached_plan = None;
+        self.cached_summary = None;
+    }
+
+    fn invalidate_items(&mut self) {
+        self.counts = None;
+        self.visible_indices = None;
+        self.invalidate_plan();
+    }
+
+    fn refresh_counts(&mut self) {
+        if self.counts.is_none() {
+            self.counts = Some(self.items.iter().fold([0; 4], |mut counts, item| {
+                match item.state {
+                    State::Same => counts[0] += 1,
+                    State::LeftNewer | State::RightNewer | State::Differ | State::KindMismatch => counts[1] += 1,
+                    State::OnlyLeft => counts[2] += 1,
+                    State::OnlyRight => counts[3] += 1,
+                }
+                counts
+            }));
+        }
+    }
+
+    fn refresh_visible_indices(&mut self) {
+        if self.visible_indices.is_none() {
+            self.visible_indices = Some(Arc::new(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| self.show.wants(item.state).then_some(i))
+                    .collect(),
+            ));
+        }
+    }
+
+    fn refresh_plan_cache(&mut self) {
+        if self.cached_plan.is_none() {
+            let plan = self.plan();
+            let summary = summarize_plan(&plan);
+            self.cached_plan = Some(plan);
+            self.cached_summary = Some(summary);
+        }
     }
 
     /// Готовый результат (для скриншота и тестов окна).
@@ -124,10 +218,103 @@ impl SyncDialog {
         self.items = items;
         self.compared = true;
         self.reset_actions();
+        self.invalidate_items();
     }
 
     pub fn plan(&self) -> Plan {
         dircmp::plan(&self.left, &self.right, &self.items, &self.actions)
+    }
+
+    /// Display preset controls above the regular dialog. Selecting a profile discards the
+    /// previous comparison, applies all of its settings, and starts a fresh scan.
+    pub fn ui_with_presets(&mut self, ui: &mut Ui, presets: &mut SyncPresets) -> Outcome {
+        let mut selected = self.selected_preset.filter(|&i| i < presets.profiles.len());
+        let selected_name = selected
+            .and_then(|i| presets.profiles.get(i))
+            .map_or_else(|| "Выберите профиль…".to_string(), |p| p.name.clone());
+        let mut requested_selection = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(dim("Профиль"));
+            egui::ComboBox::from_id_salt("sync-preset-select")
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    for (i, preset) in presets.profiles.iter().enumerate() {
+                        if ui.selectable_label(selected == Some(i), &preset.name).clicked() {
+                            requested_selection = Some(i);
+                            ui.close();
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("Имя нового профиля")
+                    .desired_width(150.0),
+            );
+            let name = self.preset_name.trim();
+            let overwrites = !name.is_empty() && presets.profiles.iter().any(|p| p.name == name);
+            if overwrites {
+                ui.label(RichText::new("Совпадающее имя будет перезаписано").color(theme::danger()));
+            }
+            let can_save = !name.is_empty();
+            if ui
+                .add_enabled(
+                    can_save,
+                    egui::Button::new(if overwrites {
+                        "Перезаписать профиль"
+                    } else {
+                        "Сохранить профиль"
+                    }),
+                )
+                .clicked()
+            {
+                let name = self.preset_name.trim().to_string();
+                let preset = SyncPreset {
+                    name: name.clone(),
+                    left: self.left.clone(),
+                    right: self.right.clone(),
+                    mode: self.mode,
+                    options: self.opts.clone(),
+                };
+                if let Some(i) = presets.profiles.iter().position(|p| p.name == name) {
+                    presets.profiles[i] = preset;
+                    selected = Some(i);
+                } else {
+                    presets.profiles.push(preset);
+                    selected = Some(presets.profiles.len() - 1);
+                }
+                self.selected_preset = selected;
+            }
+            if let Some(i) = selected {
+                if ui.button("Удалить профиль").clicked() {
+                    presets.profiles.remove(i);
+                    self.selected_preset = None;
+                    self.preset_name.clear();
+                }
+            }
+        });
+
+        if let Some(i) = requested_selection {
+            if let Some(preset) = presets.profiles.get(i).cloned() {
+                self.selected_preset = Some(i);
+                self.apply_preset(preset);
+            }
+        }
+        self.ui(ui)
+    }
+
+    fn apply_preset(&mut self, preset: SyncPreset) {
+        self.cancel();
+        self.cmp = None;
+        self.left = preset.left;
+        self.right = preset.right;
+        self.mode = preset.mode;
+        self.opts = preset.options;
+        self.preset_name = preset.name;
+        self.items.clear();
+        self.reset_actions();
+        self.compared = false;
+        self.invalidate_items();
+        self.rescan();
     }
 
     fn poll(&mut self, ui: &Ui) {
@@ -146,6 +333,7 @@ impl SyncDialog {
 
     pub fn ui(&mut self, ui: &mut Ui) -> Outcome {
         self.poll(ui);
+        self.refresh_counts();
         let mut outcome = Outcome::Stay;
         crate::app::heading_pub(ui, ic::FOLDERS, "Синхронизация папок", theme::accent());
 
@@ -206,6 +394,13 @@ impl SyncDialog {
             }
         });
 
+        if !self.opts.mask.trim().is_empty() {
+            ui.colored_label(
+                theme::mark(),
+                "С маской папки пропускаются. Выбранное вручную действие затронет всю папку, включая файлы вне маски.",
+            );
+        }
+
         // Направление.
         ui.horizontal_wrapped(|ui| {
             ui.label(dim("Направление"));
@@ -228,16 +423,8 @@ impl SyncDialog {
         );
 
         // Фильтры со счётчиками.
-        let count = |f: &dyn Fn(State) -> bool| self.items.iter().filter(|i| f(i.state)).count();
-        let n_same = count(&|s| s == State::Same);
-        let n_diff = count(&|s| {
-            matches!(
-                s,
-                State::LeftNewer | State::RightNewer | State::Differ | State::KindMismatch
-            )
-        });
-        let n_left = count(&|s| s == State::OnlyLeft);
-        let n_right = count(&|s| s == State::OnlyRight);
+        let [n_same, n_diff, n_left, n_right] = self.counts.unwrap_or_default();
+        let old_show = self.show;
         ui.horizontal_wrapped(|ui| {
             ui.label(dim("Показать"));
             let job =
@@ -272,41 +459,26 @@ impl SyncDialog {
                 ui.toggle_value(on, job(icon, text, color));
             }
         });
+        if self.show != old_show {
+            self.visible_indices = None;
+        }
 
         self.list_ui(ui);
 
         // Итог.
-        let plan = self.plan();
-        let mut parts = Vec::new();
-        if !plan.to_right.is_empty() {
-            parts.push(format!(
-                "вправо {} ({})",
-                plan.to_right.len(),
-                format_size(plan.bytes_right)
-            ));
-        }
-        if !plan.to_left.is_empty() {
-            parts.push(format!(
-                "влево {} ({})",
-                plan.to_left.len(),
-                format_size(plan.bytes_left)
-            ));
-        }
-        if !plan.delete.is_empty() {
-            parts.push(format!("в корзину {}", plan.delete.len()));
-        }
-        let summary = if parts.is_empty() {
-            "Делать нечего".to_string()
-        } else {
-            format!("Будет: {}", parts.join(" · "))
-        };
+        self.refresh_plan_cache();
+        let summary = self.cached_summary.as_deref().unwrap_or("Делать нечего");
+        let (plan_empty, delete_count) = self
+            .cached_plan
+            .as_ref()
+            .map_or((true, 0), |p| (p.is_empty(), p.delete.len()));
         if let Some(e) = &self.error {
             ui.label(theme::icon_job(ic::WARNING, e, 12.5, theme::danger(), theme::danger()));
         }
-        if self.armed_delete && !plan.delete.is_empty() {
+        if self.armed_delete && delete_count != 0 {
             let text = format!(
                 "В корзину уйдёт {} объектов. Нажмите «Синхронизировать» ещё раз, чтобы подтвердить.",
-                plan.delete.len()
+                delete_count
             );
             ui.label(theme::icon_job(
                 ic::WARNING,
@@ -318,10 +490,12 @@ impl SyncDialog {
         }
 
         ui.add_space(2.0);
+        let mut run_plan = false;
+        let ready = !plan_empty && self.cmp.is_none() && self.compared && self.opts == self.scanned;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&summary).color(theme::text()));
+            ui.label(RichText::new(summary).color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let danger = !plan.delete.is_empty();
+                let danger = delete_count != 0;
                 let fill = if danger {
                     Color32::from_rgb(0xC9, 0x3C, 0x3C)
                 } else {
@@ -334,11 +508,28 @@ impl SyncDialog {
                 )
                 .fill(fill)
                 .min_size(egui::vec2(150.0, 32.0));
-                if ui.add_enabled(!plan.is_empty() && self.cmp.is_none(), run).clicked() {
+                if ui.add_enabled(ready, run).clicked() {
                     if danger && !self.armed_delete {
                         self.armed_delete = true;
                     } else {
-                        outcome = Outcome::Run(plan);
+                        run_plan = true;
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(theme::icon_job(
+                            ic::COPY,
+                            "Копировать план",
+                            13.0,
+                            theme::text(),
+                            theme::text(),
+                        )),
+                    )
+                    .clicked()
+                {
+                    if let Some(plan) = &self.cached_plan {
+                        ui.ctx().copy_text(export_plan(plan));
                     }
                 }
                 if ui
@@ -354,14 +545,19 @@ impl SyncDialog {
                 );
             });
         });
+        if run_plan {
+            if let Some(plan) = self.cached_plan.take() {
+                outcome = Outcome::Run(plan);
+            }
+            self.cached_summary = None;
+        }
         outcome
     }
 
     fn list_ui(&mut self, ui: &mut Ui) {
-        let shown: Vec<usize> = (0..self.items.len())
-            .filter(|&i| self.show.wants(self.items[i].state))
-            .collect();
-        let list_h = (ui.ctx().content_rect().height() - 380.0).clamp(160.0, 520.0);
+        self.refresh_visible_indices();
+        let shown = Arc::clone(self.visible_indices.as_ref().expect("visible indices refreshed"));
+        let list_h = (ui.ctx().content_rect().height() - 475.0).clamp(72.0, 520.0);
         let row_h = theme::row_h();
         egui::Frame::new()
             .fill(theme::bg())
@@ -391,7 +587,7 @@ impl SyncDialog {
                     ui.add_space(8.0);
                     let text = if !self.compared {
                         ""
-                    } else if self.items.iter().all(|i| i.state == State::Same) {
+                    } else if self.counts.is_some_and(|counts| counts[0] == self.items.len()) {
                         "Папки одинаковы."
                     } else {
                         "Под выбранные фильтры ничего не подходит."
@@ -514,6 +710,7 @@ impl SyncDialog {
         if let Some(a) = new_act {
             self.actions[i] = a;
             self.armed_delete = false;
+            self.invalidate_plan();
         }
 
         // Правая сторона.
@@ -648,9 +845,78 @@ fn dim(text: &str) -> RichText {
     RichText::new(text).size(theme::fs(12.5)).color(theme::text_dim())
 }
 
+fn summarize_plan(plan: &Plan) -> String {
+    let mut parts = Vec::new();
+    if !plan.to_right.is_empty() {
+        parts.push(format!(
+            "вправо {} ({})",
+            plan.to_right.len(),
+            format_size(plan.bytes_right)
+        ));
+    }
+    if !plan.to_left.is_empty() {
+        parts.push(format!(
+            "влево {} ({})",
+            plan.to_left.len(),
+            format_size(plan.bytes_left)
+        ));
+    }
+    if !plan.delete.is_empty() {
+        parts.push(format!("в корзину {}", plan.delete.len()));
+    }
+    if parts.is_empty() {
+        "Делать нечего".to_string()
+    } else {
+        format!("Будет: {}", parts.join(" · "))
+    }
+}
+
+/// Text form of the exact plan shown in the dialog, suitable for reviewing elsewhere.
+fn export_plan(plan: &Plan) -> String {
+    let mut lines = vec!["Действие\tИсточник\tНазначение".to_string()];
+    for (source, destination) in &plan.to_right {
+        lines.push(format!(
+            "Копировать вправо\t{}\t{}",
+            source.display(),
+            destination.display()
+        ));
+    }
+    for (source, destination) in &plan.to_left {
+        lines.push(format!(
+            "Копировать влево\t{}\t{}",
+            source.display(),
+            destination.display()
+        ));
+    }
+    for path in &plan.delete {
+        lines.push(format!("В корзину\t{}", path.display()));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_never_schedules_an_entire_folder_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("left"), d.path().join("right"));
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(r.join("mixed")).unwrap();
+        for file in ["keep.txt", "a.jpg"] {
+            std::fs::write(r.join("mixed").join(file), "content").unwrap();
+        }
+        let opts = CmpOptions {
+            mask: "*.jpg".into(),
+            ..Default::default()
+        };
+        let items = dircmp::compare(&l, &r, &opts, &|| false, &Default::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        let mut dlg = SyncDialog::new(l, r, opts, Mode::MirrorToRight);
+        dlg.set_items(items);
+        assert!(dlg.plan().is_empty());
+    }
 
     #[test]
     fn filters_and_plan_follow_choices() {
@@ -674,5 +940,116 @@ mod tests {
         assert_eq!(p.to_left, vec![(r.join("b.txt"), l.join("b.txt"))]);
         assert!(!dlg.show.wants(State::Same));
         assert!(dlg.show.wants(State::OnlyRight));
+    }
+
+    #[test]
+    fn export_contains_actions_and_full_paths() {
+        let plan = Plan {
+            to_right: vec![(PathBuf::from("/left/a.txt"), PathBuf::from("/right/a.txt"))],
+            to_left: vec![(PathBuf::from("/right/b.txt"), PathBuf::from("/left/b.txt"))],
+            delete: vec![PathBuf::from("/right/old.txt")],
+            ..Default::default()
+        };
+        let text = export_plan(&plan);
+        assert!(text.contains("Копировать вправо\t/left/a.txt\t/right/a.txt"));
+        assert!(text.contains("Копировать влево\t/right/b.txt\t/left/b.txt"));
+        assert!(text.contains("В корзину\t/right/old.txt"));
+    }
+
+    #[test]
+    fn derived_data_is_cached_and_invalidated_by_items_and_filter_changes() {
+        let mut dlg = SyncDialog::new("/l".into(), "/r".into(), CmpOptions::default(), Mode::TwoWay);
+        let item = Item {
+            rel: "a".into(),
+            left: None,
+            right: None,
+            state: State::Same,
+        };
+        dlg.set_items(vec![item.clone()]);
+        dlg.refresh_counts();
+        dlg.refresh_visible_indices();
+        dlg.refresh_plan_cache();
+        assert_eq!(dlg.counts, Some([1, 0, 0, 0]));
+        assert_eq!(dlg.visible_indices.as_deref().map(Vec::as_slice), Some(&[][..]));
+        assert!(dlg.cached_summary.is_some());
+        dlg.show.same = true;
+        dlg.visible_indices = None;
+        dlg.refresh_visible_indices();
+        assert_eq!(dlg.visible_indices.as_deref().map(Vec::as_slice), Some(&[0][..]));
+        dlg.set_items(vec![item]);
+        assert!(dlg.counts.is_none());
+        assert!(dlg.visible_indices.is_none());
+        assert!(dlg.cached_plan.is_none());
+        assert!(dlg.cached_summary.is_none());
+    }
+
+    #[test]
+    fn presets_round_trip_and_selection_applies_paths_mode_and_options() {
+        let d = tempfile::tempdir().unwrap();
+        let left = d.path().join("new-left");
+        let right = d.path().join("new-right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("file.txt"), "new").unwrap();
+        let preset = SyncPreset {
+            name: "Backup".into(),
+            left: left.clone(),
+            right: right.clone(),
+            mode: Mode::MirrorToRight,
+            options: CmpOptions {
+                subdirs: false,
+                by_content: true,
+                ignore_time: true,
+                mask: "*.txt".into(),
+            },
+        };
+        let presets = SyncPresets {
+            profiles: vec![preset.clone()],
+        };
+        let encoded = serde_json::to_string(&presets).unwrap();
+        let decoded: SyncPresets = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, presets);
+
+        let mut dlg = SyncDialog::new(
+            "/old-left".into(),
+            "/old-right".into(),
+            CmpOptions::default(),
+            Mode::TwoWay,
+        );
+        dlg.set_items(vec![Item {
+            rel: "stale".into(),
+            left: None,
+            right: None,
+            state: State::OnlyLeft,
+        }]);
+        dlg.apply_preset(preset);
+        assert_eq!(dlg.left, left);
+        assert_eq!(dlg.right, right);
+        assert_eq!(dlg.mode, Mode::MirrorToRight);
+        assert_eq!(
+            dlg.opts,
+            CmpOptions {
+                subdirs: false,
+                by_content: true,
+                ignore_time: true,
+                mask: "*.txt".into(),
+            }
+        );
+        assert!(dlg.items.is_empty());
+        assert!(dlg.cached_plan.is_none());
+        dlg.set_items(vec![Item {
+            rel: "fresh.txt".into(),
+            left: Some(dircmp::Meta {
+                is_dir: false,
+                size: 3,
+                files: 1,
+                modified: None,
+            }),
+            right: None,
+            state: State::OnlyLeft,
+        }]);
+        let plan = dlg.plan();
+        assert_eq!(plan.to_right, vec![(left.join("fresh.txt"), right.join("fresh.txt"))]);
+        dlg.cancel();
     }
 }
