@@ -18,6 +18,7 @@ mod robo_ui;
 #[cfg(windows)]
 mod shell_menu;
 mod sync_ui;
+mod terminal;
 mod theme;
 mod tools_ui;
 
@@ -67,6 +68,7 @@ fn parse_args() -> app::Options {
         tools: None,
         sync: false,
         disk: false,
+        terminal: false,
         disk_rings: false,
         demo_queue: false,
         mass_rename: false,
@@ -95,6 +97,7 @@ fn parse_args() -> app::Options {
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
             "--disk-usage" => opts.disk = true,
+            "--terminal" => opts.terminal = true,
             "--disk-rings" => {
                 opts.disk = true;
                 opts.disk_rings = true;

@@ -32,6 +32,7 @@ pub enum Cmd {
     CopyPath,
     Explorer,
     Terminal,
+    ExternalTerminal,
     Palette,
     Shortcuts,
     Favorite,
@@ -296,10 +297,17 @@ pub const COMMANDS: &[CmdInfo] = &[
     ),
     cmd!(
         Terminal,
-        "Терминал здесь",
+        "Терминал PowerShell внизу панели",
         TERMINAL_WINDOW,
         "Ctrl+`",
-        "terminal cmd powershell консоль shell"
+        "terminal cmd powershell pwsh консоль shell терминал встроенный"
+    ),
+    cmd!(
+        ExternalTerminal,
+        "Терминал в отдельном окне",
+        TERMINAL,
+        "Ctrl+Shift+`",
+        "terminal cmd powershell wt windows terminal консоль окно"
     ),
     cmd!(
         Favorite,
@@ -438,6 +446,7 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND, Key::I, Cmd::InvertSelection),
     (Modifiers::COMMAND, Key::D, Cmd::ClearSelection),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Cmd::CopyPath),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Backtick, Cmd::ExternalTerminal),
     (Modifiers::COMMAND, Key::Backtick, Cmd::Terminal),
     (Modifiers::COMMAND, Key::Home, Cmd::Home),
     (Modifiers::COMMAND, Key::B, Cmd::Favorite),
