@@ -108,6 +108,8 @@ pub struct Panel {
     path_copied_at: Option<f64>,
     /// Текущая папка в избранном (выставляет приложение перед отрисовкой).
     pub is_favorite: bool,
+    /// Внизу панели открыт встроенный терминал (подсветить кнопку «cmd»).
+    pub term_open: bool,
     /// Посчитанные размеры папок: (размер, подсчёт закончен).
     sizes: HashMap<PathBuf, (DirSize, bool)>,
     size_queue: Option<SizeQueue>,
@@ -186,6 +188,7 @@ impl Panel {
             focus_path: false,
             path_copied_at: None,
             is_favorite: false,
+            term_open: false,
             sizes: HashMap::new(),
             size_queue: None,
             dnd_active: false,
@@ -1752,7 +1755,7 @@ impl Panel {
         }
     }
 
-    fn footer(&mut self, ui: &mut Ui, _id: &str, _actions: &mut Vec<PanelAction>) {
+    fn footer(&mut self, ui: &mut Ui, _id: &str, actions: &mut Vec<PanelAction>) {
         let rect = ui.available_rect_before_wrap();
         ui.painter()
             .line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, theme::border()));
@@ -1766,6 +1769,19 @@ impl Panel {
             .show(ui, |ui| {
                 let (dirs, files, marked, size) = self.stats();
                 ui.horizontal(|ui| {
+                    // «cmd» — PowerShell внизу этой панели, в её папке.
+                    let color = if self.term_open { theme::accent() } else { theme::text_dim() };
+                    let label = theme::icon_job(egui_phosphor::regular::TERMINAL_WINDOW, "cmd", 12.0, color, color);
+                    let b = ui
+                        .add_enabled(
+                            !self.is_virtual(),
+                            egui::Button::new(label).frame(self.term_open).small(),
+                        )
+                        .on_hover_text("Терминал PowerShell внизу панели, в этой папке (Ctrl+`)");
+                    if b.clicked() {
+                        actions.push(PanelAction::Cmd(Cmd::Terminal));
+                    }
+                    ui.add_space(4.0);
                     let t = if marked > 0 {
                         format!("Выделено {marked} · {}", format_size(size))
                     } else {

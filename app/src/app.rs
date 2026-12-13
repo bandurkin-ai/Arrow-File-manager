@@ -157,6 +157,8 @@ pub struct Options {
     pub disk: bool,
     /// …и показать кольца вместо прямоугольников.
     pub disk_rings: bool,
+    /// `--terminal`: открыть встроенный терминал в левой панели.
+    pub terminal: bool,
     /// Для скриншотов: очередь заданий, массовое переименование, настройки, конфликт, удаление.
     pub demo_queue: bool,
     pub mass_rename: bool,
@@ -357,6 +359,13 @@ pub struct StrelaApp {
     sync_on_start: bool,
     /// `--disk-usage`: открыть анализ места.
     disk_on_start: bool,
+    terminal_on_start: bool,
+    /// Встроенные терминалы внизу левой и правой панели.
+    terminals: [Option<Box<crate::terminal::Terminal>>; 2],
+    /// Чей терминал сейчас получает клавиатуру.
+    term_focus: Option<usize>,
+    /// Доля высоты панели под терминалом (граница тянется мышью).
+    term_frac: [f32; 2],
     /// «Анализ места»: пока открыт, занимает место панелей.
     disk: Option<Box<DiskView>>,
     /// `--disk-rings`: в анализе места сразу кольца.
@@ -522,6 +531,7 @@ impl StrelaApp {
             tools: None,
             sync: false,
             disk: false,
+            terminal: false,
             disk_rings: false,
             demo_queue: opts.demo_queue,
             mass_rename: opts.mass_rename,
@@ -555,6 +565,10 @@ impl StrelaApp {
             tools_on_start: opts.tools,
             sync_on_start: opts.sync,
             disk_on_start: opts.disk,
+            terminal_on_start: opts.terminal,
+            terminals: [None, None],
+            term_focus: None,
+            term_frac: [0.25; 2],
             disk: None,
             disk_rings: opts.disk_rings,
             sync_opts: Default::default(),
@@ -666,6 +680,7 @@ impl StrelaApp {
                 | Cmd::Undo
                 | Cmd::Explorer
                 | Cmd::Terminal
+                | Cmd::ExternalTerminal
                 | Cmd::Favorite
                 | Cmd::MarkMeasure
                 | Cmd::MeasureAll
@@ -673,6 +688,30 @@ impl StrelaApp {
                 | Cmd::NewFile
                 | Cmd::CopyPath
         )
+    }
+
+    /// Кнопка «cmd» / Ctrl+`: открыть или закрыть терминал внизу панели `k`.
+    fn toggle_terminal(&mut self, ctx: &egui::Context, k: usize) {
+        if self.terminals[k].is_some() {
+            if self.term_focus == Some(k) {
+                self.terminals[k] = None;
+                self.term_focus = None;
+            } else {
+                // Открыт, но клавиатура у панели — сначала перевести фокус в терминал.
+                self.term_focus = Some(k);
+            }
+            return;
+        }
+        let dir = self.panels[k].path.clone();
+        let repaint = ctx.clone();
+        match crate::terminal::Terminal::spawn(&dir, move || repaint.request_repaint()) {
+            Ok(t) => {
+                self.terminals[k] = Some(Box::new(t));
+                self.term_focus = Some(k);
+                self.active = k;
+            }
+            Err(e) => self.toast(ctx, format!("Терминал: {e}"), true),
+        }
     }
 
     /// F5/F6, когда одна из панелей — сервер.
@@ -1003,7 +1042,8 @@ impl StrelaApp {
                     self.toast(ctx, format!("Проводник: {e}"), true);
                 }
             }
-            Cmd::Terminal => {
+            Cmd::Terminal => self.toggle_terminal(ctx, a),
+            Cmd::ExternalTerminal => {
                 if let Err(e) = open_terminal(&self.panels[a].path) {
                     self.toast(ctx, format!("Терминал: {e}"), true);
                 }
@@ -2320,6 +2360,7 @@ impl StrelaApp {
             let mut actions = Vec::new();
             let mut visible = Vec::new();
             let mut edit_requested = false;
+            let mut term_close = None;
             for (k, &w) in widths.iter().enumerate() {
                 let x = if k == 0 { rect.left() } else { rect.left() + w0 + gap };
                 let mut r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
@@ -2346,8 +2387,59 @@ impl StrelaApp {
                     self.tab_strip(ui, k, strip);
                     r.min.y += TAB_H + 4.0;
                 }
-                let active = self.active == k && self.palette.is_none() && self.dialog.is_none();
+                if self.terminals[k].is_some() {
+                    // Терминал занимает нижнюю четверть панели.
+                    let th = (r.height() * self.term_frac[k]).clamp(80.0, (r.height() - 120.0).max(80.0));
+                    let tr = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - th), r.max);
+                    // Граница между панелью и терминалом: тянуть мышью, двойной щелчок — четверть.
+                    let handle = egui::Rect::from_min_max(egui::pos2(r.left(), tr.top() - 7.0), egui::pos2(r.right(), tr.top() + 1.0));
+                    let hr = ui.interact(handle, egui::Id::unique(("term-splitter", k)), egui::Sense::click_and_drag());
+                    if hr.dragged() {
+                        if let Some(p) = hr.interact_pointer_pos() {
+                            self.term_frac[k] = ((r.bottom() - p.y) / r.height()).clamp(0.1, 0.85);
+                        }
+                    }
+                    if hr.double_clicked() {
+                        self.term_frac[k] = 0.25;
+                    }
+                    let hot = hr.hovered() || hr.dragged();
+                    if hot {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        let c = handle.center();
+                        ui.painter().line_segment(
+                            [c - egui::vec2(24.0, 0.0), c + egui::vec2(24.0, 0.0)],
+                            Stroke::new(3.0, theme::accent()),
+                        );
+                    }
+                    r.max.y = tr.top() - 6.0;
+                    let focused = self.term_focus == Some(k) && self.palette.is_none() && self.dialog.is_none();
+                    if let Some(t) = self.terminals[k].as_mut() {
+                        let res = t.ui(ui, tr, k, focused);
+                        if res.focus {
+                            self.term_focus = Some(k);
+                            self.active = k;
+                            if let Some(id) = ui.memory(|m| m.focused()) {
+                                ui.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        } else if res.blur && self.term_focus == Some(k) {
+                            self.term_focus = None;
+                        }
+                        if res.paste {
+                            if let Some(text) = clipboard_text() {
+                                t.paste(&text);
+                            }
+                        }
+                        if res.close {
+                            term_close = Some(k);
+                        }
+                    }
+                }
+                let active = self.active == k
+                    && self.palette.is_none()
+                    && self.dialog.is_none()
+                    && self.term_focus != Some(k);
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
+                self.panels[k].term_open = self.terminals[k].is_some();
                 self.panels[k].dnd_active = dragging;
                 let acts = self.panels[k].show_in_rect(ui, r, active);
                 visible.push(k);
@@ -2364,7 +2456,10 @@ impl StrelaApp {
             for (k, acts) in actions {
                 for a in acts {
                     match a {
-                        PanelAction::Activate => self.active = k,
+                        PanelAction::Activate => {
+                            self.active = k;
+                            self.term_focus = None;
+                        }
                         PanelAction::History(pos) => {
                             self.active = k;
                             self.panels[k].go_history(ui.ctx(), pos);
@@ -2395,6 +2490,10 @@ impl StrelaApp {
                         }
                     }
                 }
+            }
+            if let Some(k) = term_close {
+                self.terminals[k] = None;
+                self.term_focus = None;
             }
             self.drag_ui(ui.ctx(), &visible);
             if edit_requested {
@@ -3876,6 +3975,20 @@ impl eframe::App for StrelaApp {
                 }
             }
         }
+        if self.terminal_on_start && !self.panels[0].is_loading() {
+            self.terminal_on_start = false;
+            self.active = 0;
+            self.run(ctx, Cmd::Terminal);
+        }
+        for k in 0..2 {
+            if self.terminals[k].as_mut().is_some_and(|t| t.has_exited()) {
+                // Набрали `exit` — терминал закрывается сам.
+                self.terminals[k] = None;
+            }
+        }
+        if self.term_focus.is_some_and(|k| self.terminals[k].is_none()) || ctx.text_edit_focused() {
+            self.term_focus = None;
+        }
         if self.disk_on_start && !self.panels[0].is_loading() {
             self.disk_on_start = false;
             self.active = 0;
@@ -4026,6 +4139,13 @@ impl eframe::App for StrelaApp {
             }
         }
 
+        // Терминал в фокусе забирает клавиатуру себе (кроме Ctrl+`).
+        let term_keys = self.palette.is_none() && self.dialog.is_none() && self.editor.is_none() && self.disk.is_none();
+        if let (true, Some(k)) = (term_keys, self.term_focus) {
+            if let Some(t) = self.terminals[k].as_mut() {
+                t.handle_input(ctx);
+            }
+        }
         // В диалоге работают только Esc (через Modal) и Enter; при перетаскивании Esc его отменяет.
         if self.palette.is_none()
             && self.dialog.is_none()
@@ -4305,6 +4425,21 @@ fn open_in_explorer(dir: &Path, select: Option<&Path>) -> std::io::Result<()> {
         let _ = select;
         open::that_detached(dir)
     }
+}
+
+/// Текст из буфера обмена (для вставки правым щелчком в терминал).
+fn clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .ok()?;
+        let t = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+        (!t.is_empty()).then_some(t)
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn open_terminal(dir: &Path) -> std::io::Result<()> {
