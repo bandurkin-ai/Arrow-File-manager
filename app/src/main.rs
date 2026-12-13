@@ -61,6 +61,7 @@ fn parse_args() -> app::Options {
         light: false,
         quick_view: false,
         select: None,
+        filter: None,
         measure: false,
         robocopy: false,
         tools: None,
@@ -112,6 +113,7 @@ fn parse_args() -> app::Options {
             "--font" => opts.font = args.next().and_then(|v| v.parse().ok()),
             "--density" => opts.density = args.next(),
             "--select" => opts.select = args.next(),
+            "--filter" => opts.filter = args.next(),
             _ => positional.push(PathBuf::from(a)),
         }
     }
