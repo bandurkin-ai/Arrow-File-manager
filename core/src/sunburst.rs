@@ -67,8 +67,7 @@ pub fn layout(tree: &Tree, root: u32, rings: u16) -> Vec<Arc> {
 
 /// Дуга в кольце `depth` под долей круга `frac` (0 — «12 часов», по часовой стрелке).
 pub fn hit(arcs: &[Arc], depth: u16, frac: f32) -> Option<usize> {
-    arcs.iter()
-        .position(|a| a.depth == depth && frac >= a.a0 && frac < a.a1)
+    arcs.iter().position(|a| a.depth == depth && frac >= a.a0 && frac < a.a1)
 }
 
 #[cfg(test)]

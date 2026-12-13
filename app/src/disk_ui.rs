@@ -1464,10 +1464,7 @@ fn ring_color(t: &Tree, focus: u32, id: u32) -> Color32 {
         top = p;
         depth += 1;
     }
-    let h = t
-        .name(top)
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let h = t.name(top).bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     let c = PALETTE[h as usize % PALETTE.len()];
     lerp(c, Color32::WHITE, (depth as f32 * 0.1).min(0.4))
 }
@@ -2240,24 +2237,9 @@ mod tests {
         let g = Rings::new(rect);
         assert!(g.count >= 2 && g.r0 >= 34.0);
         let arcs = [
-            Arc {
-                id: 5,
-                depth: 1,
-                a0: 0.0,
-                a1: 0.5,
-            },
-            Arc {
-                id: 6,
-                depth: 1,
-                a0: 0.5,
-                a1: 1.0,
-            },
-            Arc {
-                id: 7,
-                depth: 2,
-                a0: 0.0,
-                a1: 0.25,
-            },
+            Arc { id: 5, depth: 1, a0: 0.0, a1: 0.5 },
+            Arc { id: 6, depth: 1, a0: 0.5, a1: 1.0 },
+            Arc { id: 7, depth: 2, a0: 0.0, a1: 0.25 },
         ];
         let (r1, r2) = g.radii(1);
         let mid = (r1 + r2) / 2.0;
