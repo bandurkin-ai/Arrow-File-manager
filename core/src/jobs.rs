@@ -97,6 +97,8 @@ pub enum IoPriority {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CopyOptions {
+    /// Ограничить потоки и частоту уведомлений, сохранив обычные настройки.
+    pub economy: bool,
     pub conflict: Conflict,
     /// Сверить копию с оригиналом по xxHash3 до того, как она получит настоящее имя.
     pub verify: bool,
@@ -118,6 +120,7 @@ pub struct CopyOptions {
 impl Default for CopyOptions {
     fn default() -> Self {
         Self {
+            economy: false,
             conflict: Conflict::Rename,
             verify: false,
             speed_limit: 0,
@@ -284,6 +287,9 @@ struct Asker {
 /// Итог завершённого задания — для уведомления.
 #[derive(Clone, Debug)]
 pub struct Finished {
+    /// Для обычной локальной копии известна единственная папка назначения.
+    /// Сложные операции могут затронуть произвольные каталоги.
+    pub copy_destination: Option<PathBuf>,
     pub id: u64,
     pub kind: JobKind,
     pub title: String,
@@ -617,7 +623,7 @@ impl JobManager {
                     r
                 };
                 let state = {
-                    let mut p = ctx.progress.lock().unwrap();
+                    let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.paused = false;
                     p.state = match &res {
@@ -625,7 +631,7 @@ impl JobManager {
                         Ok(_) => JobState::Done,
                         Err(e) => JobState::Failed(e.to_string()),
                     };
-                    p.clone()
+                    p
                 };
                 if let Ok(Some(op)) = res {
                     if state.state != JobState::Cancelled || matches!(op, UndoOp::Move(_) | UndoOp::Copy(_)) {
@@ -636,7 +642,13 @@ impl JobManager {
                     s.remove(key);
                     s.log(&journal_lines(&title2, &state, started.elapsed()));
                 }
-                finished.lock().unwrap().push(Finished {
+                let mut completed = finished.lock().unwrap();
+                completed.push(Finished {
+                    copy_destination: if kind == JobKind::Copy && spec.pairs.is_none() {
+                        spec.dest.clone().filter(|p| p.is_absolute())
+                    } else {
+                        None
+                    },
                     id,
                     kind,
                     title: title2,
@@ -646,6 +658,9 @@ impl JobManager {
                     items: state.done_items,
                     duration: started.elapsed(),
                 });
+                // Завершение видно только после записи журнала и подготовки результата.
+                *ctx.progress.lock().unwrap() = state;
+                drop(completed);
                 gen.fetch_add(1, Ordering::Relaxed);
                 notify();
             })
@@ -714,19 +729,21 @@ impl JobManager {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&ctx)))
                     .unwrap_or_else(|_| Err(io::Error::other("Внутренняя ошибка при передаче")));
                 let state = {
-                    let mut p = ctx.progress.lock().unwrap();
+                    let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.state = match res {
                         _ if ctx.cancelled() => JobState::Cancelled,
                         Ok(()) => JobState::Done,
                         Err(e) => JobState::Failed(e.to_string()),
                     };
-                    p.clone()
+                    p
                 };
                 if let Some(s) = &store {
                     s.log(&journal_lines(&title2, &state, started.elapsed()));
                 }
-                finished.lock().unwrap().push(Finished {
+                let mut completed = finished.lock().unwrap();
+                completed.push(Finished {
+                    copy_destination: None,
                     id,
                     kind,
                     title: title2,
@@ -736,6 +753,9 @@ impl JobManager {
                     items: state.done_items,
                     duration: started.elapsed(),
                 });
+                // Завершение видно только после записи журнала и подготовки результата.
+                *ctx.progress.lock().unwrap() = state;
+                drop(completed);
                 gen.fetch_add(1, Ordering::Relaxed);
                 notify();
             })
@@ -823,7 +843,7 @@ impl JobManager {
                     }
                 });
                 let state = {
-                    let mut p = ctx.progress.lock().unwrap();
+                    let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.file_percent = None;
                     p.state = match res {
@@ -838,12 +858,14 @@ impl JobManager {
                         }
                         Err(e) => JobState::Failed(e.to_string()),
                     };
-                    p.clone()
+                    p
                 };
                 if let Some(s) = &store {
                     s.log(&journal_lines(&title2, &state, started.elapsed()));
                 }
-                finished.lock().unwrap().push(Finished {
+                let mut completed = finished.lock().unwrap();
+                completed.push(Finished {
+                    copy_destination: None,
                     id,
                     kind: JobKind::Robocopy,
                     title: title2,
@@ -853,6 +875,9 @@ impl JobManager {
                     items: state.done_items,
                     duration: started.elapsed(),
                 });
+                // Завершение видно только после записи журнала и подготовки результата.
+                *ctx.progress.lock().unwrap() = state;
+                drop(completed);
                 gen.fetch_add(1, Ordering::Relaxed);
                 notify();
             })
@@ -991,9 +1016,9 @@ impl Ctx {
                 p.sample_speed();
             }
         }
-        // Не чаще ~30 раз в секунду будим GUI.
+        // В экономичном режиме достаточно четырёх обновлений в секунду.
         let mut last = self.last_notify.lock().unwrap();
-        if last.elapsed().as_millis() >= 33 {
+        if last.elapsed().as_millis() >= (if self.opts.economy { 250 } else { 33 }) {
             *last = Instant::now();
             (self.notify)();
         }
@@ -1371,6 +1396,9 @@ impl Planner<'_> {
 
 /// Сколько потоков копировать: из настроек или по типу дисков.
 fn workers_for(opts: &CopyOptions, src: Option<&Path>, dest: &Path) -> usize {
+    if opts.economy {
+        return 1;
+    }
     if opts.threads > 0 {
         return opts.threads.min(32);
     }

@@ -25,7 +25,10 @@ use crate::sync_ui::{self, SyncDialog};
 use crate::theme;
 use crate::theme::ThemeMode;
 use crate::tools_ui::{self, ToolsDialog};
+use crate::workspaces::{Workspace, WorkspaceAction, Workspaces};
 use egui_phosphor::regular as ic;
+#[path = "transfer_checks.rs"]
+mod transfer_checks;
 
 /// Репозиторий проекта (ссылка в верхней строке).
 const REPO_URL: &str = "https://github.com/bandurkin-ai/Arrow-File-manager";
@@ -54,6 +57,8 @@ struct Saved {
     robocopy: Option<RoboOptions>,
     /// Настройки операций.
     ops: OpsSettings,
+    sync_presets: sync_ui::SyncPresets,
+    workspaces: Workspaces,
     /// Последняя маска массового переименования.
     rename_rule: strela_core::rename::RenameRule,
     /// Сохранённые подключения FTP/FTPS/SFTP (пароли — в хранилище Windows).
@@ -80,6 +85,8 @@ impl Default for Saved {
             theme: ThemeMode::Dark,
             robocopy: None,
             ops: OpsSettings::default(),
+            sync_presets: Default::default(),
+            workspaces: Default::default(),
             rename_rule: Default::default(),
             connections: Vec::new(),
             next_conn: 1,
@@ -119,6 +126,56 @@ impl Panels {
     /// Все вкладки обеих сторон.
     fn all_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
         self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut())
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context, affected: impl Fn(&Panel) -> bool) {
+        for side in &mut self.sides {
+            for (i, panel) in side.tabs.iter_mut().enumerate() {
+                if affected(panel) {
+                    if i == side.cur {
+                        panel.reload(ctx);
+                    } else {
+                        panel.needs_reload = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_visible(&mut self, ctx: &egui::Context) {
+        for side in &mut self.sides {
+            let panel = &mut side.tabs[side.cur];
+            if panel.needs_reload {
+                panel.reload_deferred(ctx);
+            }
+        }
+    }
+
+    fn workspace(&self, active: usize) -> Workspace {
+        Workspace {
+            tabs: [self.tab_paths(0), self.tab_paths(1)],
+            current: [self.sides[0].cur, self.sides[1].cur],
+            active,
+        }
+    }
+
+    fn restore(ws: Workspace, show_hidden: bool) -> Option<(Self, usize)> {
+        if ws.tabs.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let mut i = 0;
+        let sides = ws.tabs.map(|paths| {
+            let cur = ws.current[i].min(paths.len() - 1);
+            i += 1;
+            Side {
+                tabs: paths
+                    .into_iter()
+                    .map(|path| Panel::new_lazy(path, show_hidden))
+                    .collect(),
+                cur,
+            }
+        });
+        Some((Self { sides }, ws.active.min(1)))
     }
 
     fn tab_paths(&self, k: usize) -> Vec<PathBuf> {
@@ -166,6 +223,7 @@ pub struct Options {
     pub conflict: bool,
     pub delete_dialog: bool,
     pub copy_dialog: bool,
+    pub start_dialog: Option<Cmd>,
     /// Окно «Внешний вид» и временные значения для скриншотов (проценты; compact/normal/roomy).
     pub appearance: bool,
     /// Для скриншотов: открыть редактор на файле с этим именем из левой панели.
@@ -182,19 +240,20 @@ pub struct Options {
 enum Dialog {
     Transfer {
         kind: JobKind,
-        sources: Vec<PathBuf>,
+        sources: Arc<Vec<PathBuf>>,
         dest: String,
         opts: CopyOptions,
-        conflicts: usize,
         checked_dest: String,
-        /// «SSD → HDD · 1 поток» для назначения `checked_dest`.
-        disks: String,
+        checks: transfer_checks::TransferChecks,
     },
     Remove {
         sources: Vec<PathBuf>,
         permanent: bool,
         wipe: bool,
         passes: u8,
+        /// Сведения показываются прямо из состояния панели, без запросов к серверу.
+        remote: Option<(String, String)>,
+        show_paths: bool,
     },
     Settings(Box<OpsSettings>),
     /// Масштаб и шрифт применяются сразу; `orig` — к чему вернуться при отмене.
@@ -210,7 +269,9 @@ enum Dialog {
         all: bool,
     },
     MassRename(Box<RenameDialog>),
-    Journal(Vec<String>),
+    Journal(ops_ui::JournalView),
+    Workspaces,
+    Duplicates(Box<crate::duplicates::DuplicateDialog>),
     Resume(Vec<Pending>),
     Rename {
         path: PathBuf,
@@ -319,7 +380,6 @@ pub struct StrelaApp {
     panels: Panels,
     active: usize,
     jobs: JobManager,
-    last_gen: u64,
     dialog: Option<Dialog>,
     dialog_fresh: bool,
     palette: Option<Palette>,
@@ -374,6 +434,8 @@ pub struct StrelaApp {
     sync_opts: strela_core::dircmp::CmpOptions,
     sync_mode: strela_core::dircmp::Mode,
     ops: OpsSettings,
+    sync_presets: sync_ui::SyncPresets,
+    workspaces: Workspaces,
     rename_rule: strela_core::rename::RenameRule,
     connections: Vec<Profile>,
     next_conn: u64,
@@ -408,6 +470,24 @@ const PROBE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Папка ли это. Зависший сетевой путь не вешает окно: он просто «недоступен».
 pub(crate) fn dir_ok(p: &Path) -> bool {
     strela_core::guard::is_dir(p, PROBE).unwrap_or(false)
+}
+
+fn copy_affects(path: &Path, dest: &Path) -> bool {
+    // Не обращаемся к диску из UI. При неоднозначном пути обновляем консервативно.
+    if !path.is_absolute()
+        || path
+            .components()
+            .chain(dest.components())
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    let (path, dest) = (
+        PathBuf::from(path.to_string_lossy().to_lowercase()),
+        PathBuf::from(dest.to_string_lossy().to_lowercase()),
+    );
+    path.starts_with(&dest) || dest.starts_with(&path)
 }
 
 fn path_exists(p: &Path) -> bool {
@@ -476,25 +556,24 @@ impl StrelaApp {
         theme::set_mode(&cc.egui_ctx, theme_mode);
         let side = |current: PathBuf, saved_tabs: Vec<PathBuf>, from_args: bool| {
             // Папки из командной строки важнее сохранённых вкладок.
-            let mut paths: Vec<PathBuf> = if from_args {
-                Vec::new()
-            } else {
-                {
-                    let alive = strela_core::guard::dirs_exist(&saved_tabs, PROBE);
-                    saved_tabs
-                        .into_iter()
-                        .zip(alive)
-                        .filter(|(_, ok)| *ok)
-                        .map(|(p, _)| p)
-                        .collect()
-                }
-            };
+            // Не опрашиваем диски неактивных вкладок, в том числе сетевые.
+            let mut paths = if from_args { Vec::new() } else { saved_tabs };
             let cur = paths.iter().position(|p| *p == current).unwrap_or_else(|| {
                 paths.push(current);
                 paths.len() - 1
             });
             Side {
-                tabs: paths.into_iter().map(|p| Panel::new(&ctx, p, show_hidden)).collect(),
+                tabs: paths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if i == cur {
+                            Panel::new(&ctx, p, show_hidden)
+                        } else {
+                            Panel::new_lazy(p, show_hidden)
+                        }
+                    })
+                    .collect(),
                 cur,
             }
         };
@@ -515,7 +594,7 @@ impl StrelaApp {
                 jobs = jobs.with_store(Store::new(dir));
             }
         }
-        jobs.set_max_parallel(saved.ops.max_parallel);
+        jobs.set_max_parallel(saved.ops.parallel_limit());
         let pending = jobs.pending();
         let demo = Options {
             left: None,
@@ -539,6 +618,7 @@ impl StrelaApp {
             conflict: opts.conflict,
             delete_dialog: opts.delete_dialog,
             copy_dialog: opts.copy_dialog,
+            start_dialog: opts.start_dialog,
             appearance: opts.appearance,
             editor: None,
             editor_find: None,
@@ -553,6 +633,7 @@ impl StrelaApp {
             || demo.conflict
             || demo.delete_dialog
             || demo.copy_dialog
+            || demo.start_dialog.is_some()
             || demo.appearance
             || demo.connections;
         let mut app = Self {
@@ -579,7 +660,6 @@ impl StrelaApp {
                 saved.active.min(1)
             },
             jobs,
-            last_gen: 0,
             dialog: None,
             dialog_fresh: false,
             palette: opts.palette.then(|| Palette {
@@ -605,6 +685,8 @@ impl StrelaApp {
             drag: None,
             volumes: Volumes::default(),
             ops: saved.ops.clone(),
+            sync_presets: saved.sync_presets,
+            workspaces: saved.workspaces,
             rename_rule: saved.rename_rule.clone(),
             connections: saved.connections.clone(),
             next_conn: saved
@@ -675,6 +757,7 @@ impl StrelaApp {
             cmd,
             Cmd::Robocopy
                 | Cmd::Tools
+                | Cmd::Duplicates
                 | Cmd::DiskUsage
                 | Cmd::MassRename
                 | Cmd::Undo
@@ -736,7 +819,7 @@ impl StrelaApp {
                     dst.pool,
                     sources,
                     dst.rpath,
-                    self.ops.copy.clone(),
+                    self.ops.options(),
                     delete_source,
                 );
                 self.toast(
@@ -765,7 +848,7 @@ impl StrelaApp {
                     src.pool,
                     items,
                     dest,
-                    self.ops.copy.clone(),
+                    self.ops.options(),
                     delete_source,
                 );
                 self.toast(
@@ -812,8 +895,8 @@ impl StrelaApp {
             return;
         }
         let n = items.len();
-        archive::start_extract(&mut self.jobs, arc, base, items, dest, self.ops.copy.clone());
-        self.panels[a].marked.clear();
+        archive::start_extract(&mut self.jobs, arc, base, items, dest, self.ops.options());
+        self.panels[a].clear_marks();
         self.toast(ctx, format!("Распаковка: {n} шт. — ход в полосе заданий"), false);
     }
 
@@ -847,7 +930,7 @@ impl StrelaApp {
         }
         let n = files.len();
         for f in files {
-            archive::start_unpack(&mut self.jobs, f, dest.clone(), self.ops.copy.clone());
+            archive::start_unpack(&mut self.jobs, f, dest.clone(), self.ops.options());
         }
         self.toast(ctx, format!("Распаковка архивов: {n} — ход в полосе заданий"), false);
     }
@@ -913,14 +996,15 @@ impl StrelaApp {
                 }
                 let kind = if cmd == Cmd::Copy { JobKind::Copy } else { JobKind::Move };
                 let dest = self.panels[self.other()].path.display().to_string();
+                let sources = Arc::new(sources);
+                let checks = transfer_checks::TransferChecks::new(ctx, sources.clone());
                 self.open_dialog(Dialog::Transfer {
                     kind,
                     sources,
                     dest,
-                    opts: self.ops.copy.clone(),
-                    conflicts: 0,
+                    opts: self.ops.options(),
                     checked_dest: String::new(),
-                    disks: String::new(),
+                    checks,
                 });
             }
             Cmd::DiskUsage => {
@@ -961,6 +1045,11 @@ impl StrelaApp {
                         permanent: cmd == Cmd::Delete || remote,
                         wipe: self.ops.delete == DeleteMode::Wipe && !remote,
                         passes: self.ops.copy.wipe_passes,
+                        remote: self.panels[a]
+                            .remote
+                            .as_ref()
+                            .map(|r| (r.title.clone(), r.rpath.clone())),
+                        show_paths: false,
                     });
                 }
             }
@@ -984,15 +1073,15 @@ impl StrelaApp {
                 for p in self.panels.all_mut() {
                     // Явное обновление сбрасывает и посчитанные размеры: они могли устареть.
                     p.forget_sizes();
-                    p.reload(ctx);
                 }
+                self.reload_all(ctx);
             }
             Cmd::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
                 for p in self.panels.all_mut() {
                     p.show_hidden = self.show_hidden;
-                    p.reload(ctx);
                 }
+                self.reload_all(ctx);
                 let t = if self.show_hidden {
                     "Скрытые файлы показаны"
                 } else {
@@ -1014,7 +1103,7 @@ impl StrelaApp {
             Cmd::EditPath => self.panels[a].open_path_edit(),
             Cmd::SelectAll => self.panels[a].select_all(),
             Cmd::InvertSelection => self.panels[a].invert_selection(),
-            Cmd::ClearSelection => self.panels[a].marked.clear(),
+            Cmd::ClearSelection => self.panels[a].clear_marks(),
             Cmd::SortName => self.panels[a].resort(SortKey::Name),
             Cmd::SortExt => self.panels[a].resort(SortKey::Ext),
             Cmd::SortSize => self.panels[a].resort(SortKey::Size),
@@ -1059,7 +1148,19 @@ impl StrelaApp {
             Cmd::ZoomReset => self.set_zoom(ctx, 1.0),
             Cmd::MarkMeasure => self.panels[a].mark_and_measure(ctx),
             Cmd::MeasureAll => self.panels[a].measure_all(ctx),
-            Cmd::QuickView => self.quick_view = !self.quick_view,
+            Cmd::QuickView => {
+                self.quick_view = !self.quick_view;
+                if !self.quick_view {
+                    self.preview.clear();
+                }
+            }
+            Cmd::Duplicates => {
+                let root = self.panels[a].path.clone();
+                self.open_dialog(Dialog::Duplicates(Box::new(crate::duplicates::DuplicateDialog::new(
+                    root, ctx,
+                ))));
+            }
+            Cmd::Workspaces => self.open_dialog(Dialog::Workspaces),
             Cmd::Edit => self.edit_cursor(ctx),
             Cmd::Search => {
                 let root = self.panels[a].path.clone();
@@ -1170,7 +1271,7 @@ impl StrelaApp {
             Cmd::Unpack => self.unpack(ctx),
             Cmd::Journal => {
                 let lines = self.jobs.store().map(|s| s.log_tail(1000)).unwrap_or_default();
-                self.open_dialog(Dialog::Journal(lines));
+                self.open_dialog(Dialog::Journal(ops_ui::JournalView::new(lines)));
             }
             Cmd::Theme => {
                 self.theme_mode = self.theme_mode.next();
@@ -1216,6 +1317,11 @@ impl StrelaApp {
             return;
         }
         let d = self.demo.take().unwrap();
+        if let Some(cmd) = d.start_dialog {
+            self.active = 0;
+            self.run(ctx, cmd);
+            return;
+        }
         let left = self.panels[0].path.clone();
         let right = self.panels[1].path.clone();
         let mut files: Vec<PathBuf> = std::fs::read_dir(&left)
@@ -1224,7 +1330,7 @@ impl StrelaApp {
         files.sort();
         if d.demo_queue {
             // Три задания: идёт (с лимитом), на паузе и в очереди.
-            let mut slow = self.ops.copy.clone();
+            let mut slow = self.ops.options();
             slow.speed_limit = 4 << 20;
             let tmp = std::env::temp_dir().join("strela-demo-queue");
             let _ = std::fs::remove_dir_all(&tmp);
@@ -1300,7 +1406,7 @@ impl StrelaApp {
         if d.conflict {
             // Копия файла под курсором туда, где он уже есть, — с вопросом.
             if let Some(e) = self.panels[0].cursor_entry().filter(|e| e.name != "..") {
-                let mut o = self.ops.copy.clone();
+                let mut o = self.ops.options();
                 o.conflict = Conflict::Ask;
                 self.jobs
                     .start_spec(JobSpec::new(JobKind::Copy, vec![e.path.clone()], Some(right), o));
@@ -1310,9 +1416,7 @@ impl StrelaApp {
 
     /// Перечитать все панели (после переименования, отмены и т. п.).
     fn reload_all(&mut self, ctx: &egui::Context) {
-        for p in self.panels.all_mut() {
-            p.reload(ctx);
-        }
+        self.panels.refresh(ctx, |_| true);
     }
 
     /// Ctrl+Z: откатить последнее действие.
@@ -1332,7 +1436,7 @@ impl StrelaApp {
                     Err("перенесённого уже нет на месте".into())
                 } else {
                     let dest = pairs[0].1.parent().map(Path::to_path_buf);
-                    let mut spec = JobSpec::new(JobKind::Move, Vec::new(), dest, self.ops.copy.clone());
+                    let mut spec = JobSpec::new(JobKind::Move, Vec::new(), dest, self.ops.options());
                     // Назад — строго по прежним путям, вне очереди.
                     spec.opts.conflict = Conflict::Rename;
                     spec.opts.immediate = true;
@@ -1498,9 +1602,7 @@ impl StrelaApp {
                 _ => {}
             },
             Ok(Choice::Shell) => {
-                for p in self.panels.all_mut() {
-                    p.reload(ctx);
-                }
+                self.reload_all(ctx);
                 self.refresh_at = Some(ctx.input(|i| i.time) + 1.5);
                 ctx.request_repaint_after(std::time::Duration::from_millis(1600));
             }
@@ -2296,6 +2398,8 @@ impl StrelaApp {
                         permanent,
                         wipe: permanent && self.ops.delete == DeleteMode::Wipe,
                         passes: self.ops.copy.wipe_passes,
+                        remote: None,
+                        show_paths: false,
                     });
                 }
                 disk_ui::Event::Elevate(root) => {
@@ -2392,8 +2496,15 @@ impl StrelaApp {
                     let th = (r.height() * self.term_frac[k]).clamp(80.0, (r.height() - 120.0).max(80.0));
                     let tr = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - th), r.max);
                     // Граница между панелью и терминалом: тянуть мышью, двойной щелчок — четверть.
-                    let handle = egui::Rect::from_min_max(egui::pos2(r.left(), tr.top() - 7.0), egui::pos2(r.right(), tr.top() + 1.0));
-                    let hr = ui.interact(handle, egui::Id::unique(("term-splitter", k)), egui::Sense::click_and_drag());
+                    let handle = egui::Rect::from_min_max(
+                        egui::pos2(r.left(), tr.top() - 7.0),
+                        egui::pos2(r.right(), tr.top() + 1.0),
+                    );
+                    let hr = ui.interact(
+                        handle,
+                        egui::Id::unique(("term-splitter", k)),
+                        egui::Sense::click_and_drag(),
+                    );
                     if hr.dragged() {
                         if let Some(p) = hr.interact_pointer_pos() {
                             self.term_frac[k] = ((r.bottom() - p.y) / r.height()).clamp(0.1, 0.85);
@@ -2434,10 +2545,8 @@ impl StrelaApp {
                         }
                     }
                 }
-                let active = self.active == k
-                    && self.palette.is_none()
-                    && self.dialog.is_none()
-                    && self.term_focus != Some(k);
+                let active =
+                    self.active == k && self.palette.is_none() && self.dialog.is_none() && self.term_focus != Some(k);
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
                 self.panels[k].term_open = self.terminals[k].is_some();
                 self.panels[k].dnd_active = dragging;
@@ -2686,14 +2795,15 @@ impl StrelaApp {
         // Кнопку отпустили.
         let Some(drag) = self.drag.take() else { return };
         if let Some(dest) = target {
+            let sources = Arc::new(drag.sources);
+            let checks = transfer_checks::TransferChecks::new(ctx, sources.clone());
             self.open_dialog(Dialog::Transfer {
                 kind: if shift { JobKind::Move } else { JobKind::Copy },
-                sources: drag.sources,
+                sources,
                 dest: dest.display().to_string(),
-                opts: self.ops.copy.clone(),
-                conflicts: 0,
+                opts: self.ops.options(),
                 checked_dest: String::new(),
-                disks: String::new(),
+                checks,
             });
         }
     }
@@ -2997,7 +3107,7 @@ impl StrelaApp {
         let mut confirm = false;
         let mut open_robo = false;
         let mut open_sync = false;
-        let mut sync_plan: Option<strela_core::dircmp::Plan> = None;
+        let mut sync_plan = None;
 
         let modal = egui::Modal::new(egui::Id::unique(("dialog", std::mem::discriminant(&dialog))))
             .backdrop_color(Color32::from_black_alpha(110))
@@ -3019,7 +3129,9 @@ impl StrelaApp {
                 Dialog::Connections(_) => 720.0,
                 Dialog::RoboLog(_) => 860.0,
                 Dialog::MassRename(_) => 760.0,
-                Dialog::Journal(_) => 860.0,
+                Dialog::Journal(_) => (ctx.content_rect().width() - 60.0).clamp(360.0, 860.0),
+                Dialog::Workspaces => 610.0,
+                Dialog::Duplicates(_) => (ctx.content_rect().width() - 72.0).clamp(360.0, 810.0),
                 Dialog::Settings(_) => 600.0,
                 Dialog::Appearance { .. } => 560.0,
                 Dialog::Transfer { .. } | Dialog::Conflict { .. } => 560.0,
@@ -3032,9 +3144,8 @@ impl StrelaApp {
                     sources,
                     dest,
                     opts,
-                    conflicts,
                     checked_dest,
-                    disks,
+                    checks,
                 } => {
                     let (icon, title) = if *kind == JobKind::Copy {
                         (ic::COPY, "Копирование")
@@ -3054,14 +3165,26 @@ impl StrelaApp {
                     }
                     if *checked_dest != *dest {
                         *checked_dest = dest.clone();
-                        let d = PathBuf::from(dest.trim());
-                        *conflicts = sources
-                            .iter()
-                            .filter(|s| s.file_name().is_some_and(|n| path_exists(&d.join(n))))
-                            .count();
-                        *disks = disks_line(sources, &d, opts);
+                        checks.request(dest, opts);
                     }
-                    if *conflicts > 0 {
+                    let check = checks.current_result().filter(|r| r.destination == *dest);
+                    let conflicts = check.as_ref().and_then(|r| r.conflicts).unwrap_or_default();
+                    let disks = check.as_ref().map_or("", |r| r.disks.as_str());
+                    if check.is_none() {
+                        ui.label(
+                            RichText::new("Проверка назначения…")
+                                .size(theme::fs(12.0))
+                                .color(theme::text_dim()),
+                        );
+                    } else if check.as_ref().is_some_and(|r| !r.destination_is_dir) {
+                        ui.colored_label(theme::danger(), "Папка назначения недоступна");
+                    } else if check.as_ref().is_some_and(|r| r.conflicts.is_none()) {
+                        ui.label(
+                            RichText::new("Не удалось проверить существующие имена")
+                                .size(theme::fs(12.0))
+                                .color(theme::text_dim()),
+                        );
+                    } else if conflicts > 0 {
                         ui.label(theme::icon_job(
                             ic::WARNING,
                             &format!("Уже существует: {conflicts}. Что делать?"),
@@ -3106,15 +3229,23 @@ impl StrelaApp {
                     permanent,
                     wipe,
                     passes,
+                    remote,
+                    show_paths,
                 } => {
                     if *permanent {
                         heading(ui, ic::WARNING, "Удалить навсегда?", theme::danger());
+                        if let Some((server, path)) = remote {
+                            ui.label(RichText::new(format!("Сервер: {server}")).color(theme::text()));
+                            ui.label(RichText::new(format!("Папка: {path}")).color(theme::text_dim()));
+                        }
                         ui.label(RichText::new(describe_sources(sources)).color(theme::text()));
-                        ui.horizontal(|ui| {
-                            ui.radio_value(wipe, false, "Быстро, в фоне");
-                            ui.radio_value(wipe, true, "С затиранием");
-                        });
-                        if *wipe {
+                        if remote.is_none() {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(wipe, false, "Быстро, в фоне");
+                                ui.radio_value(wipe, true, "С затиранием");
+                            });
+                        }
+                        if remote.is_none() && *wipe {
                             ui.horizontal(|ui| {
                                 ui.selectable_value(passes, 1, "1 проход");
                                 ui.selectable_value(passes, 3, "3 прохода");
@@ -3128,18 +3259,49 @@ impl StrelaApp {
                             );
                         } else {
                             ui.label(
-                                RichText::new("Сразу пропадёт из списка, удаление — в несколько потоков в фоне.")
-                                    .size(theme::fs(12.0))
-                                    .color(theme::text_dim()),
+                                RichText::new(if remote.is_some() {
+                                    "Объекты будут удалены с сервера без корзины."
+                                } else {
+                                    "Объекты сразу исчезнут из списка. Удаление продолжится в фоне."
+                                })
+                                .size(theme::fs(12.0))
+                                .color(theme::text_dim()),
                             );
                         }
-                        ui.label(RichText::new("Без корзины. Это нельзя отменить.").color(theme::danger()));
+                        ui.label(
+                            RichText::new("Будет удалено навсегда. Отменить это действие нельзя.")
+                                .color(theme::danger()),
+                        );
                     } else {
                         heading(ui, ic::TRASH, "Удалить в корзину?", theme::accent());
                         ui.label(RichText::new(describe_sources(sources)).color(theme::text()));
                         ui.label(RichText::new("Восстановить можно из Корзины Windows.").color(theme::text_dim()));
                     }
-                    let label = if *permanent && *wipe {
+                    if !sources.is_empty() {
+                        let label = if *show_paths {
+                            "Скрыть пути"
+                        } else {
+                            "Показать все пути"
+                        };
+                        if ui.small_button(format!("{label} ({})", sources.len())).clicked() {
+                            *show_paths = !*show_paths;
+                        }
+                        if *show_paths {
+                            let row_h = 22.0;
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .auto_shrink([false, true])
+                                .show_rows(ui, row_h, sources.len(), |ui, range| {
+                                    for index in range {
+                                        ui.add_sized(
+                                            [ui.available_width(), row_h],
+                                            egui::Label::new(sources[index].display().to_string()).truncate(),
+                                        );
+                                    }
+                                });
+                        }
+                    }
+                    let label = if *permanent && *wipe && remote.is_none() {
                         "Затереть"
                     } else if *permanent {
                         "Удалить навсегда"
@@ -3411,12 +3573,12 @@ impl StrelaApp {
                     }
                     tools_ui::Outcome::Stay => {}
                 },
-                Dialog::Sync(d) => match d.ui(ui) {
+                Dialog::Sync(d) => match d.ui_with_presets(ui, &mut self.sync_presets) {
                     sync_ui::Outcome::Stay => {}
                     sync_ui::Outcome::Close => keep = false,
                     sync_ui::Outcome::Run(plan) => {
                         keep = false;
-                        sync_plan = Some(plan);
+                        sync_plan = Some((plan, d.left.clone(), d.right.clone()));
                     }
                 },
                 Dialog::RoboLog(id) => match self.jobs.jobs().iter().find(|j| j.id == *id) {
@@ -3473,6 +3635,28 @@ impl StrelaApp {
                     ops_ui::Outcome::Close => keep = false,
                     ops_ui::Outcome::Stay => {}
                 },
+                Dialog::Duplicates(d) => {
+                    if d.ui(ui) { keep = false; }
+                }
+                Dialog::Workspaces => {
+                    heading(ui, ic::FOLDERS, "Рабочие пространства", theme::accent());
+                    ui.label("Сохраняются пути вкладок обеих панелей. Для серверов и архивов используется локальная папка. Открытие заменяет текущие вкладки.");
+                    match self.workspaces.ui(ui, || self.panels.workspace(self.active)) {
+                        WorkspaceAction::Stay => {}
+                        WorkspaceAction::Close => keep = false,
+                        WorkspaceAction::Open(ws) => {
+                            if let Some((panels, active)) = Panels::restore(ws, self.show_hidden) {
+                                self.panels = panels;
+                                self.active = active;
+                                self.preview.clear();
+                                self.panels.load_visible(ctx);
+                                keep = false;
+                            } else {
+                                self.toast(ctx, "В наборе отсутствуют вкладки одной из панелей", true);
+                            }
+                        }
+                    }
+                }
                 Dialog::Journal(lines) => {
                     let path = self.jobs.store().map(|s| s.log_path());
                     if ops_ui::journal_ui(ui, lines, path.as_deref()) {
@@ -3551,6 +3735,8 @@ impl StrelaApp {
                     | Dialog::Connections(_)
                     | Dialog::Conflict { .. }
                     | Dialog::MassRename(_)
+                    | Dialog::Duplicates(_)
+                    | Dialog::Workspaces
                     | Dialog::Journal(_)
                     | Dialog::Resume(_)
             )
@@ -3598,20 +3784,19 @@ impl StrelaApp {
         if open_sync {
             self.run(ctx, Cmd::SyncDirs);
         }
-        if let Some(plan) = sync_plan {
-            self.start_sync(ctx, plan);
+        if let Some((plan, left, right)) = sync_plan {
+            self.start_sync(ctx, plan, left, right);
         }
     }
 
     /// Синхронизация папок: копирование в обе стороны обычной очередью (с заменой), лишнее — в корзину.
-    fn start_sync(&mut self, ctx: &egui::Context, plan: strela_core::dircmp::Plan) {
-        let (l, r) = (self.panels[0].path.clone(), self.panels[1].path.clone());
+    fn start_sync(&mut self, ctx: &egui::Context, plan: strela_core::dircmp::Plan, l: PathBuf, r: PathBuf) {
         let mut n = 0;
         for (pairs, dest) in [(plan.to_right, r), (plan.to_left, l)] {
             if pairs.is_empty() {
                 continue;
             }
-            let mut opts = self.ops.copy.clone();
+            let mut opts = self.ops.options();
             // Что заменять, человек уже выбрал в окне построчно.
             opts.conflict = Conflict::Overwrite;
             let sources = pairs.iter().map(|p| p.0.clone()).collect();
@@ -3621,7 +3806,7 @@ impl StrelaApp {
             n += 1;
         }
         if !plan.delete.is_empty() {
-            let mut opts = self.ops.copy.clone();
+            let mut opts = self.ops.options();
             opts.immediate = true;
             self.jobs
                 .start_spec(JobSpec::new(JobKind::Trash, plan.delete, None, opts));
@@ -3644,7 +3829,7 @@ impl StrelaApp {
                 if !items.is_empty() {
                     remote::transfer::start_delete(&mut self.jobs, loc.pool, items);
                 }
-                self.panels[a].marked.clear();
+                self.panels[a].clear_marks();
                 Some(true)
             }
             Dialog::Rename { path, name } => {
@@ -3689,10 +3874,16 @@ impl StrelaApp {
                 sources,
                 dest,
                 opts,
+                checks,
                 ..
             } => {
                 let d = PathBuf::from(dest.trim().trim_matches('"'));
-                if !dir_ok(&d) {
+                let check = checks.current_result().filter(|r| r.destination == *dest);
+                if check.is_none() {
+                    self.toast(ctx, "Проверка назначения ещё выполняется", false);
+                    return false;
+                }
+                if !check.is_some_and(|r| r.destination_is_dir) {
                     self.toast(ctx, format!("Папка не найдена или не отвечает: {}", d.display()), true);
                     return false;
                 }
@@ -3701,8 +3892,8 @@ impl StrelaApp {
                 self.ops.copy.verify = opts.verify;
                 self.ops.copy.speed_limit = opts.speed_limit;
                 self.jobs
-                    .start_spec(JobSpec::new(*kind, sources.clone(), Some(d), opts.clone()));
-                self.panels[a].marked.clear();
+                    .start_spec(JobSpec::new(*kind, sources.as_ref().clone(), Some(d), opts.clone()));
+                self.panels[a].clear_marks();
                 true
             }
             Dialog::Remove {
@@ -3710,13 +3901,14 @@ impl StrelaApp {
                 permanent,
                 wipe,
                 passes,
+                ..
             } => {
                 let kind = match (*permanent, *wipe) {
                     (false, _) => JobKind::Trash,
                     (true, false) => JobKind::Delete,
                     (true, true) => JobKind::Wipe,
                 };
-                let mut opts = self.ops.copy.clone();
+                let mut opts = self.ops.options();
                 opts.wipe_passes = *passes;
                 // Корзина и фоновое удаление — сразу, вне очереди копирования.
                 opts.immediate = kind != JobKind::Wipe;
@@ -3732,7 +3924,7 @@ impl StrelaApp {
                     self.ops.copy.wipe_passes = *passes;
                 }
                 self.reload_all(ctx);
-                self.panels[a].marked.clear();
+                self.panels[a].clear_marks();
                 true
             }
             Dialog::Rename { path, name } => {
@@ -3833,8 +4025,8 @@ impl StrelaApp {
                 }
                 self.pack_format = *format;
                 self.pack_level = *level;
-                archive::start_pack(&mut self.jobs, sources.clone(), target, *level, self.ops.copy.clone());
-                self.panels[a].marked.clear();
+                archive::start_pack(&mut self.jobs, sources.clone(), target, *level, self.ops.options());
+                self.panels[a].clear_marks();
                 self.toast(ctx, format!("Упаковка в «{name}» — ход в полосе заданий"), false);
                 true
             }
@@ -3902,12 +4094,12 @@ impl StrelaApp {
                 }
                 self.robo_opts = d.opts.clone();
                 self.jobs.start_robocopy(d.title(), calls, Some(d.dest_path()));
-                self.panels[a].marked.clear();
+                self.panels[a].clear_marks();
                 true
             }
             Dialog::Settings(st) => {
                 self.ops = (**st).clone();
-                self.jobs.set_max_parallel(self.ops.max_parallel);
+                self.jobs.set_max_parallel(self.ops.parallel_limit());
                 self.toast(ctx, "Настройки операций сохранены", false);
                 true
             }
@@ -3926,7 +4118,7 @@ impl StrelaApp {
                         self.rename_rule = d.rule.clone();
                         self.undo
                             .push(format!("Массовое переименование ({n})"), UndoOp::Rename(undo));
-                        self.panels[a].marked.clear();
+                        self.panels[a].clear_marks();
                         self.reload_all(ctx);
                         self.toast(ctx, format!("Переименовано: {n} · Ctrl+Z — вернуть"), false);
                         true
@@ -3944,7 +4136,12 @@ impl StrelaApp {
                 self.toast(ctx, format!("Продолжаю заданий: {n}"), false);
                 true
             }
-            Dialog::Shortcuts | Dialog::RoboLog(_) | Dialog::Conflict { .. } | Dialog::Journal(_) => true,
+            Dialog::Duplicates(_)
+            | Dialog::Workspaces
+            | Dialog::Shortcuts
+            | Dialog::RoboLog(_)
+            | Dialog::Conflict { .. }
+            | Dialog::Journal(_) => true,
         }
     }
 }
@@ -3956,6 +4153,8 @@ impl eframe::App for StrelaApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.preview.set_economy(self.ops.copy.economy);
+        self.panels.load_visible(ctx);
         for p in self.panels.all_mut() {
             p.poll();
         }
@@ -4038,11 +4237,21 @@ impl eframe::App for StrelaApp {
         let now = ctx.input(|i| i.time);
         let finished = self.jobs.take_finished();
         if !finished.is_empty() {
+            self.panels.refresh(ctx, |panel| {
+                finished.iter().any(|job| match &job.copy_destination {
+                    None => true,
+                    Some(_) if panel.is_remote() => false,
+                    Some(dest) => copy_affects(&panel.path, dest),
+                })
+            });
             if let Some(d) = self.disk.as_mut() {
                 d.settle();
             }
         }
         for f in finished {
+            if let JobState::Failed(e) = &f.state {
+                self.toast(ctx, e.clone(), true);
+            }
             let long = self.ops.notify_after > 0 && f.duration.as_secs() >= self.ops.notify_after as u64;
             if !long || f.state == JobState::Cancelled {
                 continue;
@@ -4083,29 +4292,10 @@ impl eframe::App for StrelaApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(t - now + 0.1));
             }
         }
-        // Задача завершилась — перечитать панели.
-        let gen = self.jobs.finished_generation();
-        if gen != self.last_gen {
-            self.last_gen = gen;
-            for p in self.panels.all_mut() {
-                p.reload(ctx);
-            }
-            let failed: Vec<String> = self
-                .jobs
-                .jobs()
-                .iter()
-                .filter_map(|j| match j.progress().state {
-                    JobState::Failed(e) => Some(e),
-                    _ => None,
-                })
-                .collect();
-            for e in failed {
-                self.toast(ctx, e, true);
-            }
-        }
         self.jobs.prune(4.0);
         if self.jobs.has_active() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            let interval = if self.ops.copy.economy { 250 } else { 100 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval));
         } else if !self.jobs.jobs().is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
@@ -4118,17 +4308,13 @@ impl eframe::App for StrelaApp {
         if let Some(t) = self.refresh_at {
             if ctx.input(|i| i.time) >= t {
                 self.refresh_at = None;
-                for p in self.panels.all_mut() {
-                    p.reload(ctx);
-                }
+                self.reload_all(ctx);
             }
         }
         // Вернулись в окно — обновить содержимое.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.was_focused {
-            for p in self.panels.all_mut() {
-                p.reload(ctx);
-            }
+            self.reload_all(ctx);
         }
         self.was_focused = focused;
 
@@ -4237,6 +4423,8 @@ impl eframe::App for StrelaApp {
                 theme: self.theme_mode,
                 robocopy: Some(self.robo_opts.clone()),
                 ops: self.ops.clone(),
+                sync_presets: self.sync_presets.clone(),
+                workspaces: self.workspaces.clone(),
                 rename_rule: self.rename_rule.clone(),
                 connections: self.connections.clone(),
                 next_conn: self.next_conn,
@@ -4288,9 +4476,6 @@ fn kbd_label(ui: &mut Ui, text: &str) {
 /// «SSD → HDD · 1 поток» — чем будет копироваться.
 fn disks_line(sources: &[PathBuf], dest: &Path, opts: &CopyOptions) -> String {
     use strela_core::sys::{disk_kind, DiskKind};
-    if !dir_ok(dest) {
-        return String::new();
-    }
     let src = sources
         .first()
         .and_then(|s| s.parent())
@@ -4435,7 +4620,9 @@ fn clipboard_text() -> Option<String> {
             .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
             .output()
             .ok()?;
-        let t = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+        let t = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         (!t.is_empty()).then_some(t)
     }
     #[cfg(not(windows))]
@@ -4471,6 +4658,48 @@ fn open_terminal(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use egui::{pos2, Rect};
+
+    #[test]
+    fn workspace_restores_tab_order_and_active_side_without_disk_io() {
+        let ws = Workspace {
+            tabs: [vec!["one".into(), "two".into()], vec!["three".into()]],
+            current: [1, 0],
+            active: 1,
+        };
+        let (panels, active) = Panels::restore(ws.clone(), true).unwrap();
+        assert_eq!(panels.workspace(active), ws);
+        assert!(!panels[0].is_loading());
+        assert!(Panels::restore(Workspace::default(), true).is_none());
+    }
+
+    #[test]
+    fn lazy_tabs_load_when_selected_and_defer_refresh() {
+        let ctx = egui::Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let side = || Side {
+            tabs: vec![
+                Panel::new_lazy(root.path().into(), false),
+                Panel::new_lazy(root.path().into(), false),
+            ],
+            cur: 0,
+        };
+        let mut panels = Panels {
+            sides: [side(), side()],
+        };
+        panels.load_visible(&ctx);
+        assert!(!panels[0].needs_reload);
+        assert!(panels.sides[0].tabs[1].needs_reload);
+        assert!(!panels.sides[0].tabs[1].is_loading());
+        panels.sides[0].cur = 1;
+        panels.load_visible(&ctx);
+        assert!(panels[0].is_loading());
+        panels.refresh(&ctx, |_| true);
+        assert!(panels.sides[0].tabs[0].needs_reload);
+        assert!(!panels[0].needs_reload);
+        let dest = root.path().join("out");
+        assert!(copy_affects(&dest.join("nested"), &dest));
+        assert!(!copy_affects(&root.path().join("other"), &dest));
+    }
 
     #[test]
     fn favorites_reorder() {

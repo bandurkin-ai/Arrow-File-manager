@@ -144,6 +144,7 @@ fn bench_diskmap() {
     for threads in [1, 4, 8] {
         let t0 = Instant::now();
         let tree = scan(t.path(), threads, &AtomicBool::new(false)).unwrap();
+        assert_eq!(tree.stats.files, 100_000);
         println!("{threads} потоков: {} файлов за {:?}", tree.stats.files, t0.elapsed());
     }
 }

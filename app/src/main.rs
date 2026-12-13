@@ -4,6 +4,7 @@ mod app;
 mod commands;
 mod crash;
 mod disk_ui;
+mod duplicates;
 mod editor;
 mod highlight;
 #[cfg(windows)]
@@ -21,6 +22,7 @@ mod sync_ui;
 mod terminal;
 mod theme;
 mod tools_ui;
+mod workspaces;
 
 use std::path::{Path, PathBuf};
 
@@ -76,6 +78,7 @@ fn parse_args() -> app::Options {
         conflict: false,
         delete_dialog: false,
         copy_dialog: false,
+        start_dialog: None,
         appearance: false,
         editor: None,
         editor_find: None,
@@ -96,6 +99,9 @@ fn parse_args() -> app::Options {
             "--robocopy" => opts.robocopy = true,
             "--tools" => opts.tools = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             "--sync" => opts.sync = true,
+            "--duplicates" => opts.start_dialog = Some(commands::Cmd::Duplicates),
+            "--workspaces" => opts.start_dialog = Some(commands::Cmd::Workspaces),
+            "--journal" => opts.start_dialog = Some(commands::Cmd::Journal),
             "--disk-usage" => opts.disk = true,
             "--terminal" => opts.terminal = true,
             "--disk-rings" => {

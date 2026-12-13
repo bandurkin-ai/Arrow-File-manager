@@ -158,6 +158,9 @@ fn bench_copy() {
     }
     let p = m.jobs()[0].progress();
     let secs = start.elapsed().as_secs_f64();
+    assert_eq!(p.state, JobState::Done, "{:?}", p.errors);
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert_eq!(p.done_items, p.total_items);
     println!("BENCH {} files, {} MB in {secs:.2} s", p.done_items, p.done_bytes >> 20);
 }
 
@@ -833,34 +836,86 @@ fn destination_that_is_a_file_is_an_error_and_nothing_is_lost() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_file_and_read_only_destination_report_errors_and_keep_everything() {
+fn same_volume_move_renames_unreadable_file_without_reading_its_contents() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir().unwrap();
     if !permissions_enforced(t.path()) {
         return;
     }
-    let (a, b, ro) = (t.path().join("a"), t.path().join("b"), t.path().join("ro"));
-    for d in [&a, &b, &ro] {
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    for d in [&a, &b] {
         fs::create_dir_all(d).unwrap();
     }
-    fs::write(a.join("good.txt"), b"good").unwrap();
     fs::write(a.join("secret.txt"), b"secret").unwrap();
     fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
     let mut m = JobManager::new(|| {});
     m.start_spec(JobSpec::new(
         JobKind::Move,
+        vec![a.join("secret.txt")],
+        Some(b.clone()),
+        opts(Conflict::Rename),
+    ));
+    wait(&m);
+    // В пределах одного тома перенос — rename: права на чтение содержимого не нужны.
+    assert!(!a.join("secret.txt").exists());
+    assert!(
+        m.jobs()[0].progress().errors.is_empty(),
+        "{:?}",
+        m.jobs()[0].progress().errors
+    );
+    assert_eq!(
+        fs::metadata(b.join("secret.txt")).unwrap().permissions().mode() & 0o777,
+        0
+    );
+    fs::set_permissions(b.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(b.join("secret.txt")).unwrap(), b"secret");
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_unreadable_file_reports_error_and_keeps_everything() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    if !permissions_enforced(t.path()) {
+        return;
+    }
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    for d in [&a, &b] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(a.join("secret.txt"), b"secret").unwrap();
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(a.join("good.txt"), b"good").unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start_spec(JobSpec::new(
+        JobKind::Copy,
         vec![a.join("secret.txt"), a.join("good.txt")],
         Some(b.clone()),
         opts(Conflict::Rename),
     ));
     wait(&m);
-    // Недоступный файл остаётся на месте, остальное перенесено.
-    assert!(a.join("secret.txt").exists());
-    assert!(!m.jobs()[0].progress().errors.is_empty());
     assert_eq!(fs::read(b.join("good.txt")).unwrap(), b"good");
-    // Папка только для чтения: ошибка, источник цел.
+    assert!(a.join("secret.txt").exists());
+    assert!(!b.join("secret.txt").exists());
+    assert!(!m.jobs()[0].progress().errors.is_empty());
+    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_to_read_only_destination_reports_error_and_keeps_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    if !permissions_enforced(t.path()) {
+        return;
+    }
+    let a = t.path().join("a");
+    let ro = t.path().join("ro");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&ro).unwrap();
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
     fs::write(a.join("more.txt"), b"more").unwrap();
+    let mut m = JobManager::new(|| {});
     m.start_spec(JobSpec::new(
         JobKind::Move,
         vec![a.join("more.txt")],
@@ -871,7 +926,6 @@ fn unreadable_file_and_read_only_destination_report_errors_and_keep_everything()
     assert_eq!(fs::read(a.join("more.txt")).unwrap(), b"more");
     assert!(!m.jobs().last().unwrap().progress().errors.is_empty());
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(a.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 #[test]

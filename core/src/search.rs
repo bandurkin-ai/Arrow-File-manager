@@ -13,15 +13,15 @@ pub const MAX_RESULTS: usize = 5000;
 /// Шаблон имени без учёта регистра: подстрока, либо маска с `*` и `?`.
 pub struct NameMatcher {
     pattern: Vec<char>,
-    wildcard: bool,
+    literal: Option<String>,
 }
 
 impl NameMatcher {
     pub fn new(query: &str) -> Self {
         let q = query.trim().to_lowercase();
         Self {
-            wildcard: q.contains(['*', '?']),
             pattern: q.chars().collect(),
+            literal: (!q.contains(['*', '?'])).then_some(q),
         }
     }
 
@@ -30,12 +30,10 @@ impl NameMatcher {
     }
 
     pub fn matches(&self, name: &str) -> bool {
-        let name: Vec<char> = name.to_lowercase().chars().collect();
-        if self.wildcard {
-            return glob(&self.pattern, &name);
+        if let Some(literal) = &self.literal {
+            return literal.is_empty() || name.to_lowercase().contains(literal);
         }
-        let n = self.pattern.len();
-        n == 0 || name.windows(n).any(|w| w == self.pattern.as_slice())
+        glob(&self.pattern, &name.to_lowercase().chars().collect::<Vec<_>>())
     }
 }
 

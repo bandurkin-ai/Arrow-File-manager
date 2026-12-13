@@ -59,6 +59,8 @@ pub enum Cmd {
     Disconnect,
     Tools,
     SyncDirs,
+    Workspaces,
+    Duplicates,
     DiskUsage,
     Pack,
     Unpack,
@@ -145,6 +147,8 @@ pub const COMMANDS: &[CmdInfo] = &[
         "Ctrl+Shift+,",
         "appearance zoom font scale size масштаб шрифт размер плотность dpi крупнее мельче"
     ),
+    cmd!(Duplicates, "Найти дубликаты файлов", COPY, "", "duplicates одинаковые файлы поиск копий"),
+    cmd!(Workspaces, "Рабочие пространства", FOLDERS, "", "наборы вкладок рабочие области workspaces tabs"),
     cmd!(
         SyncDirs,
         "Синхронизировать папки левой и правой панели",
@@ -446,7 +450,11 @@ pub const BINDINGS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::COMMAND, Key::I, Cmd::InvertSelection),
     (Modifiers::COMMAND, Key::D, Cmd::ClearSelection),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Cmd::CopyPath),
-    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Backtick, Cmd::ExternalTerminal),
+    (
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Key::Backtick,
+        Cmd::ExternalTerminal,
+    ),
     (Modifiers::COMMAND, Key::Backtick, Cmd::Terminal),
     (Modifiers::COMMAND, Key::Home, Cmd::Home),
     (Modifiers::COMMAND, Key::B, Cmd::Favorite),

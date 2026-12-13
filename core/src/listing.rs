@@ -197,23 +197,26 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 /// Сортирует: каталоги всегда сверху.
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
-    entries.sort_by(|a, b| {
-        let dirs = b.is_dir.cmp(&a.is_dir);
-        if dirs != Ordering::Equal {
-            return dirs;
-        }
-        let ord = match key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
-            SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| natural_cmp(&a.name, &b.name)),
-            SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
-            SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
-        };
-        if descending {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
+    entries.sort_by(|a, b| compare_entries(a, b, key, descending));
+}
+
+/// Общий порядок для списка и фоновой сортировки индексов панели.
+pub fn compare_entries(a: &Entry, b: &Entry, key: SortKey, descending: bool) -> Ordering {
+    let dirs = b.is_dir.cmp(&a.is_dir);
+    if dirs != Ordering::Equal {
+        return dirs;
+    }
+    let ord = match key {
+        SortKey::Name => natural_cmp(&a.name, &b.name),
+        SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| natural_cmp(&a.name, &b.name)),
+        SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
+        SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
 }
 
 #[cfg(test)]

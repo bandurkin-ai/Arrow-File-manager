@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::search::NameMatcher;
+use serde::{Deserialize, Serialize};
 
 /// Разница во времени изменения, которую не считаем разницей: FAT/exFAT хранят время с шагом 2 с.
 pub const TIME_TOLERANCE: Duration = Duration::from_secs(2);
@@ -24,7 +25,7 @@ pub const TIME_TOLERANCE: Duration = Duration::from_secs(2);
 const MAX_DEPTH: usize = 64;
 
 /// Как сравнивать.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CmpOptions {
     /// Заходить во вложенные папки.
     pub subdirs: bool,
@@ -109,7 +110,7 @@ impl SyncAction {
 }
 
 /// Направление синхронизации.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Mode {
     /// В обе стороны: новое и недостающее — туда, где его нет; ничего не удаляется.
     #[default]
@@ -229,19 +230,29 @@ fn mask_ok(masks: &[Mask], name: &str) -> bool {
 }
 
 /// Содержимое одной папки: имя → (путь, метаданные без перехода по ссылкам).
-fn read_side(dir: &Path) -> BTreeMap<String, (PathBuf, fs::Metadata)> {
+fn read_side(dir: &Path) -> io::Result<BTreeMap<String, (PathBuf, fs::Metadata)>> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    // Неполный список нельзя считать пустой папкой при зеркальной синхронизации.
+    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
+    for e in fs::read_dir(dir).map_err(context)? {
+        let e = e.map_err(context)?;
+        let name = e.file_name().into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Не удалось прочитать имя в {}", dir.display()),
+            )
+        })?;
         let path = e.path();
-        if let Ok(md) = fs::symlink_metadata(&path) {
-            out.insert(key(&name), (path, md));
+        let md =
+            fs::symlink_metadata(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        if out.insert(key(&name), (path, md)).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Неоднозначное имя в {}: {name}", dir.display()),
+            ));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Ключ имени: в Windows регистр не важен, `Фото` и `фото` — одна папка.
@@ -376,6 +387,18 @@ pub fn compare(
             "В обеих панелях одна и та же папка",
         ));
     }
+    let lc = fs::canonicalize(left)?;
+    let rc = fs::canonicalize(right)?;
+    if lc.starts_with(&rc)
+        || rc.starts_with(&lc)
+        || lc.ancestors().skip(1).any(|p| crate::sys::same_file(p, &rc))
+        || rc.ancestors().skip(1).any(|p| crate::sys::same_file(p, &lc))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Нельзя синхронизировать папку с её подпапкой",
+        ));
+    }
     let masks = mask_list(&opts.mask);
     let mut out = Vec::new();
     walk(left, right, "", opts, &masks, cancel, counter, 0, &mut out)?;
@@ -404,7 +427,7 @@ fn walk(
             prefix.to_string()
         };
     }
-    let (ls, rs) = (read_side(ldir), read_side(rdir));
+    let (ls, rs) = (read_side(ldir)?, read_side(rdir)?);
     let mut keys: Vec<&String> = ls.keys().chain(rs.keys()).collect();
     keys.sort();
     keys.dedup();
