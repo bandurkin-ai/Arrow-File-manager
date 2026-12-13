@@ -143,6 +143,8 @@ pub struct Options {
     pub quick_view: bool,
     /// Поставить курсор левой панели на файл с этим именем.
     pub select: Option<String>,
+    /// Демо для скриншота: фильтр в правой панели.
+    pub filter: Option<String>,
     /// Сразу посчитать размеры папок и отсортировать по размеру.
     pub measure: bool,
     /// Сразу открыть диалог Robocopy.
@@ -326,6 +328,8 @@ pub struct StrelaApp {
     frame: u64,
     screenshot: Option<PathBuf>,
     favorites: Vec<PathBuf>,
+    /// Перетаскиваемая закладка (индекс в `favorites`).
+    fav_drag: Option<usize>,
     split: f32,
     zoom: f32,
     view: theme::View,
@@ -492,6 +496,9 @@ impl StrelaApp {
         if let Some(name) = &opts.select {
             sides[0].tabs[sides[0].cur].select_name(name);
         }
+        if let Some(f) = &opts.filter {
+            sides[1].tabs[sides[1].cur].set_filter(f.clone());
+        }
         // Незавершённые задания и журнал — в папке данных; скриншоты CI их не трогают.
         let mut jobs = JobManager::new(move || repaint.request_repaint());
         if opts.screenshot.is_none() {
@@ -509,6 +516,7 @@ impl StrelaApp {
             light: false,
             quick_view: false,
             select: None,
+            filter: None,
             measure: false,
             robocopy: false,
             tools: None,
@@ -571,6 +579,7 @@ impl StrelaApp {
             frame: 0,
             screenshot: opts.screenshot,
             favorites: saved.favorites,
+            fav_drag: None,
             split,
             zoom,
             view,
@@ -1707,12 +1716,17 @@ impl StrelaApp {
     }
 
     fn favorites_bar(&mut self, ui: &mut Ui) {
+        if self.favorites.is_empty() {
+            self.fav_drag = None;
+        }
         enum Act {
             Go(usize, PathBuf),
             Remove(usize),
             Shift(usize, isize),
+            Move(usize, usize),
         }
         let mut act = None;
+        let mut rects: Vec<egui::Rect> = Vec::new();
         egui::Panel::top("favs")
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
@@ -1740,6 +1754,7 @@ impl StrelaApp {
                     }
                     let a = self.active;
                     let n = self.favorites.len();
+                    let dragging = self.fav_drag.filter(|d| *d < n);
                     for (k, p) in self.favorites.iter().enumerate() {
                         let exists = self.volumes.favorite_alive(p);
                         let current = self.panels[a].path == *p;
@@ -1752,8 +1767,13 @@ impl StrelaApp {
                         };
                         let icon_c = if exists { theme::folder() } else { theme::text_faint() };
                         let text = theme::icon_job(ic::FOLDER_SIMPLE, &folder_name(p), 12.5, icon_c, tc);
-                        let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 24.0));
-                        b = if current {
+                        let mut b = egui::Button::new(text)
+                            .min_size(egui::vec2(0.0, 24.0))
+                            .sense(egui::Sense::click_and_drag());
+                        b = if dragging == Some(k) {
+                            b.fill(theme::surface_3())
+                                .stroke(egui::Stroke::new(1.0, theme::accent()))
+                        } else if current {
                             b.fill(theme::surface_3())
                         } else {
                             b.fill(theme::surface())
@@ -1762,10 +1782,16 @@ impl StrelaApp {
                         if k < 9 {
                             tip.push_str(&format!("\nCtrl+{} · средняя кнопка — в другой панели", k + 1));
                         }
+                        tip.push_str("\nПеретащите, чтобы поменять порядок");
                         if !exists {
                             tip.push_str("\nПапка недоступна");
                         }
-                        let r = ui.add(b).on_hover_text(tip);
+                        let r = ui.add(b);
+                        rects.push(r.rect);
+                        if r.drag_started_by(egui::PointerButton::Primary) {
+                            self.fav_drag = Some(k);
+                        }
+                        let r = if dragging.is_some() { r } else { r.on_hover_text(tip) };
                         if r.clicked() {
                             act = Some(Act::Go(a, p.clone()));
                         }
@@ -1830,6 +1856,30 @@ impl StrelaApp {
                             }
                         });
                     }
+                    if let Some(from) = dragging {
+                        // Куда встанет закладка: перед ближайшей кнопкой или после неё.
+                        let pos = ui.input(|i| i.pointer.interact_pos());
+                        let target = pos.and_then(|pos| fav_drop_slot(&rects, pos));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if let Some(slot) = target.filter(|s| *s != from && *s != from + 1) {
+                            let x = if slot < rects.len() {
+                                rects[slot].left() - 3.0
+                            } else {
+                                rects[slot - 1].right() + 3.0
+                            };
+                            let r = rects[slot.min(rects.len() - 1)];
+                            ui.painter().line_segment(
+                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                                egui::Stroke::new(2.0, theme::accent()),
+                            );
+                        }
+                        if ui.input(|i| !i.pointer.primary_down()) {
+                            self.fav_drag = None;
+                            if let Some(slot) = target {
+                                act = Some(Act::Move(from, slot));
+                            }
+                        }
+                    }
                 });
             });
         let ctx = ui.ctx().clone();
@@ -1849,6 +1899,7 @@ impl StrelaApp {
                 let j = (k as isize + d) as usize;
                 self.favorites.swap(k, j);
             }
+            Some(Act::Move(from, slot)) => fav_move(&mut self.favorites, from, slot),
             None => {}
         }
     }
@@ -2314,6 +2365,10 @@ impl StrelaApp {
                 for a in acts {
                     match a {
                         PanelAction::Activate => self.active = k,
+                        PanelAction::History(pos) => {
+                            self.active = k;
+                            self.panels[k].go_history(ui.ctx(), pos);
+                        }
                         PanelAction::Cmd(c) => {
                             self.active = k;
                             self.run(ui.ctx(), c);
@@ -4282,6 +4337,26 @@ mod tests {
     use super::*;
     use egui::{pos2, Rect};
 
+    #[test]
+    fn favorites_reorder() {
+        let mv = |from, slot| {
+            let mut v = vec![0, 1, 2, 3];
+            fav_move(&mut v, from, slot);
+            v
+        };
+        assert_eq!(mv(0, 4), [1, 2, 3, 0]);
+        assert_eq!(mv(3, 0), [3, 0, 1, 2]);
+        assert_eq!(mv(1, 3), [0, 2, 1, 3]);
+        assert_eq!(mv(2, 2), [0, 1, 2, 3]);
+        assert_eq!(mv(2, 3), [0, 1, 2, 3]);
+        let rects: Vec<Rect> = (0..3)
+            .map(|k| Rect::from_min_size(pos2(k as f32 * 100.0, 0.0), egui::vec2(90.0, 24.0)))
+            .collect();
+        assert_eq!(fav_drop_slot(&rects, pos2(10.0, 10.0)), Some(0));
+        assert_eq!(fav_drop_slot(&rects, pos2(80.0, 10.0)), Some(1));
+        assert_eq!(fav_drop_slot(&rects, pos2(500.0, 10.0)), Some(3));
+    }
+
     fn slots() -> Vec<DropSlot> {
         vec![
             (
@@ -4329,4 +4404,24 @@ mod tests {
         let src = [PathBuf::from("/b/inner")];
         assert_eq!(drop_target(pos2(150.0, 50.0), &slots(), &src), None);
     }
+}
+
+/// Слот вставки (0..=len) для перетаскиваемой закладки: перед ближайшей
+/// к курсору кнопкой или после неё. Кнопки могут переноситься на вторую строку.
+fn fav_drop_slot(rects: &[egui::Rect], pos: egui::Pos2) -> Option<usize> {
+    let (k, r) = rects
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.distance_sq_to_pos(pos).total_cmp(&b.distance_sq_to_pos(pos)))?;
+    Some(if pos.x < r.center().x { k } else { k + 1 })
+}
+
+/// Переносит элемент `from` в слот `slot` (слот считается до удаления элемента).
+fn fav_move<T>(v: &mut Vec<T>, from: usize, slot: usize) {
+    if from >= v.len() || slot > v.len() || slot == from || slot == from + 1 {
+        return;
+    }
+    let item = v.remove(from);
+    let to = if slot > from { slot - 1 } else { slot };
+    v.insert(to, item);
 }

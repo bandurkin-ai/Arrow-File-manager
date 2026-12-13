@@ -105,6 +105,7 @@ jobs:
           Shot @('--palette') 'screenshot-palette'
           Shot @('--light', '--measure') 'screenshot-light-sizes'
           Shot @('--quick-view', '--select', 'README.md') 'screenshot-quick-view'
+          Shot @('--filter', '*.md; *.toml') 'screenshot-filter'
           Shot @('--robocopy', '--select', 'Фото 2026') 'screenshot-robocopy'
           Shot @('--tools', '17') 'screenshot-tools'
           Shot @('--sync') 'screenshot-sync'

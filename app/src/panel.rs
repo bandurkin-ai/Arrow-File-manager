@@ -137,6 +137,8 @@ pub enum PanelAction {
     DragStart,
     /// Открыть папку в новой вкладке (средняя кнопка).
     OpenInTab(PathBuf),
+    /// Переход к записи истории (из меню стрелок назад/вперёд).
+    History(usize),
 }
 
 fn parent_entry(parent: &Path) -> Entry {
@@ -535,12 +537,13 @@ impl Panel {
     }
 
     fn rebuild_view(&mut self) {
-        let f = self.filter.to_lowercase();
+        let f = strela_core::search::NameFilter::new(&self.filter);
+        let any = self.filter.trim().is_empty();
         self.view = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| f.is_empty() || e.name == ".." || e.name.to_lowercase().contains(&f))
+            .filter(|(_, e)| any || e.name == ".." || f.matches(&e.name))
             .map(|(i, _)| i)
             .collect();
         self.cursor = self.cursor.min(self.view.len().saturating_sub(1));
@@ -991,6 +994,130 @@ impl Panel {
         self.scroll_to_cursor = true;
     }
 
+    /// Можно ли сейчас назад / вперёд по истории.
+    fn can_go(&self) -> (bool, bool) {
+        if self.is_virtual() {
+            return (true, false);
+        }
+        (self.hist_pos > 0, self.hist_pos + 1 < self.history.len())
+    }
+
+    /// Переход к записи истории под номером `pos`.
+    pub fn go_history(&mut self, ctx: &egui::Context, pos: usize) {
+        if self.is_virtual() || pos >= self.history.len() || pos == self.hist_pos {
+            return;
+        }
+        self.hist_pos = pos;
+        let p = self.history[pos].clone();
+        self.go(ctx, p, None, false);
+    }
+
+    /// Правый клик по стрелке — список папок назад (или вперёд) по истории.
+    fn history_menu(&self, r: &egui::Response, back: bool, actions: &mut Vec<PanelAction>) {
+        if self.is_virtual() {
+            return;
+        }
+        let items: Vec<usize> = if back {
+            (0..self.hist_pos).rev().take(15).collect()
+        } else {
+            (self.hist_pos + 1..self.history.len()).take(15).collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        r.context_menu(|ui| {
+            for k in items {
+                let p = &self.history[k];
+                let name = p
+                    .file_name()
+                    .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let b = ui.button(theme::icon_job(
+                    egui_phosphor::regular::FOLDER_SIMPLE,
+                    &name,
+                    13.0,
+                    theme::folder(),
+                    theme::text(),
+                ));
+                if b.on_hover_text(p.display().to_string()).clicked() {
+                    actions.push(PanelAction::History(k));
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    /// Поле фильтра в шапке панели, справа от пути.
+    fn header_filter(&mut self, ui: &mut Ui, id: &str, width: f32) {
+        use egui_phosphor::regular as ic;
+        let active = !self.filter.is_empty();
+        let edit_id = egui::Id::unique((id, "filter"));
+        let mut f = self.filter.clone();
+        let frame_c = if active { theme::accent() } else { theme::border() };
+        egui::Frame::new()
+            .fill(theme::surface())
+            .stroke(Stroke::new(1.0, frame_c))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin {
+                left: 6,
+                right: 4,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(width - 10.0);
+                ui.set_height(24.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let icon_c = if active { theme::accent() } else { theme::text_faint() };
+                    ui.label(theme::icon(ic::FUNNEL).size(theme::fs(13.0)).color(icon_c));
+                    let clear_w = if active { 18.0 } else { 0.0 };
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut f)
+                            .id(edit_id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Фильтр")
+                            .margin(egui::Margin::ZERO)
+                            .vertical_align(egui::Align::Center)
+                            .min_size(egui::vec2(0.0, 22.0))
+                            .desired_width((ui.available_width() - clear_w).max(20.0)),
+                    );
+                    let r = r.on_hover_text(
+                        "Фильтр по имени (Ctrl+F): часть имени или маски «*.rs; *.toml»\nEsc — сбросить",
+                    );
+                    if self.focus_filter {
+                        r.request_focus();
+                        self.focus_filter = false;
+                    }
+                    if r.has_focus() {
+                        let (esc, down, enter) = ui.input(|i| {
+                            (
+                                i.key_pressed(Key::Escape),
+                                i.key_pressed(Key::ArrowDown),
+                                i.key_pressed(Key::Enter),
+                            )
+                        });
+                        if esc {
+                            f.clear();
+                            r.surrender_focus();
+                        } else if down || enter {
+                            r.surrender_focus();
+                        }
+                    }
+                    if active {
+                        let x = egui::Button::new(theme::icon(ic::X).size(theme::fs(12.0)).color(theme::text_dim()))
+                            .frame(false)
+                            .min_size(egui::vec2(16.0, 16.0));
+                        if ui.add(x).on_hover_text("Сбросить фильтр (Esc)").clicked() {
+                            f.clear();
+                        }
+                    }
+                });
+            });
+        if f != self.filter {
+            self.set_filter(f);
+        }
+    }
+
     pub fn open_filter(&mut self) {
         self.filter_open = true;
         self.focus_filter = true;
@@ -1261,8 +1388,9 @@ impl Panel {
                     } else {
                         0.0
                     };
-                    // Справа: копировать путь, звезда, новая вкладка.
-                    let right_w = 84.0 + copied_w;
+                    // Справа: фильтр, назад/вперёд, копировать путь, звезда, новая вкладка.
+                    let filter_w = ((ui.available_width() - 200.0) * 0.35).clamp(80.0, 200.0);
+                    let right_w = 84.0 + 56.0 + filter_w + 8.0 + copied_w;
 
                     // Хлебные крошки.
                     let crumbs: Vec<PathBuf> = self.cur().ancestors().map(Path::to_path_buf).collect();
@@ -1318,6 +1446,43 @@ impl Panel {
                         self.open_path_edit();
                     }
                     rest.on_hover_text("Ввести путь (Ctrl+L)");
+                    self.header_filter(ui, id, filter_w);
+                    ui.add_space(6.0);
+                    let (can_back, can_fwd) = self.can_go();
+                    let nav = |ui: &mut Ui, icon: &str, tip: &str, on: bool| {
+                        let c = if on {
+                            theme::text_dim()
+                        } else {
+                            theme::text_faint().gamma_multiply(0.5)
+                        };
+                        ui.add_enabled(
+                            on,
+                            egui::Button::new(theme::icon(icon).size(theme::fs(15.0)).color(c))
+                                .frame(false)
+                                .min_size(egui::vec2(26.0, 26.0)),
+                        )
+                        .on_hover_text(tip)
+                    };
+                    let rb = nav(
+                        ui,
+                        ic::CARET_LEFT,
+                        "Назад (Alt+←, кнопка мыши X1)\nПравый клик — история",
+                        can_back,
+                    );
+                    if rb.clicked() {
+                        actions.push(PanelAction::Cmd(Cmd::Back));
+                    }
+                    self.history_menu(&rb, true, actions);
+                    let rf = nav(
+                        ui,
+                        ic::CARET_RIGHT,
+                        "Вперёд (Alt+→, кнопка мыши X2)\nПравый клик — история",
+                        can_fwd,
+                    );
+                    if rf.clicked() {
+                        actions.push(PanelAction::Cmd(Cmd::Forward));
+                    }
+                    self.history_menu(&rf, false, actions);
                     if copied {
                         ui.label(RichText::new(COPIED_TEXT).font(copied_font).color(theme::success()));
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
@@ -1587,7 +1752,7 @@ impl Panel {
         }
     }
 
-    fn footer(&mut self, ui: &mut Ui, id: &str, _actions: &mut Vec<PanelAction>) {
+    fn footer(&mut self, ui: &mut Ui, _id: &str, _actions: &mut Vec<PanelAction>) {
         let rect = ui.available_rect_before_wrap();
         ui.painter()
             .line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, theme::border()));
@@ -1599,42 +1764,6 @@ impl Panel {
                 bottom: 6,
             })
             .show(ui, |ui| {
-                if self.filter_open {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::icon(egui_phosphor::regular::FUNNEL).color(theme::accent()));
-                        let mut f = self.filter.clone();
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut f)
-                                .id(egui::Id::unique((id, "filter")))
-                                .hint_text("Фильтр по имени…  Esc — сбросить")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if self.focus_filter {
-                            r.request_focus();
-                            self.focus_filter = false;
-                        }
-                        if f != self.filter {
-                            self.set_filter(f);
-                        }
-                        if r.has_focus() {
-                            let (esc, down, enter) = ui.input(|i| {
-                                (
-                                    i.key_pressed(Key::Escape),
-                                    i.key_pressed(Key::ArrowDown),
-                                    i.key_pressed(Key::Enter),
-                                )
-                            });
-                            if esc {
-                                self.filter_open = false;
-                                self.set_filter(String::new());
-                                r.surrender_focus();
-                            } else if down || enter {
-                                r.surrender_focus();
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
                 let (dirs, files, marked, size) = self.stats();
                 ui.horizontal(|ui| {
                     let t = if marked > 0 {

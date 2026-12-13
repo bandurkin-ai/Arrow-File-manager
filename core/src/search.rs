@@ -39,6 +39,26 @@ impl NameMatcher {
     }
 }
 
+/// Фильтр панели: подстрока или несколько масок через `;`, `,` или пробел
+/// (`*.rs; *.toml`). Подстрока может содержать пробелы.
+pub struct NameFilter(Vec<NameMatcher>);
+
+impl NameFilter {
+    pub fn new(query: &str) -> Self {
+        let q = query.trim();
+        if q.contains(['*', '?']) {
+            let parts = q.split([';', ',', ' ']).filter(|p| !p.trim().is_empty());
+            Self(parts.map(NameMatcher::new).collect())
+        } else {
+            Self(vec![NameMatcher::new(q)])
+        }
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        self.0.iter().any(|m| m.matches(name))
+    }
+}
+
 /// Сопоставление с маской целиком: `*` — любая последовательность, `?` — один символ.
 fn glob(pat: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
@@ -160,6 +180,15 @@ mod tests {
         let m = NameMatcher::new("ОТЧ");
         assert!(m.matches("Годовой отчёт.docx"));
         assert!(!m.matches("budget.xlsx"));
+    }
+
+    #[test]
+    fn panel_filter_masks() {
+        let f = NameFilter::new("*.rs; *.TOML");
+        assert!(f.matches("main.rs") && f.matches("Cargo.toml"));
+        assert!(!f.matches("README.md"));
+        assert!(NameFilter::new("имя файла").matches("Моё Имя Файла.txt"));
+        assert!(NameFilter::new("").matches("x"));
     }
 
     #[test]
