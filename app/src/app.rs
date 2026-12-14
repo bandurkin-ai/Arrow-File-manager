@@ -614,7 +614,7 @@ impl StrelaApp {
             }
         }
         jobs.set_max_parallel(saved.ops.parallel_limit());
-        let pending = jobs.pending();
+        let pending = jobs.store().map(Store::pending_result).transpose();
         let demo = Options {
             left: None,
             right: None,
@@ -728,8 +728,14 @@ impl StrelaApp {
             editor_on_start: opts.editor,
             editor_find: opts.editor_find,
         };
-        if !pending.is_empty() {
-            app.open_dialog(Dialog::Resume(pending));
+        match pending {
+            Ok(Some(list)) if !list.is_empty() => app.open_dialog(Dialog::Resume(list)),
+            Err(e) => app.toast(
+                &cc.egui_ctx,
+                format!("Не удалось прочитать незавершённые задания: {e}"),
+                true,
+            ),
+            _ => {}
         }
         if app.screenshot.is_none() {
             if let Some(report) = strela_core::journal::data_dir().and_then(|d| crate::crash::take_report(&d)) {
@@ -1454,36 +1460,16 @@ impl StrelaApp {
             self.toast(ctx, "Отменять нечего", false);
             return;
         };
+        if matches!(e.op, UndoOp::Copy(_) | UndoOp::Move(_)) {
+            match self.jobs.undo_transfer(e, self.ops.options()) {
+                Ok(_) => self.toast(ctx, "Проверяю файлы и отменяю операцию…", false),
+                Err(err) => self.toast(ctx, err.to_string(), true),
+            }
+            return;
+        }
         let res: Result<String, String> = match e.op {
             UndoOp::Rename(pairs) => strela_core::undo::undo_rename(&pairs).map(|_| "Имена возвращены".into()),
-            UndoOp::Move(pairs) => {
-                let pairs: Vec<_> = pairs
-                    .into_iter()
-                    .filter(|(now, _)| now.symlink_metadata().is_ok())
-                    .collect();
-                if pairs.is_empty() {
-                    Err("перенесённого уже нет на месте".into())
-                } else {
-                    let dest = pairs[0].1.parent().map(Path::to_path_buf);
-                    let mut spec = JobSpec::new(JobKind::Move, Vec::new(), dest, self.ops.options());
-                    // Назад — строго по прежним путям, вне очереди.
-                    spec.opts.conflict = Conflict::Rename;
-                    spec.opts.immediate = true;
-                    spec.sources = pairs.iter().map(|p| p.0.clone()).collect();
-                    spec.pairs = Some(pairs);
-                    self.jobs.start_spec(spec);
-                    Ok("Возвращаю на место".into())
-                }
-            }
-            UndoOp::Copy(created) => {
-                let left: Vec<PathBuf> = created.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
-                if left.is_empty() {
-                    Err("копий уже нет".into())
-                } else {
-                    self.jobs.start(JobKind::Trash, left, None, Conflict::Rename);
-                    Ok("Копии — в корзину".into())
-                }
-            }
+            UndoOp::Move(_) | UndoOp::Copy(_) => unreachable!(),
             UndoOp::Trash(paths) => {
                 strela_core::undo::restore_from_trash(&paths).map(|n| format!("Восстановлено из корзины: {n}"))
             }
@@ -3836,7 +3822,7 @@ impl StrelaApp {
                 Dialog::Resume(list) => match ops_ui::resume_ui(ui, list) {
                     Some(true) => confirm = true,
                     Some(false) => {
-                        self.jobs.discard_pending(std::mem::take(list));
+                        if let Err(e)=self.jobs.discard_pending(std::mem::take(list)){self.toast(ctx,e.to_string(),true);}
                         keep = false;
                     }
                     None => {}
@@ -4341,7 +4327,10 @@ impl eframe::App for StrelaApp {
                 if let Some(store) = self.jobs.store() {
                     let status = if error { "сбой: " } else { "" };
                     let time = strela_core::format_time(Some(std::time::SystemTime::now()));
-                    store.log(&[format!("{time} | Резервное копирование | {status}{message}")]);
+                    if let Err(e) = store.log(&[format!("{time} | Резервное копирование | {status}{message}")])
+                    {
+                        self.toast(ctx, format!("Ошибка записи журнала: {e}"), true);
+                    }
                 }
                 self.toast(ctx, message, error);
                 if !error {
@@ -4439,9 +4428,7 @@ impl eframe::App for StrelaApp {
                 });
             }
         }
-        for (title, op) in self.jobs.take_undo() {
-            self.undo.push(title, op);
-        }
+        self.jobs.drain_undo_into(&mut self.undo);
         let now = ctx.input(|i| i.time);
         let finished = self.jobs.take_finished();
         if !finished.is_empty() {

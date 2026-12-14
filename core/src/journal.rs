@@ -1,7 +1,7 @@
 //! Журнал операций (текстовый файл) и незавершённые задания — для продолжения после сбоя.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -92,91 +92,91 @@ impl Store {
     }
 
     pub fn pending(&self) -> Vec<Pending> {
+        self.pending_result().unwrap_or_default()
+    }
+
+    /// Read failures must not be treated as an empty journal by mutations.
+    pub fn pending_result(&self) -> io::Result<Vec<Pending>> {
         let _g = self.lock.lock().unwrap();
         self.read_pending()
     }
 
-    fn read_pending(&self) -> Vec<Pending> {
+    fn read_pending(&self) -> io::Result<Vec<Pending>> {
         if !self.enabled() {
-            return Vec::new();
+            return Err(io::Error::other("Не удалось открыть слот журнала заданий"));
         }
-        let Ok(bytes) = fs::read(self.pending_path()) else {
-            return Vec::new();
+        let bytes = match fs::read(self.pending_path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(list) => list,
-            Err(_) => {
-                // Испорченный файл не затираем: откладываем для разбора.
-                let mut bad = self.pending_path().into_os_string();
-                bad.push(".bad");
-                let _ = fs::rename(self.pending_path(), bad);
-                Vec::new()
-            }
-        }
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    fn write_pending(&self, list: &[Pending]) {
+    fn write_pending(&self, list: &[Pending]) -> io::Result<()> {
         if !self.enabled() {
-            return;
+            return Err(io::Error::other("Не удалось открыть слот журнала заданий"));
         }
-        let _ = fs::create_dir_all(&self.dir);
-        if list.is_empty() {
-            let _ = fs::remove_file(self.pending_path());
-            return;
-        }
-        // Пишем во временный файл и переименовываем: при сбое старый список не портится.
-        let mut tmp = self.pending_path().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        if let Ok(b) = serde_json::to_vec_pretty(list) {
-            if fs::write(&tmp, b).is_ok() {
-                let _ = fs::rename(&tmp, self.pending_path());
-            }
-        }
+        fs::create_dir_all(&self.dir)?;
+        let bytes = serde_json::to_vec_pretty(list).map_err(io::Error::other)?;
+        atomic_write(&self.pending_path(), &bytes)
     }
 
-    /// Запомнить (или обновить) незавершённое задание.
-    pub fn save(&self, p: Pending) {
+    /// Persist a new record or replace a resumed record in one atomic update.
+    pub fn replace(&self, old_key: u64, p: Pending) -> io::Result<()> {
         let _g = self.lock.lock().unwrap();
-        let mut list = self.read_pending();
-        list.retain(|x| x.key != p.key);
+        let mut list = self.read_pending()?;
+        list.retain(|x| x.key != old_key && x.key != p.key);
         list.push(p);
-        self.write_pending(&list);
+        self.write_pending(&list)
     }
 
-    pub fn remove(&self, key: u64) {
+    pub fn save(&self, p: Pending) -> io::Result<()> {
+        self.replace(p.key, p)
+    }
+
+    pub fn remove(&self, key: u64) -> io::Result<()> {
         let _g = self.lock.lock().unwrap();
-        let mut list = self.read_pending();
+        let mut list = self.read_pending()?;
         let before = list.len();
         list.retain(|x| x.key != key);
         if list.len() != before {
-            self.write_pending(&list);
+            self.write_pending(&list)?;
         }
+        Ok(())
     }
 
-    pub fn clear(&self) {
+    pub fn clear(&self) -> io::Result<()> {
         let _g = self.lock.lock().unwrap();
-        self.write_pending(&[]);
+        self.write_pending(&[])
     }
 
-    /// Дописать строки в журнал операций.
-    pub fn log(&self, lines: &[String]) {
+    /// Append and sync the operation journal; rotation also uses atomic replacement.
+    pub fn log(&self, lines: &[String]) -> io::Result<()> {
         let _g = self.lock.lock().unwrap();
-        let _ = fs::create_dir_all(&self.dir);
+        fs::create_dir_all(&self.dir)?;
+        // All window slots append to the same log; serialize rotation across processes.
+        let log_owner = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join("journal.lock"))?;
+        log_owner.lock()?;
         let path = self.log_path();
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
-            if let Ok(text) = fs::read_to_string(&path) {
-                let cut = text.floor_char_boundary(text.len() / 2);
-                let start = text[cut..].find('\n').map_or(text.len(), |i| cut + i + 1);
-                let _ = fs::write(&path, &text[start..]);
-            }
+            let text = fs::read_to_string(&path)?;
+            let cut = text.floor_char_boundary(text.len() / 2);
+            let start = text[cut..].find('\n').map_or(text.len(), |i| cut + i + 1);
+            atomic_write(&path, text[start..].as_bytes())?;
         }
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-            for l in lines {
-                let _ = f.write_all(l.as_bytes());
-                let _ = f.write_all(b"\n");
-            }
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        for line in lines {
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
         }
+        f.sync_all()?;
+        sync_dir(&self.dir)
     }
 
     /// Последние `n` строк журнала.
@@ -188,6 +188,52 @@ impl Store {
             .map(|s| s.to_string())
             .collect()
     }
+}
+
+/// Sync data before atomic replacement and sync the directory entry afterwards.
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (mut stage, mut f) = crate::staging::LocalStage::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    replace_file(stage.path(), path)?;
+    stage.disarm();
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> io::Result<()> {
+    Ok(()) // Windows replacement uses MOVEFILE_WRITE_THROUGH.
 }
 
 /// Текущее местное время строкой «2026-12-09 07:16:01».
@@ -213,6 +259,60 @@ mod tests {
     use super::*;
     use crate::jobs::{CopyOptions, JobKind};
 
+    fn pending_item(key: u64) -> Pending {
+        Pending {
+            key,
+            title: "test".into(),
+            spec: JobSpec::new(
+                JobKind::Copy,
+                vec!["source".into()],
+                Some("dest".into()),
+                CopyOptions::default(),
+            ),
+        }
+    }
+
+    #[test]
+    fn failed_resume_replacement_preserves_old_pending() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().into());
+        s.save(pending_item(1)).unwrap();
+        let backup = t.path().with_extension("saved");
+        fs::rename(t.path(), &backup).unwrap();
+        fs::write(t.path(), b"blocked").unwrap();
+        assert!(s.replace(1, pending_item(2)).is_err());
+        fs::remove_file(t.path()).unwrap();
+        fs::rename(backup, t.path()).unwrap();
+        assert_eq!(s.pending()[0].key, 1);
+    }
+
+    #[test]
+    fn malformed_pending_is_reported_and_never_overwritten() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().into());
+        fs::write(s.pending_path(), b"broken").unwrap();
+        assert!(s.pending_result().is_err());
+        assert!(s.save(pending_item(1)).is_err());
+        assert_eq!(fs::read(s.pending_path()).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn log_write_errors_are_returned() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().into());
+        fs::create_dir(s.log_path()).unwrap();
+        assert!(s.log(&["entry".into()]).is_err());
+    }
+
+    #[test]
+    fn unavailable_slot_refuses_persistence() {
+        let t = tempfile::tempdir().unwrap();
+        let stores: Vec<_> = (0..SLOTS).map(|_| Store::new(t.path().into())).collect();
+        let extra = Store::new(t.path().into());
+        assert!(extra.save(pending_item(1)).is_err());
+        drop(stores);
+    }
+
     #[test]
     fn rotates_utf8_log_when_midpoint_splits_a_character() {
         let t = tempfile::tempdir().unwrap();
@@ -221,7 +321,7 @@ mod tests {
         body.push_str("\nabc\n");
         assert!(!body.is_char_boundary(body.len() / 2));
         fs::write(s.log_path(), body).unwrap();
-        s.log(&["новая запись".into()]);
+        s.log(&["новая запись".into()]).unwrap();
         assert_eq!(s.log_tail(2), ["abc", "новая запись"]);
     }
 
@@ -240,12 +340,14 @@ mod tests {
             key: 1,
             title: "x".into(),
             spec: spec.clone(),
-        });
+        })
+        .unwrap();
         s.save(Pending {
             key: 2,
             title: "y".into(),
             spec,
-        });
+        })
+        .unwrap();
         // Второе окно при живом первом не видит его задания.
         let second = Store::new(t.path().join("data"));
         assert!(second.pending().is_empty());
@@ -254,11 +356,11 @@ mod tests {
         // После «сбоя» первого окна следующее окно получает его слот и его задания.
         let again = Store::new(t.path().join("data"));
         assert_eq!(again.pending().len(), 2);
-        again.remove(1);
+        again.remove(1).unwrap();
         assert_eq!(again.pending().iter().map(|p| p.key).collect::<Vec<_>>(), [2]);
         let s = again;
-        s.log(&["one".into(), "two".into()]);
-        s.log(&["three".into()]);
+        s.log(&["one".into(), "two".into()]).unwrap();
+        s.log(&["three".into()]).unwrap();
         assert_eq!(s.log_tail(2), ["two", "three"]);
         assert_eq!(now_stamp().len(), 19);
     }

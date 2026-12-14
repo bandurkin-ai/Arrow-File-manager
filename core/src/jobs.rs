@@ -19,9 +19,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::journal::{Pending, Store};
+use crate::staging::LocalStage;
 use crate::sys::{self, move_noreplace, DiskKind};
 use crate::throttle::{Limiter, Scheduler};
-use crate::undo::UndoOp;
+use crate::undo::{FileVersion, Guards, UndoEntry, UndoOp, UndoStack};
 use crate::util::{format_size, unique_name_with};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,12 +146,14 @@ pub struct JobSpec {
     /// (продолжение после сбоя, отмена перемещения). Фоновое удаление: (спрятанное, исходное имя).
     #[serde(default)]
     pub pairs: Option<Vec<(PathBuf, PathBuf)>>,
-    /// Продолжение: файл назначения того же размера и времени считается уже скопированным.
+    /// При продолжении совпадение размера и времени дополнительно проверяется по содержимому.
     #[serde(default)]
     pub resume: bool,
     /// Удаление навсегда в фоне: объекты сразу прячутся и пропадают из списка.
     #[serde(default)]
     pub background: bool,
+    #[serde(default)]
+    pub delete_identities: Vec<Option<(u64, u64)>>,
     /// Повторная попытка для отдельных файлов с ошибкой.
     #[serde(default)]
     pub retry_failed: bool,
@@ -166,6 +169,7 @@ impl JobSpec {
             pairs: None,
             resume: false,
             background: false,
+            delete_identities: Vec::new(),
             retry_failed: false,
         }
     }
@@ -304,6 +308,8 @@ pub struct Finished {
     pub duration: Duration,
 }
 
+type CompletedUndo = (UndoOp, Guards);
+
 pub struct Job {
     pub id: u64,
     pub kind: JobKind,
@@ -319,7 +325,7 @@ pub struct Job {
     limiter: Arc<Limiter>,
     asker: Arc<Asker>,
     sched: Arc<Scheduler>,
-    undo: Arc<Mutex<Option<UndoOp>>>,
+    undo: Arc<Mutex<Option<CompletedUndo>>>,
 }
 
 impl Job {
@@ -490,8 +496,76 @@ impl JobManager {
         self.jobs
             .iter()
             .filter(|j| j.is_finished())
-            .filter_map(|j| j.undo.lock().unwrap().take().map(|op| (j.title.clone(), op)))
+            .filter_map(|j| j.undo.lock().unwrap().take().map(|(op, _)| (j.title.clone(), op)))
             .collect()
+    }
+
+    /// Передаёт стеку также идентификаторы объектов на момент операции.
+    pub fn drain_undo_into(&self, stack: &mut UndoStack) {
+        for j in self.jobs.iter().filter(|j| j.is_finished()) {
+            if let Some((op, versions)) = j.undo.lock().unwrap().take() {
+                stack.push_checked(j.title.clone(), op, versions);
+            }
+        }
+    }
+
+    /// Ctrl+Z выполняет проверку в рабочем потоке непосредственно перед операцией.
+    pub fn undo_transfer(&mut self, entry: UndoEntry, mut opts: CopyOptions) -> io::Result<u64> {
+        let kind = match entry.op {
+            UndoOp::Copy(_) => JobKind::Trash,
+            UndoOp::Move(_) => JobKind::Move,
+            _ => return Err(io::Error::other("Задание не является передачей файлов")),
+        };
+        opts.conflict = Conflict::Rename;
+        let title = format!("Отмена: {}", entry.title);
+        Ok(self.start_custom(kind, title, None, opts, move |ctx| {
+            let guards = entry.guards;
+            match entry.op {
+                UndoOp::Copy(paths) => {
+                    ctx.update(|p| p.total_items = paths.len() as u64);
+                    for (i, path) in paths.iter().enumerate() {
+                        ctx.checkpoint()?;
+                        guards.check(i, path)?;
+                        trash::delete(path).map_err(io::Error::other)?;
+                        ctx.update(|p| p.done_items += 1);
+                    }
+                }
+                UndoOp::Move(pairs) => {
+                    for path in guards.removed_dirs.iter().rev() {
+                        ctx.checkpoint()?;
+                        // Never merge an undo into a directory recreated by somebody else.
+                        fs::create_dir(path)?;
+                    }
+                    if !pairs.is_empty() {
+                        let dest = pairs[0].1.parent().map(Path::to_owned);
+                        let mut spec = JobSpec::new(JobKind::Move, Vec::new(), dest, ctx.opts.clone());
+                        spec.pairs = Some(pairs);
+                        run_copy(
+                            ctx,
+                            &spec,
+                            true,
+                            &|_| Ok(()),
+                            &Mutex::new(None),
+                            &mut Guards::default(),
+                            Some(&guards),
+                        )?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            for (path, id) in guards.created_dirs.iter().rev() {
+                ctx.checkpoint()?;
+                if crate::remove::delete_identity(path) == Some(*id) {
+                    // Remove only empty directories. Foreign additions always stay in place.
+                    if let Err(e) = fs::remove_dir(path) {
+                        if e.kind() != io::ErrorKind::DirectoryNotEmpty {
+                            ctx.error(format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }))
     }
 
     /// Итоги заданий, завершившихся с прошлого вызова.
@@ -533,38 +607,43 @@ impl JobManager {
     /// Продолжить незавершённые задания.
     pub fn resume_pending(&mut self, list: Vec<Pending>) {
         for p in list {
-            if let Some(s) = &self.store {
-                s.remove(p.key);
-            }
             let mut spec = p.spec;
-            if spec.pairs.is_some() {
-                spec.resume = true;
-            }
-            self.start_spec(spec);
+            spec.resume = true;
+            self.start_spec_replacing(spec, Some(p.key));
         }
     }
 
-    /// Отказаться от незавершённых заданий. Спрятанное для фонового удаления возвращается на место.
-    pub fn discard_pending(&self, list: Vec<Pending>) {
+    /// Retain the recovery record if any hidden item could not be restored.
+    pub fn discard_pending(&self, list: Vec<Pending>) -> io::Result<()> {
         for p in list {
-            if p.spec.background {
-                if let Some(pairs) = &p.spec.pairs {
-                    let _ = crate::remove::unhide_all(pairs);
-                }
+            if p.spec.background && !crate::remove::restore_spec(&p.spec).is_empty() {
+                return Err(io::Error::other(
+                    "Не удалось вернуть скрытые объекты. Запись сохранена для восстановления",
+                ));
             }
             if let Some(s) = &self.store {
-                s.remove(p.key);
+                s.remove(p.key)?;
             }
         }
+        Ok(())
     }
 
-    pub fn start_spec(&mut self, mut spec: JobSpec) -> u64 {
+    pub fn start_spec(&mut self, spec: JobSpec) -> u64 {
+        self.start_spec_replacing(spec, None)
+    }
+
+    fn start_spec_replacing(&mut self, mut spec: JobSpec, old_key: Option<u64>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let kind = spec.kind;
-        // Фоновое удаление: сразу прячем, чтобы объекты пропали из списка, даже если задание ждёт очереди.
+        // Persist all rename destinations before moving any source.
         if matches!(kind, JobKind::Delete) && spec.background && spec.pairs.is_none() {
-            spec.pairs = Some(crate::remove::hide_all(&spec.sources));
+            if self.store.is_some() {
+                spec.pairs = Some(crate::remove::plan_hide(&spec.sources));
+                spec.delete_identities = spec.sources.iter().map(|p| crate::remove::delete_identity(p)).collect();
+            } else {
+                spec.background = false;
+            }
         }
         let title = describe(kind, &spec.sources, spec.dest.as_deref());
         let heavy = kind != JobKind::Trash;
@@ -577,7 +656,7 @@ impl JobManager {
         let paused = Arc::new(AtomicBool::new(false));
         let limiter = Arc::new(Limiter::new(spec.opts.speed_limit));
         let asker = Arc::new(Asker::default());
-        let undo: Arc<Mutex<Option<UndoOp>>> = Arc::default();
+        let undo: Arc<Mutex<Option<CompletedUndo>>> = Arc::default();
         let ctx = Ctx {
             progress: progress.clone(),
             cancel: cancel.clone(),
@@ -596,15 +675,40 @@ impl JobManager {
             .unwrap_or(0)
             ^ id;
         let store = self.store.clone();
-        let persist = kind != JobKind::Trash;
+        // A path alone cannot authorize replay of a permanent deletion after a crash.
+        let destructive =
+            kind == JobKind::Wipe || (kind == JobKind::Delete && (!spec.background || spec.pairs.is_none()));
+        let persist = kind != JobKind::Trash && !destructive;
+        let mut setup_error = (destructive && spec.resume).then(|| {
+            io::Error::other("Повтор удаления по старому пути запрещён. Проверьте объекты и запустите удаление заново")
+        });
         if let (Some(s), true) = (&store, persist) {
-            s.save(Pending {
+            let pending = Pending {
                 key,
                 title: title.clone(),
                 spec: spec.clone(),
-            });
+            };
+            if let Err(e) = s.replace(old_key.unwrap_or(key), pending) {
+                setup_error = Some(io::Error::other(format!("Не удалось сохранить задание: {e}")));
+            }
         }
-        if heavy {
+        if setup_error.is_none() && kind == JobKind::Delete && spec.background {
+            if let Some(pairs) = &spec.pairs {
+                let prepared = if spec.resume {
+                    crate::remove::verify_hidden(&spec)
+                } else if spec.delete_identities.iter().any(Option::is_none) {
+                    Err(io::Error::other(
+                        "Не удалось подтвердить идентичность объектов удаления",
+                    ))
+                } else {
+                    crate::remove::hide_planned(pairs).and_then(|()| crate::remove::verify_hidden(&spec))
+                };
+                if let Err(e) = prepared {
+                    setup_error = Some(io::Error::other(format!("Не удалось спрятать объекты: {e}")));
+                }
+            }
+        }
+        if heavy && setup_error.is_none() {
             self.sched.enqueue(id);
         }
         let failed_copy_worker = failed_copy_pairs.clone();
@@ -621,10 +725,15 @@ impl JobManager {
             .name(format!("job-{id}"))
             .spawn(move || {
                 let started = Instant::now();
-                let res = if heavy && !sched.acquire(id, spec.opts.immediate, &ctx.cancel) {
+                let setup_failed = setup_error.is_some();
+                let mut versions = Guards::default();
+                let res = if let Some(e) = setup_error {
+                    ctx.error(e.to_string());
+                    Err(e)
+                } else if heavy && !sched.acquire(id, spec.opts.immediate, &ctx.cancel) {
                     // Отменено, не дождавшись очереди: спрятанное для удаления — вернуть.
-                    if let (true, Some(pairs)) = (spec.background, &spec.pairs) {
-                        for p in crate::remove::unhide_all(pairs) {
+                    if spec.background && spec.pairs.is_some() {
+                        for p in crate::remove::restore_spec(&spec) {
                             ctx.error(format!("Не удалось вернуть прежнее имя: осталось как {}", p.display()));
                         }
                     }
@@ -640,13 +749,20 @@ impl JobManager {
                                 key,
                                 title: title2.clone(),
                                 spec: sp,
-                            });
+                            })?;
                         }
+                        Ok(())
                     };
                     let r = match kind {
-                        JobKind::Copy | JobKind::Move => {
-                            run_copy(&ctx, &spec, kind == JobKind::Move, &save_pairs, &failed_copy_worker)
-                        }
+                        JobKind::Copy | JobKind::Move => run_copy(
+                            &ctx,
+                            &spec,
+                            kind == JobKind::Move,
+                            &save_pairs,
+                            &failed_copy_worker,
+                            &mut versions,
+                            None,
+                        ),
                         JobKind::Trash => crate::remove::run_trash(&ctx, &spec.sources),
                         JobKind::Delete => crate::remove::run_delete(&ctx, &spec),
                         JobKind::Wipe => crate::remove::run_wipe(&ctx, &spec.sources),
@@ -659,7 +775,7 @@ impl JobManager {
                     }
                     r
                 };
-                let state = {
+                let mut state = {
                     let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.paused = false;
@@ -672,12 +788,28 @@ impl JobManager {
                 };
                 if let Ok(Some(op)) = res {
                     if state.state != JobState::Cancelled || matches!(op, UndoOp::Move(_) | UndoOp::Copy(_)) {
-                        *undo2.lock().unwrap() = Some(op);
+                        *undo2.lock().unwrap() = Some((op, versions));
                     }
                 }
                 if let Some(s) = &store {
-                    s.remove(key);
-                    s.log(&journal_lines(&title2, &state, started.elapsed()));
+                    // A failed restoration still needs its durable hidden-to-original mapping.
+                    let hidden_left = spec.background
+                        && spec.pairs.as_ref().is_some_and(|pairs| {
+                            pairs.iter().any(|(hidden, orig)| {
+                                hidden != orig
+                                    && !hidden
+                                        .symlink_metadata()
+                                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                            })
+                        });
+                    if !setup_failed && !hidden_left {
+                        if let Err(e) = s.remove(key) {
+                            state.errors.push(format!("Не удалось завершить запись задания: {e}"));
+                        }
+                    }
+                    if let Err(e) = s.log(&journal_lines(&title2, &state, started.elapsed())) {
+                        state.errors.push(format!("Не удалось записать журнал: {e}"));
+                    }
                 }
                 let mut completed = finished.lock().unwrap();
                 completed.push(Finished {
@@ -767,7 +899,7 @@ impl JobManager {
                 // Паника в сетевом коде не должна ронять окно: задание просто завершается сбоем.
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&ctx)))
                     .unwrap_or_else(|_| Err(io::Error::other("Внутренняя ошибка при передаче")));
-                let state = {
+                let mut state = {
                     let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.state = match res {
@@ -778,7 +910,9 @@ impl JobManager {
                     p
                 };
                 if let Some(s) = &store {
-                    s.log(&journal_lines(&title2, &state, started.elapsed()));
+                    if let Err(e) = s.log(&journal_lines(&title2, &state, started.elapsed())) {
+                        state.errors.push(format!("Не удалось записать журнал: {e}"));
+                    }
                 }
                 let mut completed = finished.lock().unwrap();
                 completed.push(Finished {
@@ -883,7 +1017,7 @@ impl JobManager {
                         });
                     }
                 });
-                let state = {
+                let mut state = {
                     let mut p = ctx.progress.lock().unwrap().clone();
                     p.current.clear();
                     p.file_percent = None;
@@ -902,7 +1036,9 @@ impl JobManager {
                     p
                 };
                 if let Some(s) = &store {
-                    s.log(&journal_lines(&title2, &state, started.elapsed()));
+                    if let Err(e) = s.log(&journal_lines(&title2, &state, started.elapsed())) {
+                        state.errors.push(format!("Не удалось записать журнал: {e}"));
+                    }
                 }
                 let mut completed = finished.lock().unwrap();
                 completed.push(Finished {
@@ -1166,22 +1302,48 @@ fn inside_by_identity(src: &Path, dest: &Path) -> bool {
     dest.ancestors().any(|a| sys::file_id(a).is_some_and(|(x, _)| x == id))
 }
 
-/// Содержимое двух файлов совпадает (xxHash3).
-fn same_content(a: &Path, b: &Path) -> bool {
-    fn hash(p: &Path) -> Option<u128> {
-        use std::io::Read;
-        let mut f = fs::File::open(p).ok()?;
-        let mut h = xxhash_rust::xxh3::Xxh3::new();
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            match f.read(&mut buf).ok()? {
-                0 => break,
-                n => h.update(&buf[..n]),
+/// Побайтовое сравнение с поддержкой отмены, включая восстановление после сбоя.
+fn same_content(ctx: &Ctx, a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        let streams = sys::named_streams(a)?;
+        if streams != sys::named_streams(b)? {
+            return Ok(false);
+        }
+        for stream in streams {
+            let mut left = a.as_os_str().to_owned();
+            let mut right = b.as_os_str().to_owned();
+            left.push(&stream);
+            right.push(stream);
+            if !same_bytes(ctx, Path::new(&left), Path::new(&right))? {
+                return Ok(false);
             }
         }
-        Some(h.digest128())
     }
-    matches!((hash(a), hash(b)), (Some(x), Some(y)) if x == y)
+    same_bytes(ctx, a, b)
+}
+
+fn same_bytes(ctx: &Ctx, a: &Path, b: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let mut a = fs::File::open(a)?;
+    let mut b = fs::File::open(b)?;
+    let size = a.metadata()?.len();
+    if size != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = vec![0; size.clamp(4096, 256 << 10) as usize];
+    let mut right = vec![0; left.len()];
+    loop {
+        ctx.checkpoint()?;
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(b.read(&mut right[..1])? == 0);
+        }
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Решение по конфликту имён.
@@ -1276,6 +1438,7 @@ enum Step {
     },
     /// Уже скопирован (продолжение после сбоя): у перемещения источник можно удалять.
     Done {
+        receipt: Receipt,
         src: PathBuf,
         dst: PathBuf,
         size: u64,
@@ -1293,6 +1456,7 @@ struct Planner<'a> {
     failed_copy_pairs: HashSet<(PathBuf, PathBuf)>,
     /// Имена, уже занятые этим заданием.
     reserved: HashSet<PathBuf>,
+    renamed: Vec<(PathBuf, PathBuf, FileVersion)>,
 }
 
 impl Planner<'_> {
@@ -1316,8 +1480,12 @@ impl Planner<'_> {
         if !self.is_move || self.cross {
             return false;
         }
+        let before = FileVersion::read(src).ok();
         match move_noreplace(src, dst) {
             Ok(()) => {
+                if let Some(v) = before {
+                    self.renamed.push((dst.to_owned(), src.to_owned(), v));
+                }
                 self.ctx.update(|p| {
                     p.done_items += 1;
                     p.total_items += 1;
@@ -1371,8 +1539,17 @@ impl Planner<'_> {
                 }
                 // Продолжение: такой же файл уже в назначении. У перемещения источник потом удаляется —
                 // поэтому сверяем содержимое, а не только размер и время.
-                if self.resume && identical(&smd, &dmd) && (!self.is_move || same_content(src, &dst)) {
+                if self.resume
+                    && smd.is_file()
+                    && dmd.is_file()
+                    && identical(&smd, &dmd)
+                    && same_content(self.ctx, src, &dst)?
+                {
                     self.steps.push(Step::Done {
+                        receipt: Receipt {
+                            source: FileVersion::read(src).ok(),
+                            destination: FileVersion::read(&dst).ok(),
+                        },
                         src: src.to_path_buf(),
                         dst: dst.clone(),
                         size: smd.len(),
@@ -1475,7 +1652,7 @@ fn workers_for(opts: &CopyOptions, src: Option<&Path>, dest: &Path) -> usize {
 }
 
 /// Сохранить выбранные цели (для продолжения после сбоя).
-type SavePairs<'a> = dyn Fn(&[(PathBuf, PathBuf)]) + 'a;
+type SavePairs<'a> = dyn Fn(&[(PathBuf, PathBuf)]) -> io::Result<()> + 'a;
 
 fn run_copy(
     ctx: &Ctx,
@@ -1483,6 +1660,8 @@ fn run_copy(
     is_move: bool,
     save_pairs: &SavePairs<'_>,
     failed_copy_pairs: &Mutex<Option<Vec<(PathBuf, PathBuf)>>>,
+    versions: &mut Guards,
+    undo: Option<&Guards>,
 ) -> io::Result<Option<UndoOp>> {
     let dest = spec
         .dest
@@ -1503,6 +1682,7 @@ fn run_copy(
         steps: Vec::new(),
         failed_copy_pairs: HashSet::new(),
         reserved: HashSet::new(),
+        renamed: Vec::new(),
     };
     // 1. Верхний уровень: выбрать цель для каждого источника.
     let mut decided: HashSet<usize> = HashSet::new();
@@ -1563,17 +1743,25 @@ fn run_copy(
     if spec.retry_failed {
         planner.reserved.extend(pairs.iter().map(|(_, dst)| path_key(dst)));
     } else {
-        save_pairs(&pairs);
+        save_pairs(&pairs)?;
     }
-    let existed: Vec<bool> = pairs.iter().map(|(_, t)| t.symlink_metadata().is_ok()).collect();
 
     // 2. План: что копировать; в пределах тома перемещение — мгновенное переименование.
     for (i, (src, target)) in pairs.iter().enumerate() {
-        if spec.resume && src.symlink_metadata().is_err() {
-            continue; // уже перенесено до сбоя
+        if spec.resume
+            && is_move
+            && src
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && target.symlink_metadata().is_ok()
+        {
+            continue; // Уже перенесено до сбоя.
+        }
+        if let Some(guards) = undo {
+            guards.check(i, src)?;
         }
         match planner.scan(src, target, decided.contains(&i)) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
             // Один недоступный источник не срывает всю задачу.
             Err(e) => ctx.error(format!("{}: {e}", src.display())),
             Ok(()) => {}
@@ -1584,26 +1772,42 @@ fn run_copy(
     let verify = ctx.opts.verify;
     let mut files: Vec<(&Path, &Path, u64, bool)> = Vec::new();
     let mut done_bytes = 0u64;
-    let mut done_srcs: Vec<(&Path, &Path)> = Vec::new();
+    let mut done_srcs = Vec::new();
     // Папки, которые не удалось создать: их источники при перемещении не трогаем.
     let mut failed_dirs: HashSet<&Path> = HashSet::new();
     for step in &planner.steps {
+        if ctx.cancelled() {
+            break;
+        }
         match step {
-            Step::Dir { src, dst } => {
-                if let Err(e) = fs::create_dir_all(dst) {
+            Step::Dir { src, dst } => match fs::create_dir(dst) {
+                Ok(()) => {
+                    if let Some(id) = crate::remove::delete_identity(dst) {
+                        versions.created_dirs.push((dst.clone(), id));
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists && dst.symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                }
+                Err(e) => {
                     ctx.error(format!("{}: {e}", dst.display()));
                     failed_dirs.insert(src);
                 }
-            }
+            },
             Step::File {
                 src,
                 dst,
                 size,
                 replace,
             } => files.push((src, dst, *size, *replace)),
-            Step::Done { src, dst, size } => {
+            Step::Done {
+                src,
+                dst,
+                size,
+                receipt,
+            } => {
                 done_bytes += size;
-                done_srcs.push((src, dst));
+                done_srcs.push((src.as_path(), dst.as_path(), *receipt));
             }
         }
     }
@@ -1626,30 +1830,44 @@ fn run_copy(
             }
         }
     }
-    let retry_undo = spec.retry_failed.then(|| {
+    if spec.retry_failed {
         let pairs: Vec<_> = files
             .iter()
             .map(|(src, dst, _, _)| ((*src).to_path_buf(), (*dst).to_path_buf()))
             .collect();
-        let existed = files
-            .iter()
-            .map(|(_, dst, _, _)| dst.symlink_metadata().is_ok())
-            .collect::<Vec<_>>();
-        save_pairs(&pairs);
-        (pairs, existed)
-    });
+        save_pairs(&pairs)?;
+    }
     let workers = workers_for(&ctx.opts, pairs.first().map(|p| p.0.as_path()), dest);
-    let copied: HashSet<usize> = copy_files(ctx, &files, workers).into_iter().collect();
+    let copied = copy_files(ctx, &files, workers, is_move);
+    // Только созданные нами объекты. Каталоги не отправляем в корзину
+    // рекурсивно: в них уже могут появиться чужие файлы.
+    let mut created = Vec::new();
+    let mut moved = Vec::new();
+    if is_move {
+        for (dst, src, version) in planner.renamed {
+            moved.push((dst, src));
+            versions.files.push(version);
+        }
+    } else {
+        for (i, receipt) in copied.iter().enumerate() {
+            if !files[i].3 {
+                if let Some(v) = receipt.as_ref().and_then(|r| r.destination) {
+                    created.push(files[i].1.to_owned());
+                    versions.files.push(v);
+                }
+            }
+        }
+    }
     if ctx.cancelled() {
-        // Уже перенесённое при отмене остаётся перенесённым — его тоже можно вернуть.
-        let (undo_pairs, undo_existed) = retry_undo
-            .as_ref()
-            .map_or((&pairs[..], &existed[..]), |(p, e)| (p.as_slice(), e.as_slice()));
-        return Ok(undo_for(is_move, undo_pairs, undo_existed));
+        return Ok(Some(if is_move {
+            UndoOp::Move(moved)
+        } else {
+            UndoOp::Copy(created)
+        }));
     }
     if !is_move {
         for (i, (src, dst, _, _)) in files.iter().enumerate() {
-            if !copied.contains(&i) {
+            if copied[i].is_none() {
                 record_failed_copy(&mut planner.failed_copy_pairs, src, dst);
             }
         }
@@ -1659,22 +1877,28 @@ fn run_copy(
     if is_move {
         let sources = copied
             .iter()
-            .map(|&i| (files[i].0, files[i].1))
-            .chain(done_srcs.iter().copied());
-        for (src, dst) in sources {
-            // Последняя проверка: копия на месте и это не сам источник под другим именем.
-            if dst.symlink_metadata().is_err() || sys::same_file(src, dst) {
-                ctx.error(format!("{}: копия не найдена — источник оставлен", src.display()));
-                continue;
+            .enumerate()
+            .filter_map(|(i, r)| r.as_ref().map(|r| (files[i].0, files[i].1, *r, !files[i].3)))
+            .chain(done_srcs.iter().map(|&(src, dst, r)| (src, dst, r, false)));
+        for (src, dst, receipt, new) in sources {
+            if ctx.cancelled() {
+                break;
             }
-            if let Err(e) = remove_file_force(src) {
-                ctx.error(format!("Не удалось удалить источник {}: {e}", src.display()));
+            match remove_verified(ctx, src, dst, receipt) {
+                Ok(v) if new => {
+                    moved.push((dst.to_owned(), src.to_owned()));
+                    versions.files.push(v);
+                }
+                Ok(_) => {}
+                Err(e) => ctx.error(format!("Источник {} оставлен: {e}", src.display())),
             }
         }
         for step in planner.steps.iter().rev() {
             if let Step::Dir { src, .. } = step {
-                if !failed_dirs.contains(src.as_path()) {
-                    let _ = fs::remove_dir(src); // только пустые
+                if !ctx.cancelled() && !failed_dirs.contains(src.as_path()) {
+                    if fs::remove_dir(src).is_ok() {
+                        versions.removed_dirs.push(src.to_owned());
+                    }
                 }
             }
         }
@@ -1683,7 +1907,12 @@ fn run_copy(
         let failed = if planner.failed_copy_pairs.is_empty() {
             Vec::new()
         } else {
-            let mut successful_targets: HashSet<PathBuf> = copied.iter().map(|&i| path_key(files[i].1)).collect();
+            let mut successful_targets: HashSet<PathBuf> = copied
+                .iter()
+                .zip(&files)
+                .filter(|(r, _)| r.is_some())
+                .map(|(_, f)| path_key(f.1))
+                .collect();
             for step in &planner.steps {
                 if let Step::Dir { dst, .. } | Step::Done { dst, .. } = step {
                     successful_targets.insert(path_key(dst));
@@ -1705,42 +1934,53 @@ fn run_copy(
         };
         *failed_copy_pairs.lock().unwrap() = Some(failed);
     }
-    let (undo_pairs, undo_existed) = retry_undo
-        .as_ref()
-        .map_or((&pairs[..], &existed[..]), |(p, e)| (p.as_slice(), e.as_slice()));
-    Ok(undo_for(is_move, undo_pairs, undo_existed))
+    Ok(Some(if is_move {
+        UndoOp::Move(moved)
+    } else {
+        UndoOp::Copy(created)
+    }))
 }
 
-/// Что откатывать: перенесённое целиком или созданные копии.
-fn undo_for(is_move: bool, pairs: &[(PathBuf, PathBuf)], existed: &[bool]) -> Option<UndoOp> {
-    if is_move {
-        // Объединённое с уже существовавшей папкой не возвращаем: ушли бы и чужие файлы.
-        let back: Vec<(PathBuf, PathBuf)> = pairs
-            .iter()
-            .zip(existed)
-            .filter(|((s, t), ex)| !**ex && s.symlink_metadata().is_err() && t.symlink_metadata().is_ok())
-            .map(|((s, t), _)| (t.clone(), s.clone()))
-            .collect();
-        Some(UndoOp::Move(back))
-    } else {
-        let created: Vec<PathBuf> = pairs
-            .iter()
-            .zip(existed)
-            .filter(|((_, t), ex)| !**ex && t.symlink_metadata().is_ok())
-            .map(|((_, t), _)| t.clone())
-            .collect();
-        Some(UndoOp::Copy(created))
+#[derive(Clone, Copy, Debug)]
+struct Receipt {
+    source: Option<FileVersion>,
+    destination: Option<FileVersion>,
+}
+
+fn remove_verified(ctx: &Ctx, src: &Path, dst: &Path, receipt: Receipt) -> io::Result<FileVersion> {
+    let changed = || io::Error::other("источник или копия изменились либо недоступны");
+    let source = receipt.source.ok_or_else(changed)?;
+    let destination = receipt.destination.ok_or_else(changed)?;
+    let check = || {
+        if source.id == destination.id
+            || source.directory
+            || destination.directory
+            || FileVersion::read(src)? != source
+            || FileVersion::read(dst)? != destination
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    ctx.checkpoint()?;
+    check()?;
+    if !same_content(ctx, src, dst)? {
+        return Err(changed());
     }
+    ctx.checkpoint()?;
+    check()?;
+    remove_file_force(src)?;
+    Ok(destination)
 }
 
 /// Файлы от этого размера копируются по одному: параллельная запись больших файлов диску только мешает.
 const BIG_FILE: u64 = 16 << 20;
 
 /// Копирует файлы пулом потоков. Возвращает номера успешно скопированных.
-fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize) -> Vec<usize> {
+fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize, is_move: bool) -> Vec<Option<Receipt>> {
     let next = AtomicUsize::new(0);
     let big = Mutex::new(());
-    let copied = Mutex::new(Vec::with_capacity(files.len()));
+    let copied = Mutex::new(vec![None; files.len()]);
     let worker = || {
         loop {
             if ctx.checkpoint().is_err() {
@@ -1753,9 +1993,10 @@ fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize) ->
             let _one_at_a_time = (size >= BIG_FILE).then(|| big.lock().unwrap());
             ctx.apply_priority();
             ctx.update(|p| p.current = file_name(src));
+            let source = if is_move { FileVersion::read(src).ok() } else { None };
             match copy_file(ctx, src, dst, size, replace) {
-                Ok(()) => {
-                    copied.lock().unwrap().push(i);
+                Ok(destination) => {
+                    copied.lock().unwrap()[i] = Some(Receipt { source, destination });
                     ctx.update(|p| p.done_items += 1);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
@@ -1783,23 +2024,30 @@ fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize) ->
 /// если она включена, — переименовывается в настоящее имя. Существующий файл (`replace`)
 /// заменяется одним переименованием; без `replace` чужой файл, появившийся за время копирования,
 /// не затирается. Отмена, сбой или ошибка проверки оставляют всё как было.
-fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64, replace: bool) -> io::Result<()> {
+fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64, replace: bool) -> io::Result<Option<FileVersion>> {
     ctx.checkpoint()?;
     let expect = if ctx.opts.verify { size * 2 } else { size };
-    let temp = temp_sibling(dst);
     let mut done = 0u64;
-    let mut res = copy_file_os(ctx, src, &temp, size, &mut done);
-    if res.is_ok() && ctx.opts.verify {
-        ctx.update(|p| p.current = format!("Проверка: {}", file_name(src)));
-        res = verify_copy(ctx, src, &temp, &mut done);
-    }
-    if res.is_ok() {
-        res = if replace {
-            // Снимаем «только чтение», иначе замена упадёт.
-            let _ = clear_readonly(dst);
-            fs::rename(&temp, dst)
+    let res = (|| {
+        #[cfg(windows)]
+        let (mut stage, ()) = LocalStage::exclusive(dst, |temp| copy_file_os(ctx, src, temp, size, &mut done))?;
+        #[cfg(not(windows))]
+        let mut stage = {
+            let (stage, output) = LocalStage::create(dst)?;
+            copy_file_os(ctx, src, output, &mut done)?;
+            stage
+        };
+        let temp = stage.path();
+        if ctx.opts.verify {
+            ctx.update(|p| p.current = format!("Проверка: {}", file_name(src)));
+            verify_copy(ctx, src, temp, &mut done)?;
+        }
+        let version = FileVersion::read(temp).ok();
+        ctx.checkpoint()?;
+        if replace {
+            replace_file(temp, dst)?;
         } else {
-            move_noreplace(&temp, dst).map_err(|e| {
+            move_noreplace(temp, dst).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -1808,12 +2056,11 @@ fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, size: u64, replace: bool) -> io:
                 } else {
                     e
                 }
-            })
-        };
-    }
-    if res.is_err() {
-        let _ = remove_file_force(&temp);
-    }
+            })?;
+        }
+        stage.disarm();
+        Ok::<_, io::Error>(version)
+    })();
     if !matches!(&res, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
         // При ошибке прогресс всё равно дотягивается до размера файла, чтобы полоса дошла до конца.
         ctx.update(|p| p.done_bytes = (p.done_bytes + expect).saturating_sub(done));
@@ -1828,8 +2075,9 @@ fn verify_copy(ctx: &Ctx, src: &Path, copy: &Path, done: &mut u64) -> io::Result
     let mut a = fs::File::open(src)?;
     let mut b = fs::File::open(copy)?;
     let (mut ha, mut hb) = (Xxh3::new(), Xxh3::new());
-    let mut buf_a = vec![0u8; 1 << 20];
-    let mut buf_b = vec![0u8; 1 << 20];
+    let capacity = a.metadata()?.len().clamp(4096, 1 << 20) as usize;
+    let mut buf_a = vec![0u8; capacity];
+    let mut buf_b = vec![0u8; capacity];
     loop {
         ctx.checkpoint()?;
         let n = read_full(&mut a, &mut buf_a)?;
@@ -1864,12 +2112,25 @@ fn verify_copy(ctx: &Ctx, src: &Path, copy: &Path, done: &mut u64) -> io::Result
     Ok(())
 }
 
-/// Имя временного файла рядом с `dst` (на том же томе — чтобы переименование было мгновенным).
-/// Начинается с `.strela-` — в списках не показывается.
-fn temp_sibling(dst: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dst.with_file_name(format!(".strela-{}-{n}.tmp", std::process::id()))
+fn replace_file(temp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(md) = dst.symlink_metadata() {
+        if md.is_file() && md.permissions().readonly() {
+            let id = sys::file_id(dst)
+                .ok_or_else(|| io::Error::other("Не удалось проверить файл назначения"))?
+                .0;
+            clear_readonly(dst)?;
+            if let Err(e) = fs::rename(temp, dst) {
+                if sys::file_id(dst).is_some_and(|v| v.0 == id) {
+                    fs::set_permissions(dst, md.permissions())
+                        .map_err(|restore| io::Error::other(format!("{e}. Не удалось вернуть атрибуты: {restore}")))?;
+                }
+                return Err(e);
+            }
+            return Ok(());
+        }
+    }
+    fs::rename(temp, dst)
 }
 
 fn add_bytes(ctx: &Ctx, done: &mut u64, n: u64) {
@@ -1952,12 +2213,12 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, size: u64, done: &mut u64) ->
 }
 
 #[cfg(not(windows))]
-fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -> io::Result<()> {
+fn copy_file_os(ctx: &Ctx, src: &Path, mut output: fs::File, done: &mut u64) -> io::Result<()> {
     use std::fs::File;
     use std::io::{Read, Write};
     let mut input = File::open(src)?;
     let md = input.metadata()?;
-    let mut output = File::create_new(dst)?;
+
     let mut buf = vec![0u8; md.len().clamp(64 << 10, 4 << 20) as usize];
     loop {
         ctx.checkpoint()?;
@@ -1971,8 +2232,7 @@ fn copy_file_os(ctx: &Ctx, src: &Path, dst: &Path, _size: u64, done: &mut u64) -
     if let Ok(t) = md.modified() {
         let _ = output.set_modified(t);
     }
-    drop(output);
-    let _ = fs::set_permissions(dst, md.permissions());
+    output.set_permissions(md.permissions())?;
     Ok(())
 }
 
