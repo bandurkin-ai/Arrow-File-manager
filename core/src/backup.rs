@@ -330,6 +330,7 @@ fn snapshot_inner(source: &Path, destination: &Path, day: &str, cancel: &AtomicB
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)?;
     reject_link_or_reparse(&lock_path, &fs::symlink_metadata(&lock_path)?)?;
     ensure_same_file(&fs::symlink_metadata(&lock_path)?, &lock.metadata()?)?;
@@ -369,13 +370,18 @@ fn snapshot_inner(source: &Path, destination: &Path, day: &str, cancel: &AtomicB
         }
     })?;
     let after = inventory(&source, cancel, &mut buffer, false)?;
-    let copied = inventory(&stage_path, cancel, &mut buffer, false)?;
-    if before != after || after != copied {
+    if before != after {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Источник изменился во время копирования",
         ));
     }
+    drop(before);
+    let copied = inventory(&stage_path, cancel, &mut buffer, false)?;
+    if after != copied {
+        return Err(invalid_manifest());
+    }
+    drop(after);
     let total_bytes = copied
         .iter()
         .try_fold(0u64, |sum, e| sum.checked_add(e.size))
@@ -527,10 +533,7 @@ fn create_stage_dir(destination: &Path, name: &str) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::Other,
-        "Не удалось зарезервировать временную папку для копии",
-    ))
+    Err(io::Error::other("Не удалось зарезервировать временную папку для копии"))
 }
 
 fn copy_directory_contents(

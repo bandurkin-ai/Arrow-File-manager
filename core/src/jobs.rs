@@ -308,6 +308,7 @@ pub struct Finished {
     pub duration: Duration,
 }
 
+type FailedPairs = Arc<Mutex<Option<Vec<(PathBuf, PathBuf)>>>>;
 type CompletedUndo = (UndoOp, Guards);
 
 pub struct Job {
@@ -317,7 +318,7 @@ pub struct Job {
     pub dest: Option<PathBuf>,
     pub started: Instant,
     progress: Arc<Mutex<Progress>>,
-    failed_copy_pairs: Arc<Mutex<Option<Vec<(PathBuf, PathBuf)>>>>,
+    failed_copy_pairs: FailedPairs,
     opts: CopyOptions,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -1438,7 +1439,7 @@ enum Step {
     },
     /// Уже скопирован (продолжение после сбоя): у перемещения источник можно удалять.
     Done {
-        receipt: Receipt,
+        receipt: Box<Receipt>,
         src: PathBuf,
         dst: PathBuf,
         size: u64,
@@ -1546,10 +1547,10 @@ impl Planner<'_> {
                     && same_content(self.ctx, src, &dst)?
                 {
                     self.steps.push(Step::Done {
-                        receipt: Receipt {
+                        receipt: Box::new(Receipt {
                             source: FileVersion::read(src).ok(),
                             destination: FileVersion::read(&dst).ok(),
-                        },
+                        }),
                         src: src.to_path_buf(),
                         dst: dst.clone(),
                         size: smd.len(),
@@ -1807,7 +1808,7 @@ fn run_copy(
                 receipt,
             } => {
                 done_bytes += size;
-                done_srcs.push((src.as_path(), dst.as_path(), *receipt));
+                done_srcs.push((src.as_path(), dst.as_path(), receipt.as_ref()));
             }
         }
     }
@@ -1829,8 +1830,6 @@ fn run_copy(
                 let _ = fs::create_dir_all(parent);
             }
         }
-    }
-    if spec.retry_failed {
         let pairs: Vec<_> = files
             .iter()
             .map(|(src, dst, _, _)| ((*src).to_path_buf(), (*dst).to_path_buf()))
@@ -1838,67 +1837,58 @@ fn run_copy(
         save_pairs(&pairs)?;
     }
     let workers = workers_for(&ctx.opts, pairs.first().map(|p| p.0.as_path()), dest);
-    let copied = copy_files(ctx, &files, workers, is_move);
-    // Только созданные нами объекты. Каталоги не отправляем в корзину
-    // рекурсивно: в них уже могут появиться чужие файлы.
+    // Ограничиваем память для временных подтверждений. Для Ctrl+Z сохраняем
+    // только созданные файлы. Папки при отмене удаляются только пустыми.
     let mut created = Vec::new();
     let mut moved = Vec::new();
-    if is_move {
-        for (dst, src, version) in planner.renamed {
-            moved.push((dst, src));
-            versions.files.push(version);
+    for (dst, src, version) in planner.renamed {
+        moved.push((dst, src));
+        versions.files.push(version);
+    }
+    let mut successful = Vec::new();
+    for batch in files.chunks(1024) {
+        if ctx.cancelled() {
+            break;
         }
-    } else {
-        for (i, receipt) in copied.iter().enumerate() {
-            if !files[i].3 {
-                if let Some(v) = receipt.as_ref().and_then(|r| r.destination) {
-                    created.push(files[i].1.to_owned());
-                    versions.files.push(v);
+        let copied = copy_files(ctx, batch, workers, is_move);
+        for (&(src, dst, _, replace), receipt) in batch.iter().zip(copied) {
+            if is_move {
+                if let Some(r) = receipt.filter(|_| !ctx.cancelled()) {
+                    match remove_verified(ctx, src, dst, r) {
+                        Ok(v) if !replace => {
+                            moved.push((dst.to_owned(), src.to_owned()));
+                            versions.files.push(v);
+                        }
+                        Ok(_) => {}
+                        Err(e) => ctx.error(format!("Источник {} оставлен: {e}", src.display())),
+                    }
                 }
-            }
-        }
-    }
-    if ctx.cancelled() {
-        return Ok(Some(if is_move {
-            UndoOp::Move(moved)
-        } else {
-            UndoOp::Copy(created)
-        }));
-    }
-    if !is_move {
-        for (i, (src, dst, _, _)) in files.iter().enumerate() {
-            if copied[i].is_none() {
+            } else if let Some(r) = receipt {
+                successful.push(dst);
+                if !replace {
+                    if let Some(v) = r.destination {
+                        created.push(dst.to_owned());
+                        versions.files.push(v);
+                    }
+                }
+            } else if !ctx.cancelled() {
                 record_failed_copy(&mut planner.failed_copy_pairs, src, dst);
             }
         }
     }
-
-    // 4. Перемещение: удаляем только то, что точно есть в назначении.
     if is_move {
-        let sources = copied
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.as_ref().map(|r| (files[i].0, files[i].1, *r, !files[i].3)))
-            .chain(done_srcs.iter().map(|&(src, dst, r)| (src, dst, r, false)));
-        for (src, dst, receipt, new) in sources {
+        for (src, dst, receipt) in done_srcs {
             if ctx.cancelled() {
                 break;
             }
-            match remove_verified(ctx, src, dst, receipt) {
-                Ok(v) if new => {
-                    moved.push((dst.to_owned(), src.to_owned()));
-                    versions.files.push(v);
-                }
-                Ok(_) => {}
-                Err(e) => ctx.error(format!("Источник {} оставлен: {e}", src.display())),
+            if let Err(e) = remove_verified(ctx, src, dst, *receipt) {
+                ctx.error(format!("Источник {} оставлен: {e}", src.display()));
             }
         }
         for step in planner.steps.iter().rev() {
             if let Step::Dir { src, .. } = step {
-                if !ctx.cancelled() && !failed_dirs.contains(src.as_path()) {
-                    if fs::remove_dir(src).is_ok() {
-                        versions.removed_dirs.push(src.to_owned());
-                    }
+                if !ctx.cancelled() && !failed_dirs.contains(src.as_path()) && fs::remove_dir(src).is_ok() {
+                    versions.removed_dirs.push(src.to_owned());
                 }
             }
         }
@@ -1907,12 +1897,7 @@ fn run_copy(
         let failed = if planner.failed_copy_pairs.is_empty() {
             Vec::new()
         } else {
-            let mut successful_targets: HashSet<PathBuf> = copied
-                .iter()
-                .zip(&files)
-                .filter(|(r, _)| r.is_some())
-                .map(|(_, f)| path_key(f.1))
-                .collect();
+            let mut successful_targets: HashSet<PathBuf> = successful.into_iter().map(path_key).collect();
             for step in &planner.steps {
                 if let Step::Dir { dst, .. } | Step::Done { dst, .. } = step {
                     successful_targets.insert(path_key(dst));
@@ -1976,7 +1961,7 @@ fn remove_verified(ctx: &Ctx, src: &Path, dst: &Path, receipt: Receipt) -> io::R
 /// Файлы от этого размера копируются по одному: параллельная запись больших файлов диску только мешает.
 const BIG_FILE: u64 = 16 << 20;
 
-/// Копирует файлы пулом потоков. Возвращает номера успешно скопированных.
+/// Позиция подтверждения в результате совпадает с индексом файла в пакете.
 fn copy_files(ctx: &Ctx, files: &[(&Path, &Path, u64, bool)], workers: usize, is_move: bool) -> Vec<Option<Receipt>> {
     let next = AtomicUsize::new(0);
     let big = Mutex::new(());

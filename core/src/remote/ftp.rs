@@ -204,19 +204,6 @@ fn parse_listing(lines: Vec<String>, mlsd: bool) -> io::Result<Vec<RemoteEntry>>
     Ok(out)
 }
 
-#[cfg(test)]
-mod listing_tests {
-    use super::*;
-    #[test]
-    fn malformed_listings_fail_instead_of_hiding_entries() {
-        assert!(parse_listing(vec!["garbage".into()], false).is_err());
-        assert!(parse_listing(vec!["garbage".into()], true).is_err());
-        assert!(parse_listing(vec!["type=cdir; .".into(), "type=pdir; ..".into()], true)
-            .unwrap()
-            .is_empty());
-    }
-}
-
 impl RemoteFs for FtpFs {
     fn home(&mut self) -> io::Result<String> {
         self.ftp.pwd().map_err(map_err)
@@ -307,5 +294,18 @@ impl RemoteFs for FtpFs {
 
     fn keepalive(&mut self) -> io::Result<()> {
         self.ftp.noop().map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    #[test]
+    fn malformed_listings_fail_instead_of_hiding_entries() {
+        assert!(parse_listing(vec!["garbage".into()], false).is_err());
+        assert!(parse_listing(vec!["garbage".into()], true).is_err());
+        assert!(parse_listing(vec!["type=cdir; .".into(), "type=pdir; ..".into()], true)
+            .unwrap()
+            .is_empty());
     }
 }

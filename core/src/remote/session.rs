@@ -59,12 +59,10 @@ impl Session {
                         // worker returned a live one. Reuse that connection, not a new slot.
                         let idle = cap.idle.upgrade().and_then(|idle| idle.lock().unwrap().pop());
                         if let Some(mut idle) = idle {
-                            self.fs = idle.fs.take();
+                            let fs = idle.fs.take().expect("only connected sessions are pooled");
                             self.host_key = idle.host_key.take();
                             self.permit = std::mem::take(&mut idle.permit);
-                            if self.fs.is_some() {
-                                return Ok(self.fs.as_mut().unwrap());
-                            }
+                            return Ok(self.fs.insert(fs));
                         }
                         let mut used = cap.used.lock().unwrap();
                         if *used < cap.limit {

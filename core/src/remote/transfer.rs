@@ -243,7 +243,8 @@ fn fail(ctx: &Ctx, name: &str, e: &io::Error) {
 
 /// Запускает `workers` потоков, которые разбирают очередь задач.
 fn run_workers<T: Send>(ctx: &Ctx, pool: &Pool, tasks: Vec<T>, work: impl Fn(&mut Session, T) + Sync) {
-    let workers = pool.profile().connections.clamp(1, 16).min(tasks.len().max(1));
+    let limit = if ctx.opts.economy { 2 } else { 16 };
+    let workers = pool.profile().connections.clamp(1, limit).min(tasks.len().max(1));
     let queue = Mutex::new(VecDeque::from(tasks));
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -397,7 +398,9 @@ fn download_one(
     match result {
         Ok(published) => {
             ctx.update(|p| p.done_items += 1);
-            done.lock().unwrap().push((t.remote.clone(), published, t.size));
+            if moving {
+                done.lock().unwrap().push((t.remote.clone(), published, t.size));
+            }
         }
         Err(e) => {
             if e.kind() != io::ErrorKind::Interrupted {
@@ -777,7 +780,9 @@ fn upload_one(
     match result {
         Ok(()) => {
             ctx.update(|p| p.done_items += 1);
-            done.lock().unwrap().push((t.local.clone(), target, t.size));
+            if moving {
+                done.lock().unwrap().push((t.local.clone(), target, t.size));
+            }
         }
         Err(e) => {
             if e.kind() == io::ErrorKind::Interrupted {
@@ -793,14 +798,14 @@ fn publish_remote(sess: &mut Session, part: &str, target: &str, replace: bool) -
     let dir = super::parent(target);
     if replace {
         // Preserve the old destination until publication is confirmed.
-        let backup = remote_stage(&target);
-        sess.run_once(|fs| fs.rename(&target, &backup)).map_err(|e| {
+        let backup = remote_stage(target);
+        sess.run_once(|fs| fs.rename(target, &backup)).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("{e}; старая копия может находиться в {backup}; новая копия в {part}"),
             )
         })?;
-        if let Err(e) = sess.run_once(|fs| fs.rename(&part, &target)) {
+        if let Err(e) = sess.run_once(|fs| fs.rename(part, target)) {
             // An error can mean the rename succeeded but its reply was lost. Never retry it.
             let _ = rollback_remote(sess, target, &backup);
             return Err(io::Error::new(
@@ -810,12 +815,12 @@ fn publish_remote(sess: &mut Session, part: &str, target: &str, replace: bool) -
         }
         return Ok(Some(backup));
     } else {
-        if sess.list(&dir)?.iter().any(|e| e.name == file_name(&target)) {
+        if sess.list(&dir)?.iter().any(|e| e.name == file_name(target)) {
             return Err(io::Error::other(format!(
                 "Имя назначения занято; новая копия сохранена в {part}"
             )));
         }
-        sess.run_once(|fs| fs.rename(&part, &target))?;
+        sess.run_once(|fs| fs.rename(part, target))?;
     }
     Ok(None)
 }

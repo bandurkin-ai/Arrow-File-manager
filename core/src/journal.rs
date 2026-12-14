@@ -168,7 +168,7 @@ impl Store {
             let text = fs::read_to_string(&path)?;
             let cut = text.floor_char_boundary(text.len() / 2);
             let start = text[cut..].find('\n').map_or(text.len(), |i| cut + i + 1);
-            atomic_write(&path, text[start..].as_bytes())?;
+            atomic_write(&path, &text.as_bytes()[start..])?;
         }
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
         for line in lines {

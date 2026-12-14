@@ -25,7 +25,7 @@ pub enum Event {
 }
 
 enum ConnectResult {
-    Opened(Opened),
+    Opened(Box<Opened>),
     ConfirmKey(String),
 }
 
@@ -192,7 +192,7 @@ impl ConnDialog {
                     profile,
                 }
             });
-            let _ = tx.send(r.map(ConnectResult::Opened));
+            let _ = tx.send(r.map(Box::new).map(ConnectResult::Opened));
             ctx.request_repaint();
         });
         self.connecting = Some(rx);
@@ -213,7 +213,7 @@ impl ConnDialog {
                     if let Some(p) = profiles.iter_mut().find(|p| p.id == o.profile.id) {
                         p.host_key = o.profile.host_key.clone();
                     }
-                    return Event::Opened(Box::new(o));
+                    return Event::Opened(o);
                 }
                 Ok(Err(e)) => {
                     self.connecting = None;

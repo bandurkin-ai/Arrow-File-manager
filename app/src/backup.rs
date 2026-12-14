@@ -402,13 +402,15 @@ mod tests {
         for stopped in [false, true] {
             let (tx, rx) = mpsc::channel();
             tx.send(Err(io::Error::from(io::ErrorKind::WouldBlock))).unwrap();
-            let mut scheduler = Scheduler::default();
-            scheduler.attempted = Some(day);
-            scheduler.retry_day = Some(day);
-            scheduler.running = Some(Running {
-                cancel: Arc::new(AtomicBool::new(stopped)),
-                result: rx,
-            });
+            let mut scheduler = Scheduler {
+                attempted: Some(day),
+                retry_day: Some(day),
+                running: Some(Running {
+                    cancel: Arc::new(AtomicBool::new(stopped)),
+                    result: rx,
+                }),
+                ..Default::default()
+            };
             scheduler.tick(&ctx);
             assert_eq!(scheduler.retry_at.is_some(), !stopped);
             assert_eq!(scheduler.attempted, if stopped { Some(day) } else { None });
