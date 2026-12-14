@@ -20,7 +20,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Rust stable
         run: |
@@ -28,7 +28,8 @@ jobs:
           rustup default stable
           rustc --version
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v5
+        id: rust-cache
         with:
           path: |
             ~/.cargo/registry/index
@@ -51,9 +52,13 @@ jobs:
 
       - name: Тесты (ядро и интерфейс)
         run: |
-          cargo test --workspace 2>&1 | Tee-Object test.log
+          cargo test --locked --workspace --no-fail-fast 2>&1 | Tee-Object test.log
           if ($LASTEXITCODE -ne 0) {
-            Select-String -Path test.log -Pattern 'panicked|error|FAILED' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            $details = Select-String -Path test.log -Pattern 'panicked at|^error(\[|:)|^test .* \.\.\. FAILED|^test result: FAILED|assertion .* failed|^ *left:|^ *right:' -Context 0,2
+            if (!$details) { $details = Get-Content test.log -Tail 20 }
+            $summary = ($details | Select-Object -First 25 | Out-String -Width 500)
+            $summary = $summary.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+            Write-Output "::error::$summary"
             exit 1
           }
 
@@ -155,12 +160,22 @@ jobs:
             if (Test-Path $out) { Get-Content $out -Encoding UTF8 } else { Write-Output "::warning::меню не получено для $t" }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Strela-${{ env.STRELA_VERSION }}
           path: |
             Strela.exe
             screenshot-*.png
+
+      - uses: actions/cache/save@v5
+        if: always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-primary-key != ''
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Публикация в Releases
         if: github.event_name == 'push'
