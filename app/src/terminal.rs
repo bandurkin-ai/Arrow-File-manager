@@ -87,30 +87,67 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// Ответы терминала на запросы программы: позиция курсора (ConPTY ждёт её при
-/// старте) и «кто ты» (DA1).
-fn replies(chunk: &[u8], cursor: impl Fn() -> (u16, u16)) -> Vec<u8> {
-    let mut out = Vec::new();
-    for w in chunk.windows(4) {
-        if w == b"\x1b[6n" {
-            let (r, c) = cursor();
-            out.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
-        }
-    }
-    let mut i = 0;
-    while let Some(p) = find(&chunk[i..], b"\x1b[") {
-        let s = i + p + 2;
-        let rest = &chunk[s..];
-        if rest.first() == Some(&b'c') || rest.starts_with(b"0c") {
-            out.extend_from_slice(b"\x1b[?1;2c");
-        }
-        i = s;
-    }
-    out
+/// Состояние одного сеанса ConPTY. Храним только префикс запроса, без копии входного буфера.
+/// В unhandled_csi параметры уже нормализованы, а ESC внутри OSC/DCS может начать новый CSI.
+#[derive(Default, Clone, Copy)]
+enum ReplyScanner {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Csi6,
+    Csi0,
+    ControlString {
+        osc: bool,
+        escape: bool,
+    },
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+impl ReplyScanner {
+    fn process(&mut self, parser: &mut vt100::Parser, chunk: &[u8]) -> Vec<u8> {
+        use ReplyScanner::*;
+
+        let mut out = Vec::new();
+        let mut parsed = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            *self = match (*self, byte) {
+                (Ground, 0x1b) => Escape,
+                (Ground, _) => continue,
+                // CAN и SUB прерывают команду. OSC завершается BEL или ST, DCS — только ST.
+                (_, 0x18 | 0x1a) => Ground,
+                (ControlString { osc: true, .. }, 0x07) | (ControlString { escape: true, .. }, b'\\') => Ground,
+                (ControlString { osc, .. }, _) => ControlString {
+                    osc,
+                    escape: byte == 0x1b,
+                },
+                (_, 0x1b) => Escape,
+                (Escape, b']' | b'P') => ControlString {
+                    osc: byte == b']',
+                    escape: false,
+                },
+                (Escape, b'[') => Csi,
+                (Csi, b'6') => Csi6,
+                (Csi, b'0') => Csi0,
+                (Csi | Csi0, b'c') => {
+                    out.extend_from_slice(b"\x1b[?1;2c");
+                    Ground
+                }
+                (Csi6, b'n') => {
+                    // Только DSR требует остановить VT-парсер до последующего текста.
+                    parser.process(&chunk[parsed..=i]);
+                    parsed = i + 1;
+                    let (row, col) = parser.screen().cursor_position();
+                    write!(out, "\x1b[{};{}R", row + 1, col + 1).expect("запись в Vec");
+                    Ground
+                }
+                _ => Ground,
+            };
+        }
+        if parsed < chunk.len() {
+            parser.process(&chunk[parsed..]);
+        }
+        out
+    }
 }
 
 /// Позиция на экране (строка, столбец) в видимой области.
@@ -143,7 +180,11 @@ impl Terminal {
         Self::start(shell, cwd, repaint).map_err(|e| e.to_string())
     }
 
-    fn start(shell: Shell, cwd: &Path, repaint: impl Fn() + Send + Sync + 'static) -> Result<Self, Box<dyn std::error::Error>> {
+    fn start(
+        shell: Shell,
+        cwd: &Path,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let (rows, cols) = (24u16, 80u16);
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -157,11 +198,15 @@ impl Terminal {
         cmd.args(&shell.args);
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(cmd).map_err(|e| format!("{}: {e}", shell.label))?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("{}: {e}", shell.label))?;
         drop(pair.slave);
         let master = pair.master;
         let mut reader = master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(master.take_writer().map_err(|e| e.to_string())?));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(master.take_writer().map_err(|e| e.to_string())?));
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
             NonZeroU16::new(rows).unwrap(),
             NonZeroU16::new(cols).unwrap(),
@@ -173,17 +218,13 @@ impl Terminal {
             std::thread::Builder::new()
                 .name("strela-terminal".into())
                 .spawn(move || {
+                    let mut scanner = ReplyScanner::default();
                     let mut buf = vec![0u8; 16 * 1024];
                     loop {
                         match reader.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                let chunk = &buf[..n];
-                                let answer = {
-                                    let mut p = parser.lock().unwrap();
-                                    p.process(chunk);
-                                    replies(chunk, || p.screen().cursor_position())
-                                };
+                                let answer = scanner.process(&mut parser.lock().unwrap(), &buf[..n]);
                                 if !answer.is_empty() {
                                     let mut w = writer.lock().unwrap();
                                     let _ = w.write_all(&answer);
@@ -515,11 +556,7 @@ impl Terminal {
                 let x0 = grid.left() + start as f32 * cw;
                 let w = (c - start) as f32 * cw;
                 if bgc != Color32::TRANSPARENT {
-                    painter.rect_filled(
-                        Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, chh)),
-                        0.0,
-                        bgc,
-                    );
+                    painter.rect_filled(Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, chh)), 0.0, bgc);
                 }
                 if !text.trim().is_empty() {
                     painter.text(egui::pos2(x0, y), egui::Align2::LEFT_TOP, &text, font.clone(), fg);
@@ -742,13 +779,130 @@ mod tests {
         assert!(key_bytes(Key::A, none, false).is_empty());
     }
 
+    // Один экземпляр парсера на сеанс, каждый срез соответствует одному read().
+    fn exchange(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, String) {
+        let mut parser = vt100::Parser::default();
+        let mut scanner = ReplyScanner::default();
+        let answers = chunks.iter().map(|chunk| scanner.process(&mut parser, chunk)).collect();
+        (answers, parser.screen().contents())
+    }
+
+    const CPR: &[u8] = b"\x1b[1;1R";
+    const DA1: &[u8] = b"\x1b[?1;2c";
+    const QUERIES: [(&[u8], &[u8]); 3] = [(b"\x1b[6n", CPR), (b"\x1b[c", DA1), (b"\x1b[0c", DA1)];
+
     #[test]
-    fn answers_cursor_and_da_queries() {
-        let r = replies(b"abc\x1b[6nxyz", || (4, 9));
-        assert_eq!(r, b"\x1b[5;10R");
-        let r = replies(b"\x1b[c", || (0, 0));
-        assert_eq!(r, b"\x1b[?1;2c");
-        assert!(replies(b"\x1b[2J\x1b[1;1H", || (0, 0)).is_empty());
+    fn replies_at_all_eight_split_points() {
+        let mut failures = Vec::new();
+        for (query, expected) in QUERIES {
+            for split in 1..query.len() {
+                let (first, last) = query.split_at(split);
+                if exchange(&[first, last]).0 != [b"".as_slice(), expected] {
+                    failures.push((query, split));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "потерянные запросы и границы: {failures:?}");
+    }
+
+    #[test]
+    fn replies_byte_by_byte() {
+        let chunks = b"\x1b[c\x1b[6n\x1b[0c".chunks(1).collect::<Vec<_>>();
+        let empty = b"".as_slice();
+        assert_eq!(
+            exchange(&chunks).0,
+            [empty, empty, DA1, empty, empty, empty, CPR, empty, empty, empty, DA1]
+        );
+    }
+
+    #[test]
+    fn replies_keep_order_within_one_read() {
+        assert_eq!(
+            exchange(&[b"\x1b[c\x1b[6n\x1b[0c\x1b[6n"]).0[0],
+            [DA1, CPR, DA1, CPR].concat()
+        );
+    }
+
+    #[test]
+    fn replies_do_not_replay_after_empty_or_unrelated_reads() {
+        for (query, expected) in QUERIES {
+            assert_eq!(exchange(&[query, b"", b"n0c", b"hello"]).0, [expected, b"", b"", b""]);
+        }
+    }
+
+    #[test]
+    fn replies_survive_empty_reads() {
+        assert_eq!(
+            exchange(&[b"\x1b[6", b"", b"n", b"n"]).0,
+            [b"".as_slice(), b"", CPR, b""]
+        );
+    }
+
+    #[test]
+    fn replies_ignore_other_commands() {
+        assert!(exchange(&[b"\x1b[5n\x1b[?6n\x1b[>c\x1b[00c\x1b[6;1n\x1b[2J\x1b[1;1H"]).0[0].is_empty());
+    }
+
+    #[test]
+    fn replies_recover_from_interrupted_prefixes() {
+        let (answers, text) = exchange(&[b"\x1b[6\x18n\x1b[0\x1b", b"[c\x1b\x1b[6n"]);
+        // После CAN буква n — обычный текст и сдвигает курсор.
+        assert_eq!(text, "n");
+        assert_eq!(answers, [Vec::new(), b"\x1b[?1;2c\x1b[1;2R".to_vec()]);
+    }
+
+    #[test]
+    fn replies_do_not_coalesce_repeated_queries() {
+        for (query, expected) in QUERIES {
+            assert_eq!(exchange(&[&query.repeat(3)]).0[0], expected.repeat(3));
+        }
+    }
+
+    #[test]
+    fn replies_use_position_before_trailing_text() {
+        let (answers, text) = exchange(&[b"abc\x1b[6nxyz"]);
+        assert_eq!(answers[0], b"\x1b[1;4R");
+        assert_eq!(text, "abcxyz");
+    }
+
+    #[test]
+    fn replies_use_each_cursor_position() {
+        let (answers, _) = exchange(&[b"\x1b[5;10H\x1b[6n\x1b[c\r\nabc\x1b[6n\x1b[H"]);
+        assert_eq!(answers[0], b"\x1b[5;10R\x1b[?1;2c\x1b[6;4R");
+    }
+
+    #[test]
+    fn replies_preserve_text_and_order_across_every_read_boundary() {
+        let input = "Я\x1b[cа\x1b[6n\x1b[0cб\x1b[6n!".as_bytes();
+        for split in 0..=input.len() {
+            let (first, last) = input.split_at(split);
+            let (answers, text) = exchange(&[first, last]);
+            assert_eq!(
+                answers.concat(),
+                b"\x1b[?1;2c\x1b[1;3R\x1b[?1;2c\x1b[1;4R",
+                "split {split}"
+            );
+            assert_eq!(text, "Яаб!", "split {split}");
+        }
+    }
+
+    #[test]
+    fn replies_ignore_queries_inside_control_strings() {
+        for payload in [
+            b"\x1b]0;title\x1b[6n\x1b[c\x07".as_slice(),
+            b"\x1b]2;title\x1b[0c\x1b\\",
+            b"\x1bPqdata\x1b[c\x07\x1b[6n\x1b\\",
+        ] {
+            assert_eq!(exchange(&[payload, b"\x1b[c"]).0, [b"".as_slice(), DA1]);
+            let mut chunks = payload.chunks(1).collect::<Vec<_>>();
+            chunks.push(b"\x1b[c");
+            // Разрываем и сам запрос внутри строки, и завершающий ST.
+            for split in 1..payload.len() {
+                let (a, b) = payload.split_at(split);
+                assert_eq!(exchange(&[a, b, b"\x1b[c"]).0, [b"".as_slice(), b"", DA1]);
+            }
+            assert_eq!(exchange(&chunks).0.concat(), DA1);
+        }
     }
 
     /// Настоящая оболочка в псевдоконсоли: команда выполняется в нужной папке.
