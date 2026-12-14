@@ -463,6 +463,64 @@ fn sample() -> (Option<(u64, u64)>, bool) {
     (cpu, false)
 }
 
+/// Additional named data streams cannot be represented on FTP/SFTP.
+pub(crate) fn ensure_single_stream(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if !named_streams(path)?.is_empty() {
+        return Err(io::Error::other(
+            "Файл содержит дополнительные потоки NTFS, оригинал оставлен",
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn named_streams(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA,
+    };
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let w = wide(path);
+    // SAFETY: the path is NUL terminated, the output buffer lives through both calls.
+    let h = unsafe { FindFirstStreamW(w.as_ptr(), FindStreamInfoStandard, (&raw mut data).cast(), 0) };
+    if h == INVALID_HANDLE_VALUE {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            return Ok(Vec::new());
+        }
+        return Err(e);
+    }
+    let mut streams = Vec::new();
+    loop {
+        let len = data
+            .cStreamName
+            .iter()
+            .position(|&x| x == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = std::ffi::OsString::from_wide(&data.cStreamName[..len]);
+        if name != "::$DATA" {
+            streams.push(name);
+        }
+        // SAFETY: h is the valid stream search handle opened above.
+        if unsafe { FindNextStreamW(h, (&raw mut data).cast()) } == 0 {
+            let e = io::Error::last_os_error();
+            unsafe {
+                FindClose(h);
+            }
+            if e.raw_os_error() != Some(ERROR_HANDLE_EOF as i32) {
+                return Err(e);
+            }
+            break;
+        }
+    }
+    streams.sort();
+    Ok(streams)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

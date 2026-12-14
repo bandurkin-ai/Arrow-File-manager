@@ -8,7 +8,7 @@ use std::sync::{
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
-use strela_core::backup::{snapshot, validate};
+use strela_core::backup::{last_recorded_success, snapshot, stale_stages, validate};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Schedule {
@@ -78,6 +78,27 @@ struct Running {
     result: mpsc::Receiver<io::Result<PathBuf>>,
 }
 
+fn retry_delay(error: &io::Error, attempts: u8) -> Option<Duration> {
+    if attempts >= 5 {
+        return None;
+    }
+    match error.kind() {
+        io::ErrorKind::WouldBlock
+        | io::ErrorKind::NotFound
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::WriteZero
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::StorageFull
+        | io::ErrorKind::Other => Some(Duration::from_secs(30 * (1u64 << attempts))),
+        _ => None,
+    }
+}
+
+type SettingsResult = io::Result<(Schedule, Option<(Option<PathBuf>, usize)>)>;
+
 #[derive(Default)]
 pub struct Scheduler {
     schedule: Schedule,
@@ -85,9 +106,14 @@ pub struct Scheduler {
     running: Option<Running>,
     next: Option<Instant>,
     pub status: String,
-    settings: Option<mpsc::Receiver<io::Result<Schedule>>>,
+    settings: Option<mpsc::Receiver<SettingsResult>>,
     pub saving: bool,
     pub loaded: bool,
+    retries: u8,
+    retry_at: Option<Instant>,
+    retry_day: Option<NaiveDate>,
+    last_success: Option<PathBuf>,
+    stages: usize,
 }
 
 fn config() -> io::Result<PathBuf> {
@@ -114,6 +140,8 @@ impl Scheduler {
             return Err(io::Error::other("Дождитесь завершения текущей операции"));
         }
         let saving = update.is_some();
+        let inspect_history = !self.loaded || saving;
+        let previous_schedule = self.schedule.clone();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -123,7 +151,23 @@ impl Scheduler {
                     if let Some(s) = update {
                         s.save(&path)?;
                     }
-                    Schedule::read(&path)
+                    let schedule = Schedule::read(&path)?;
+                    let history = if schedule.enabled
+                        && (inspect_history || schedule != previous_schedule)
+                        && !schedule.source.is_empty()
+                        && !schedule.destination.is_empty()
+                    {
+                        let last = last_recorded_success(Path::new(&schedule.source), Path::new(&schedule.destination))
+                            .ok()
+                            .flatten();
+                        let stages = stale_stages(Path::new(&schedule.destination))
+                            .map(|s| s.len())
+                            .unwrap_or(0);
+                        Some((last, stages))
+                    } else {
+                        None
+                    };
+                    Ok((schedule, history))
                 });
                 let _ = tx.send(result);
                 ctx.request_repaint();
@@ -140,6 +184,9 @@ impl Scheduler {
         if self.schedule != s {
             self.schedule = s;
             self.attempted = None;
+            self.retries = 0;
+            self.retry_at = None;
+            self.retry_day = None;
             if !self.running() {
                 self.status.clear();
             }
@@ -156,6 +203,33 @@ impl Scheduler {
         }
     }
 
+    fn annotate_status(&mut self) {
+        if let Some(path) = &self.last_success {
+            self.status
+                .push_str(&format!(". Последняя успешная копия: {}", path.display()));
+        }
+        if self.stages > 0 {
+            self.status
+                .push_str(&format!(". Временных папок для проверки: {} (сохранены)", self.stages));
+        }
+    }
+
+    fn schedule_retry(&mut self, error: &io::Error) -> bool {
+        if let Some(delay) = retry_delay(error, self.retries) {
+            self.retries += 1;
+            self.retry_at = Some(Instant::now() + delay);
+            self.attempted = None;
+            self.status = format!(
+                "Ошибка копирования: {error}. Повтор {}/5 через {} с",
+                self.retries,
+                delay.as_secs()
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.running.is_some()
     }
@@ -167,6 +241,11 @@ impl Scheduler {
     }
 
     fn start(&mut self, ctx: &egui::Context, day: NaiveDate) -> io::Result<()> {
+        if self.retry_day != Some(day) {
+            self.retry_day = Some(day);
+            self.retries = 0;
+        }
+        self.retry_at = None;
         self.attempted = Some(day);
         let s = self.schedule.clone();
         let (tx, result) = mpsc::channel();
@@ -180,6 +259,7 @@ impl Scheduler {
         })?;
         self.running = Some(Running { cancel, result });
         self.status = format!("Идёт резервное копирование за {day}…");
+        self.annotate_status();
         Ok(())
     }
 
@@ -192,24 +272,44 @@ impl Scheduler {
                 Err(_) => Err(io::Error::other("Поток копирования прерван")),
                 Ok(result) => result,
             };
+            let result = if r.cancel.load(Ordering::Relaxed) && result.is_err() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Создание резервной копии отменено",
+                ))
+            } else {
+                result
+            };
             self.running = None;
             let mut error = false;
             self.status = match result {
-                Ok(p) => format!("Копия готова: {}", p.display()),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    self.status = "Папка за сегодня уже существует. Её содержимое не изменено.".into();
-                    return None;
+                Ok(p) => {
+                    self.last_success = Some(p.clone());
+                    self.retries = 0;
+                    self.retry_at = None;
+                    format!("Копия готова: {}", p.display())
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.status = "Копирование за сегодня уже запущено в другом окне".into();
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Some(day) = self.retry_day {
+                        self.last_success = Some(Path::new(&self.schedule.destination).join(format!("Strela-{day}")));
+                    }
+                    self.retries = 0;
+                    self.retry_at = None;
+                    self.status = "Копия за сегодня проверена".into();
+                    self.annotate_status();
                     return None;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => "Копирование отменено".into(),
                 Err(e) => {
                     error = true;
-                    format!("Ошибка копирования: {e}")
+                    if self.schedule_retry(&e) {
+                        self.status.clone()
+                    } else {
+                        format!("Ошибка копирования: {e}")
+                    }
                 }
             };
+            self.annotate_status();
             return Some(error);
         }
         let Some(rx) = &self.settings else {
@@ -236,14 +336,22 @@ impl Scheduler {
         self.next = Some(Instant::now() + interval);
         ctx.request_repaint_after(interval);
         match result {
-            Ok(schedule) => {
+            Ok((schedule, history)) => {
+                if let Some((last, stages)) = history {
+                    self.last_success = last;
+                    self.stages = stages;
+                }
                 if saving || self.status.starts_with("Ошибка чтения расписания") {
                     self.status.clear();
                 }
                 if saving {
                     self.attempted = None;
                 }
+                let old_status = self.status.clone();
                 self.apply(schedule);
+                if old_status != self.status {
+                    self.annotate_status();
+                }
             }
             Err(e) => {
                 let message = if saving {
@@ -259,9 +367,13 @@ impl Scheduler {
             }
         }
         let now = Local::now().naive_local();
-        if self.schedule.due(now, self.attempted) {
+        let retry_ready = self.retry_day != Some(now.date()) || self.retry_at.is_none_or(|t| Instant::now() >= t);
+        if retry_ready && self.schedule.due(now, self.attempted) {
             if let Err(e) = self.start(ctx, now.date()) {
-                self.status = format!("Ошибка запуска: {e}");
+                if !self.schedule_retry(&e) {
+                    self.status = format!("Ошибка запуска: {e}");
+                }
+                self.annotate_status();
                 return Some(true);
             }
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -273,6 +385,38 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_are_bounded_and_cancellation_is_terminal() {
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::WouldBlock), 0).is_some());
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::StorageFull), 0).is_some());
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::NotFound), 1).is_some());
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::Interrupted), 0).is_none());
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::WouldBlock), 5).is_none());
+        assert!(retry_delay(&io::Error::from(io::ErrorKind::InvalidData), 0).is_none());
+    }
+
+    #[test]
+    fn transient_result_retries_but_stop_prevents_retry() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let ctx = egui::Context::default();
+        for stopped in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Err(io::Error::from(io::ErrorKind::WouldBlock))).unwrap();
+            let mut scheduler = Scheduler {
+                attempted: Some(day),
+                retry_day: Some(day),
+                running: Some(Running {
+                    cancel: Arc::new(AtomicBool::new(stopped)),
+                    result: rx,
+                }),
+                ..Default::default()
+            };
+            scheduler.tick(&ctx);
+            assert_eq!(scheduler.retry_at.is_some(), !stopped);
+            assert_eq!(scheduler.attempted, if stopped { Some(day) } else { None });
+        }
+    }
+
     #[test]
     fn due_once_daily_with_catch_up() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();

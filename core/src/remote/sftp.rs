@@ -86,7 +86,7 @@ fn ssh_err(e: russh::Error) -> io::Error {
     }
 }
 
-/// Проверяет ключ сервера. Известный отпечаток обязан совпасть; первый раз ключ запоминается.
+/// Проверяет закреплённый ключ. Пустой expected разрешён только при запросе отпечатка без входа.
 struct Checker {
     expected: String,
     seen: Arc<Mutex<String>>,
@@ -105,6 +105,28 @@ impl client::Handler for Checker {
     }
 }
 
+/// The handshake discloses the server key, but never sends a password.
+pub(super) fn probe_host_key(p: &Profile) -> io::Result<String> {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let checker = Checker {
+        expected: p.host_key.trim().to_string(),
+        seen: seen.clone(),
+    };
+    block(p.timeout() * 2, async {
+        let cfg = client::Config::default();
+        let ssh = client::connect(Arc::new(cfg), (p.host.as_str(), p.port), checker)
+            .await
+            .map_err(ssh_err)?;
+        drop(ssh);
+        Ok(())
+    })?;
+    let key = seen.lock().unwrap().clone();
+    if key.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Сервер не прислал ключ"));
+    }
+    Ok(key)
+}
+
 pub struct SftpFs {
     /// Соединение SSH держим, пока жив SFTP-канал.
     _ssh: Handle<Checker>,
@@ -115,6 +137,12 @@ pub struct SftpFs {
 
 impl SftpFs {
     pub fn connect(p: &Profile, password: &str) -> io::Result<Self> {
+        if p.host_key.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Подтвердите ключ сервера перед отправкой пароля",
+            ));
+        }
         let timeout = p.timeout();
         let seen = Arc::new(Mutex::new(String::new()));
         let checker = Checker {
@@ -188,6 +216,12 @@ impl RemoteFs for SftpFs {
             let rd = sftp.read_dir(dir).await.map_err(sftp_err)?;
             for e in rd {
                 let name = e.file_name().to_string();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                if !super::safe_name(&name) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Небезопасное имя файла"));
+                }
                 let md = e.metadata();
                 let mut is_dir = md.is_dir();
                 let is_symlink = md.is_symlink();

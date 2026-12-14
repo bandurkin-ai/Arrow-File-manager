@@ -28,7 +28,7 @@ impl TestServer {
     }
 
     pub fn profile_on(&self, port: u16) -> Profile {
-        Profile {
+        let mut profile = Profile {
             id: 1,
             name: "test".into(),
             protocol: self.protocol,
@@ -39,7 +39,11 @@ impl TestServer {
             timeout_secs: 5,
             connections: 3,
             ..Profile::default()
+        };
+        if self.protocol == Protocol::Sftp {
+            profile.host_key = super::probe_host_key(&profile).expect("test host key");
         }
+        profile
     }
 }
 
@@ -375,7 +379,11 @@ impl russh_sftp::server::Handler for Sftp {
         let mut files = Vec::new();
         for e in std::fs::read_dir(path).map_err(code)? {
             let e = e.map_err(code)?;
-            let m = e.metadata().map_err(code)?;
+            let m = match std::fs::symlink_metadata(e.path()) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(code(e)),
+            };
             files.push(File::new(e.file_name().to_string_lossy().into_owned(), (&m).into()));
         }
         Ok(Name { id, files })

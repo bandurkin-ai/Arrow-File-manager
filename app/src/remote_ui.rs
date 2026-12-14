@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use egui::{Color32, RichText, Ui};
 use egui_phosphor::regular as ic;
-use strela_core::remote::{cred, Pool, Profile, Protocol};
+use strela_core::remote::{cred, probe_host_key, Pool, Profile, Protocol};
 
 use crate::theme;
 
@@ -24,15 +24,21 @@ pub enum Event {
     Opened(Box<Opened>),
 }
 
+enum ConnectResult {
+    Opened(Box<Opened>),
+    ConfirmKey(String),
+}
+
 pub struct ConnDialog {
     selected: Option<usize>,
     edit: Profile,
     password: String,
     remember: bool,
     status: Option<(String, bool)>,
-    connecting: Option<Receiver<io::Result<Opened>>>,
+    connecting: Option<Receiver<io::Result<ConnectResult>>>,
     /// Только для скриншотов: пароль не читать из хранилища.
     demo: bool,
+    pending_key: Option<String>,
 }
 
 impl ConnDialog {
@@ -45,6 +51,7 @@ impl ConnDialog {
             status: None,
             connecting: None,
             demo: false,
+            pending_key: None,
         };
         let idx = select
             .and_then(|id| profiles.iter().position(|p| p.id == id))
@@ -66,16 +73,24 @@ impl ConnDialog {
     fn select(&mut self, profiles: &[Profile], i: usize) {
         self.selected = Some(i);
         self.edit = profiles[i].clone();
+        self.pending_key = None;
+        self.status = None;
         self.password = if self.demo {
             String::new()
         } else {
-            cred::load(self.edit.id).unwrap_or_default()
+            match cred::load(&self.edit) {
+                Ok(password) => password.unwrap_or_default(),
+                Err(e) => {
+                    self.status = Some((format!("Не удалось прочитать пароль: {e}"), true));
+                    String::new()
+                }
+            }
         };
         self.remember = !self.password.is_empty() || (cred::available() && self.edit.id == 0);
-        self.status = None;
     }
 
     fn new_profile(&mut self) {
+        self.pending_key = None;
         self.selected = None;
         self.edit = Profile {
             protocol: Protocol::Sftp,
@@ -96,31 +111,52 @@ impl ConnDialog {
         }
         self.edit.host = self.edit.host.trim().to_string();
         self.edit.user = self.edit.user.trim().to_string();
-        if self.edit.id == 0 {
-            self.edit.id = *next_id;
+        let mut candidate = self.edit.clone();
+        let new_profile = candidate.id == 0;
+        if new_profile {
+            candidate.id = *next_id;
+        }
+        if !self.demo {
+            let credential_result = if self.remember && !self.password.is_empty() {
+                cred::save(&candidate, &self.password)
+            } else {
+                cred::delete(&candidate)
+            };
+            if let Err(e) = credential_result {
+                self.status = Some((format!("Не удалось обновить сохранённый пароль: {e}"), true));
+                return false;
+            }
+            if let Some(old) = profiles.iter().find(|p| p.id == candidate.id) {
+                if endpoint_changed(old, &candidate) {
+                    if let Err(e) = cred::delete(old) {
+                        let cleanup = cred::delete(&candidate)
+                            .err()
+                            .map(|e| format!("; не удалось удалить новую запись: {e}"))
+                            .unwrap_or_default();
+                        self.status = Some((format!("Не удалось удалить прежний пароль: {e}{cleanup}"), true));
+                        return false;
+                    }
+                }
+            }
+        }
+        self.edit = candidate;
+        if new_profile {
             *next_id += 1;
-            profiles.push(self.edit.clone());
-            self.selected = Some(profiles.len() - 1);
-        } else if let Some(p) = profiles.iter_mut().find(|p| p.id == self.edit.id) {
+        }
+        if let Some(p) = profiles.iter_mut().find(|p| p.id == self.edit.id) {
             *p = self.edit.clone();
         } else {
             profiles.push(self.edit.clone());
             self.selected = Some(profiles.len() - 1);
-        }
-        if !self.demo {
-            if self.remember && !self.password.is_empty() {
-                if let Err(e) = cred::save(self.edit.id, &self.edit.user, &self.password) {
-                    self.status = Some((format!("Пароль не сохранён: {e}"), true));
-                }
-            } else {
-                cred::delete(self.edit.id);
-            }
         }
         true
     }
 
     /// Подключиться без вопросов, если пароль уже сохранён (или он не нужен).
     pub fn connect_if_ready(&mut self, ctx: &egui::Context) {
+        if self.status.as_ref().is_some_and(|(_, error)| *error) {
+            return;
+        }
         if self.edit.validate().is_ok() && (!self.password.is_empty() || self.edit.user == "anonymous") {
             self.start_connect(ctx);
         }
@@ -132,16 +168,14 @@ impl ConnDialog {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            if profile.protocol == Protocol::Sftp && profile.host_key.trim().is_empty() {
+                let _ = tx.send(probe_host_key(&profile).map(ConnectResult::ConfirmKey));
+                ctx.request_repaint();
+                return;
+            }
             let pool = Pool::new(profile.clone(), password.clone());
             let mut sess = pool.take();
             let r = sess.open().map(|home| {
-                let mut profile = profile;
-                // Первое подключение по SFTP: запоминаем отпечаток ключа сервера.
-                if profile.host_key.is_empty() {
-                    if let Some(k) = sess.host_key.clone() {
-                        profile.host_key = k;
-                    }
-                }
                 let start = if profile.start_dir.trim().is_empty() {
                     home
                 } else {
@@ -150,7 +184,6 @@ impl ConnDialog {
                 let title = profile.title();
                 // Вернувшаяся в пул сессия тоже должна сверять ключ при переподключении.
                 sess.profile.host_key = profile.host_key.clone();
-                let pool = Pool::new(profile.clone(), password);
                 pool.give(sess);
                 Opened {
                     pool,
@@ -159,7 +192,7 @@ impl ConnDialog {
                     profile,
                 }
             });
-            let _ = tx.send(r);
+            let _ = tx.send(r.map(Box::new).map(ConnectResult::Opened));
             ctx.request_repaint();
         });
         self.connecting = Some(rx);
@@ -170,13 +203,17 @@ impl ConnDialog {
         let mut event = Event::None;
         if let Some(rx) = &self.connecting {
             match rx.try_recv() {
-                Ok(Ok(o)) => {
+                Ok(Ok(ConnectResult::ConfirmKey(key))) => {
+                    self.connecting = None;
+                    self.pending_key = Some(key);
+                }
+                Ok(Ok(ConnectResult::Opened(o))) => {
                     self.connecting = None;
                     // Сохраняем отпечаток ключа в настройках.
                     if let Some(p) = profiles.iter_mut().find(|p| p.id == o.profile.id) {
                         p.host_key = o.profile.host_key.clone();
                     }
-                    return Event::Opened(Box::new(o));
+                    return Event::Opened(o);
                 }
                 Ok(Err(e)) => {
                     self.connecting = None;
@@ -251,9 +288,33 @@ impl ConnDialog {
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.set_width(430.0);
-                ui.add_enabled_ui(!busy, |ui| self.form(ui));
+                let previous = self.edit.clone();
+                ui.add_enabled_ui(!busy && self.pending_key.is_none(), |ui| self.form(ui));
+                if endpoint_changed(&previous, &self.edit) {
+                    self.password.clear();
+                    self.edit.host_key.clear();
+                    self.pending_key = None;
+                }
             });
         });
+
+        if let Some(key) = self.pending_key.clone() {
+            ui.label("Проверьте отпечаток ключа сервера по доверенному каналу перед отправкой пароля:");
+            ui.monospace(&key);
+            ui.horizontal(|ui| {
+                if ui.button("Доверять ключу и подключиться").clicked() {
+                    self.edit.host_key = key;
+                    self.pending_key = None;
+                    if self.save(profiles, next_id) {
+                        self.start_connect(ui.ctx());
+                    }
+                }
+                if ui.button("Отклонить ключ").clicked() {
+                    self.pending_key = None;
+                    self.status = Some(("Ключ не подтверждён; пароль не отправлен".into(), true));
+                }
+            });
+        }
 
         // Состояние.
         ui.add_space(2.0);
@@ -283,9 +344,11 @@ impl ConnDialog {
                 .clicked()
             {
                 if let Some(i) = self.selected {
-                    let id = profiles[i].id;
+                    if let Err(e) = cred::delete(&profiles[i]) {
+                        self.status = Some((format!("Не удалось удалить пароль: {e}"), true));
+                        return;
+                    }
                     profiles.remove(i);
-                    cred::delete(id);
                     if profiles.is_empty() {
                         self.new_profile();
                     } else {
@@ -419,7 +482,9 @@ impl ConnDialog {
                     ui.label("Ключ сервера");
                     ui.horizontal(|ui| {
                         if e.host_key.is_empty() {
-                            ui.label(RichText::new("запомнится при первом подключении").color(theme::text_faint()));
+                            ui.label(
+                                RichText::new("потребует подтверждения при подключении").color(theme::text_faint()),
+                            );
                         } else {
                             ui.add(
                                 egui::Label::new(
@@ -443,4 +508,8 @@ impl ConnDialog {
                 }
             });
     }
+}
+
+fn endpoint_changed(a: &Profile, b: &Profile) -> bool {
+    a.protocol != b.protocol || !a.host.eq_ignore_ascii_case(&b.host) || a.port != b.port || a.user != b.user
 }

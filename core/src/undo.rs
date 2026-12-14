@@ -1,6 +1,62 @@
 //! Отмена (Ctrl+Z): переименование, перемещение, копирование, удаление в корзину.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{io, time::SystemTime};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    pub id: (u64, u64),
+    pub directory: bool,
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl FileVersion {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let md = path.symlink_metadata()?;
+        if !(md.is_file() || md.is_dir()) {
+            return Err(io::Error::other("Объект не является файлом или каталогом"));
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&md) & 0x400 != 0 {
+            return Err(io::Error::other("Точка повторной обработки"));
+        }
+        let id = crate::sys::file_id(path)
+            .ok_or_else(|| io::Error::other("Недоступен идентификатор файла"))?
+            .0;
+        Ok(Self {
+            id,
+            directory: md.is_dir(),
+            size: md.len(),
+            modified: md.modified()?,
+            created: md.created().ok(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Guards {
+    pub files: Vec<FileVersion>,
+    pub created_dirs: Vec<(PathBuf, (u64, u64))>,
+    pub removed_dirs: Vec<PathBuf>,
+}
+
+impl Guards {
+    pub fn check(&self, i: usize, path: &Path) -> io::Result<()> {
+        if self
+            .files
+            .get(i)
+            .is_some_and(|v| FileVersion::read(path).as_ref().ok() == Some(v))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "Объект изменился или недоступен. Отмена остановлена: {}",
+            path.display()
+        )))
+    }
+}
 
 /// Что можно откатить. Пары — (где сейчас, где было).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +76,7 @@ pub enum UndoOp {
 pub struct UndoEntry {
     pub title: String,
     pub op: UndoOp,
+    pub(crate) guards: Guards,
 }
 
 /// Стек отмены: последние 50 действий.
@@ -32,18 +89,19 @@ impl UndoStack {
     const MAX: usize = 50;
 
     pub fn push(&mut self, title: impl Into<String>, op: UndoOp) {
+        self.push_checked(title.into(), op, Guards::default());
+    }
+
+    pub(crate) fn push_checked(&mut self, title: String, op: UndoOp, guards: Guards) {
         let empty = match &op {
             UndoOp::Rename(v) | UndoOp::Move(v) => v.is_empty(),
             UndoOp::Copy(v) | UndoOp::Trash(v) => v.is_empty(),
             UndoOp::Create(_) => false,
         };
-        if empty {
+        if empty && guards.created_dirs.is_empty() && guards.removed_dirs.is_empty() {
             return;
         }
-        self.entries.push(UndoEntry {
-            title: title.into(),
-            op,
-        });
+        self.entries.push(UndoEntry { title, op, guards });
         if self.entries.len() > Self::MAX {
             self.entries.remove(0);
         }

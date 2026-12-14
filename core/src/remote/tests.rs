@@ -473,9 +473,11 @@ fn sftp_move_keeps_source_on_error() {
 #[test]
 fn sftp_host_key_is_remembered_and_checked() {
     let srv = sftp_server();
-    let mut s = Session::new(srv.profile(), PASS.into());
-    s.open().unwrap();
-    let key = s.host_key.clone().expect("отпечаток");
+    let mut unpinned = srv.profile();
+    unpinned.host_key.clear();
+    let mut s = Session::new(unpinned, PASS.into());
+    assert_eq!(s.open().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    let key = super::probe_host_key(&srv.profile()).unwrap();
     assert!(key.starts_with("SHA256:"), "{key}");
     // С правильным отпечатком — пускает, с чужим — нет.
     let mut ok = Session::new(
@@ -632,14 +634,157 @@ fn ftp_resume_download_and_upload_from_offset() {
 fn pool_hands_out_at_most_configured_connections() {
     let srv = sftp_server();
     let p = pool(&srv);
-    let mut ss: Vec<Session> = (0..5).map(|_| p.take()).collect();
+    let mut ss: Vec<Session> = (0..3).map(|_| p.take()).collect();
     for s in &mut ss {
         s.open().unwrap();
     }
+    let mut excess = p.clone().take();
+    excess.profile.timeout_secs = 3;
+    let started = std::time::Instant::now();
+    assert_eq!(excess.open().unwrap_err().kind(), std::io::ErrorKind::Other);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    p.give(ss.pop().unwrap());
+    excess.open().unwrap();
+    p.give(excess);
     for s in ss {
         p.give(s);
     }
     let kept = (0..10).map(|_| p.take()).filter(|s| s.is_connected()).count();
     assert_eq!(kept, 3);
     let _ = join("/", "x");
+}
+
+#[cfg(unix)]
+#[test]
+fn upload_move_preserves_symlink_sources_and_targets() {
+    let srv = sftp_server();
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("real"), b"keep").unwrap();
+    std::os::unix::fs::symlink(t.path().join("real"), t.path().join("link")).unwrap();
+    let mut m = JobManager::new(|| {});
+    start_upload(
+        &mut m,
+        pool(&srv),
+        vec![t.path().join("link")],
+        "/".into(),
+        opts(Conflict::Overwrite),
+        true,
+    );
+    wait(&m);
+    assert!(t.path().join("link").symlink_metadata().is_ok());
+    assert!(!srv.served().join("link").exists());
+    assert!(!last(&m).errors.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn download_refuses_symlink_directory_escape() {
+    let srv = sftp_server();
+    fs::create_dir(srv.served().join("tree")).unwrap();
+    fs::write(srv.served().join("tree/file"), b"remote").unwrap();
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("dest")).unwrap();
+    fs::create_dir(t.path().join("outside")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("outside"), t.path().join("dest/tree")).unwrap();
+    let mut s = Session::new(srv.profile(), PASS.into());
+    let it = item(&mut s, "/tree");
+    let mut m = JobManager::new(|| {});
+    start_download(
+        &mut m,
+        pool(&srv),
+        vec![it],
+        t.path().join("dest"),
+        opts(Conflict::Overwrite),
+        true,
+    );
+    wait(&m);
+    assert!(!t.path().join("outside/file").exists());
+    assert!(srv.served().join("tree/file").exists());
+    assert!(!last(&m).errors.is_empty());
+}
+
+#[test]
+fn download_rejects_stale_zero_length_metadata() {
+    let srv = sftp_server();
+    fs::write(srv.served().join("file"), b"changed").unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let mut m = JobManager::new(|| {});
+    start_download(
+        &mut m,
+        pool(&srv),
+        vec![RemoteItem {
+            path: "/file".into(),
+            is_dir: false,
+            size: 0,
+            modified: None,
+        }],
+        t.path().to_path_buf(),
+        opts(Conflict::Overwrite),
+        true,
+    );
+    wait(&m);
+    assert!(!t.path().join("file").exists());
+    assert!(srv.served().join("file").exists());
+    assert!(!last(&m).errors.is_empty());
+}
+
+#[test]
+fn failed_empty_directory_moves_preserve_sources() {
+    let srv = sftp_server();
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("empty")).unwrap();
+    fs::write(srv.served().join("empty"), b"occupied").unwrap();
+    let mut m = JobManager::new(|| {});
+    start_upload(
+        &mut m,
+        pool(&srv),
+        vec![t.path().join("empty")],
+        "/".into(),
+        opts(Conflict::Overwrite),
+        true,
+    );
+    wait(&m);
+    assert!(t.path().join("empty").is_dir());
+    assert!(!last(&m).errors.is_empty());
+
+    fs::create_dir(srv.served().join("remote-empty")).unwrap();
+    fs::create_dir(t.path().join("dest")).unwrap();
+    fs::write(t.path().join("dest/remote-empty"), b"occupied").unwrap();
+    let mut s = Session::new(srv.profile(), PASS.into());
+    let it = item(&mut s, "/remote-empty");
+    start_download(
+        &mut m,
+        pool(&srv),
+        vec![it],
+        t.path().join("dest"),
+        opts(Conflict::Overwrite),
+        true,
+    );
+    wait(&m);
+    assert!(srv.served().join("remote-empty").is_dir());
+    assert!(!last(&m).errors.is_empty());
+}
+
+#[test]
+fn upload_rejects_same_length_source_change_before_publication() {
+    let srv = sftp_server();
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("changing.bin");
+    fs::write(&path, vec![1u8; 3_000_000]).unwrap();
+    let mut o = opts(Conflict::Overwrite);
+    o.speed_limit = 1_000_000;
+    let mut m = JobManager::new(|| {});
+    start_upload(&mut m, pool(&srv), vec![path.clone()], "/".into(), o, true);
+    for _ in 0..500 {
+        if last(&m).done_bytes >= 100_000 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(m.has_active(), "must modify the source during transfer");
+    fs::write(&path, vec![2u8; 3_000_000]).unwrap();
+    wait(&m);
+    assert!(!last(&m).errors.is_empty());
+    assert_eq!(fs::read(path).unwrap(), vec![2u8; 3_000_000]);
+    assert!(!srv.served().join("changing.bin").exists());
 }

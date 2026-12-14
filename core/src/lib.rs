@@ -18,6 +18,7 @@ pub mod remove;
 pub mod rename;
 pub mod robocopy;
 pub mod search;
+mod staging;
 pub mod sunburst;
 pub mod sys;
 pub mod textfile;

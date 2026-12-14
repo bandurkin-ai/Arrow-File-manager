@@ -703,11 +703,13 @@ fn resume_after_crash_finishes_without_duplicates() {
         opts(Conflict::Rename),
     );
     spec.pairs = Some(vec![(a.join("set"), b.join("set (2)"))]);
-    store.save(Pending {
-        key: 7,
-        title: "x".into(),
-        spec,
-    });
+    store
+        .save(Pending {
+            key: 7,
+            title: "x".into(),
+            spec,
+        })
+        .unwrap();
     drop(store); // окно «упало»: слот свободен
     let mut m = JobManager::new(|| {}).with_store(Store::new(t.path().join("data")));
     let pending = m.pending();
@@ -1142,4 +1144,152 @@ fn random_rename_rules_never_panic() {
         // Допустим любой исход, кроме паники.
         let _ = plan(&items, &rule);
     }
+}
+
+#[test]
+fn resume_copy_requires_content_and_reports_lost_source() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    let dst = t.path().join("destination");
+    fs::write(&src, b"real").unwrap();
+    fs::write(&dst, b"fake").unwrap();
+    let mt = src.metadata().unwrap().modified().unwrap();
+    File::options()
+        .write(true)
+        .open(&dst)
+        .unwrap()
+        .set_modified(mt)
+        .unwrap();
+    let mut spec = JobSpec::new(
+        JobKind::Copy,
+        vec![src.clone()],
+        Some(t.path().into()),
+        opts(Conflict::Overwrite),
+    );
+    spec.opts.verify = true;
+    spec.pairs = Some(vec![
+        (src, dst.clone()),
+        (t.path().join("lost"), t.path().join("never-created")),
+    ]);
+    spec.resume = true;
+    let mut m = JobManager::new(|| {});
+    m.start_spec(spec);
+    wait(&m);
+    assert_eq!(fs::read(dst).unwrap(), b"real");
+    assert_eq!(m.jobs()[0].progress().errors.len(), 1);
+}
+
+#[test]
+fn move_verification_preserves_edited_or_replaced_files_and_honors_cancel() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dst = t.path().join("dst");
+    for which in 0..5 {
+        fs::write(&src, b"good").unwrap();
+        fs::write(&dst, b"good").unwrap();
+        let proof = Receipt {
+            source: Some(FileVersion::read(&src).unwrap()),
+            destination: Some(FileVersion::read(&dst).unwrap()),
+        };
+        match which {
+            0 => fs::write(&src, b"edit").unwrap(),
+            1 => fs::write(&dst, b"oops").unwrap(),
+            2 => {
+                fs::rename(&src, t.path().join("old")).unwrap();
+                fs::write(&src, b"good").unwrap();
+            }
+            3 => {
+                fs::rename(&dst, t.path().join("prior")).unwrap();
+                fs::write(&dst, b"good").unwrap();
+            }
+            _ => {}
+        }
+        assert!(remove_verified(&Ctx::for_test(which == 4), &src, &dst, proof).is_err());
+        assert!(src.exists());
+    }
+}
+
+#[test]
+fn undo_copy_checks_versions_in_worker_and_preserves_new_siblings() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(src.join("file"), b"data").unwrap();
+    let mut m = JobManager::new(|| {});
+    m.start(JobKind::Copy, vec![src], Some(dest.clone()), Conflict::Rename);
+    wait(&m);
+    let mut stack = UndoStack::default();
+    m.drain_undo_into(&mut stack);
+    let op = stack.pop().unwrap();
+    let folder = dest.join("src");
+    fs::write(folder.join("other"), b"keep").unwrap();
+    fs::write(folder.join("file"), b"new version").unwrap();
+    let id = m.undo_transfer(op, opts(Conflict::Rename)).unwrap();
+    wait(&m);
+    assert!(matches!(m.job(id).unwrap().progress().state, JobState::Failed(_)));
+    assert_eq!(fs::read(folder.join("file")).unwrap(), b"new version");
+    assert_eq!(fs::read(folder.join("other")).unwrap(), b"keep");
+}
+
+#[test]
+fn undo_recreates_removed_parents_and_keeps_foreign_children() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let file = dest.join("moved");
+    fs::write(&file, b"data").unwrap();
+    let mut stack = UndoStack::default();
+    stack.push_checked(
+        "move".into(),
+        UndoOp::Move(vec![(file.clone(), src.join("file"))]),
+        Guards {
+            files: vec![FileVersion::read(&file).unwrap()],
+            removed_dirs: vec![src.join("empty"), src.clone()],
+            created_dirs: vec![(dest.clone(), sys::file_id(&dest).unwrap().0)],
+        },
+    );
+    fs::write(dest.join("other"), b"foreign").unwrap();
+    let mut m = JobManager::new(|| {});
+    m.undo_transfer(stack.pop().unwrap(), opts(Conflict::Rename)).unwrap();
+    wait(&m);
+    assert_eq!(fs::read(src.join("file")).unwrap(), b"data");
+    assert!(src.join("empty").is_dir());
+    assert_eq!(fs::read(dest.join("other")).unwrap(), b"foreign");
+}
+
+#[test]
+fn legacy_permanent_delete_and_wipe_cannot_replay_paths() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("new");
+    fs::write(&src, b"keep").unwrap();
+    let mut m = JobManager::new(|| {});
+    for kind in [JobKind::Delete, JobKind::Wipe] {
+        let spec = JobSpec::new(kind, vec![src.clone()], None, CopyOptions::default());
+        m.resume_pending(vec![Pending {
+            key: 11,
+            title: "old".into(),
+            spec,
+        }]);
+        wait(&m);
+        assert_eq!(fs::read(&src).unwrap(), b"keep");
+        assert!(matches!(m.jobs().last().unwrap().progress().state, JobState::Failed(_)));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn move_refuses_to_discard_an_unmatched_ntfs_stream() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("source");
+    let b = t.path().join("copy");
+    fs::write(&a, b"same").unwrap();
+    fs::write(&b, b"same").unwrap();
+    fs::write(t.path().join("source:extra"), b"important").unwrap();
+    assert!(!same_content(&Ctx::for_test(false), &a, &b).unwrap());
+    assert!(sys::ensure_single_stream(&a).is_err());
+    fs::write(t.path().join("copy:extra"), b"important").unwrap();
+    assert!(same_content(&Ctx::for_test(false), &a, &b).unwrap());
 }

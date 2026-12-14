@@ -33,26 +33,171 @@ pub(crate) fn run_trash(ctx: &Ctx, sources: &[PathBuf]) -> io::Result<Option<Und
     Ok(Some(UndoOp::Trash(trashed)))
 }
 
-/// Спрятать объекты перед фоновым удалением: переименовать в служебное скрытое имя в той же папке.
-/// Возвращает пары (спрятанное, исходное). Что не удалось спрятать — удаляется на месте.
-pub fn hide_all(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+/// Choose hidden names without moving anything: persist these pairs before hiding.
+pub(crate) fn plan_hide(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
     static N: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     sources
         .iter()
         .map(|src| {
-            let hidden = src.with_file_name(format!(
-                ".strela-del-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            if move_noreplace(src, &hidden).is_ok() {
+            let hidden = loop {
+                let candidate = src.with_file_name(format!(
+                    ".strela-del-{}-{stamp}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                if candidate.symlink_metadata().is_err() {
+                    break candidate;
+                }
+            };
+            (hidden, src.clone())
+        })
+        .collect()
+}
+
+/// Reconcile durable hide intents, including a crash before any/all renames.
+pub(crate) fn hide_planned(pairs: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    for (hidden, orig) in pairs {
+        if hidden == orig {
+            continue;
+        }
+        match hidden.symlink_metadata() {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match orig.symlink_metadata() {
+            Ok(_) => {
+                move_noreplace(orig, hidden)?;
+                sys::set_hidden(hidden);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {} // already deleted
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Hide without a journal. Callers needing crash recovery must persist plan_hide first.
+pub fn hide_all(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let pairs = plan_hide(sources);
+    pairs
+        .into_iter()
+        .map(|(hidden, orig)| {
+            if move_noreplace(&orig, &hidden).is_ok() {
                 sys::set_hidden(&hidden);
-                (hidden, src.clone())
+                (hidden, orig)
             } else {
-                (src.clone(), src.clone())
+                (orig.clone(), orig)
             }
         })
         .collect()
+}
+
+/// Identity of the directory entry itself, never the target of a link.
+pub(crate) fn delete_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = path.symlink_metadata().ok()?;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let h = CreateFileW(
+                path.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            let ok = GetFileInformationByHandle(h, &mut info) != 0;
+            CloseHandle(h);
+            ok.then_some((
+                info.dwVolumeSerialNumber as u64,
+                ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+            ))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// On recovery only touch hidden entries whose persisted identity still matches.
+/// Never re-hide an original name: it may already refer to a newly created object.
+pub(crate) fn verify_hidden(spec: &JobSpec) -> io::Result<()> {
+    if let Some(pairs) = &spec.pairs {
+        for (i, (hidden, orig)) in pairs.iter().enumerate() {
+            if hidden == orig {
+                return Err(io::Error::other("Нельзя безопасно продолжить удаление исходного имени"));
+            }
+            match hidden.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let expected = spec.delete_identities.get(i).copied().flatten();
+                    if expected.is_some() && delete_identity(orig) == expected {
+                        return Err(io::Error::other(format!(
+                            "Удаление не началось, исходный объект сохранён: {}",
+                            orig.display()
+                        )));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            let expected = spec.delete_identities.get(i).copied().flatten();
+            if expected.is_none() || delete_identity(hidden) != expected {
+                return Err(io::Error::other(format!(
+                    "Не подтверждена принадлежность скрытого объекта: {}",
+                    hidden.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_spec(spec: &JobSpec) -> Vec<PathBuf> {
+    let Some(pairs) = &spec.pairs else {
+        return Vec::new();
+    };
+    let mut failed = Vec::new();
+    for (i, pair) in pairs.iter().enumerate() {
+        if pair.0 == pair.1 {
+            continue;
+        }
+        if pair
+            .0
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let expected = spec.delete_identities.get(i).copied().flatten();
+        if expected.is_none() || delete_identity(&pair.0) != expected {
+            failed.push(pair.0.clone());
+        } else {
+            failed.extend(unhide_all(std::slice::from_ref(pair)));
+        }
+    }
+    failed
 }
 
 /// Вернуть спрятанное на место (отмена фонового удаления). Если исходное имя занято — «имя (2)».
@@ -60,8 +205,16 @@ pub fn hide_all(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
 pub fn unhide_all(pairs: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     let mut failed = Vec::new();
     for (hidden, orig) in pairs {
-        if hidden == orig || hidden.symlink_metadata().is_err() {
+        if hidden == orig {
             continue;
+        }
+        match hidden.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                failed.push(hidden.clone());
+                continue;
+            }
         }
         let target = if orig.symlink_metadata().is_ok() {
             let dir = orig.parent().unwrap_or(Path::new(""));
@@ -151,6 +304,9 @@ fn remove_entry(p: &Path) -> io::Result<()> {
 
 /// Удаление навсегда: сначала обход, потом файлы в несколько потоков, потом папки от глубоких к верхним.
 pub(crate) fn run_delete(ctx: &Ctx, spec: &JobSpec) -> io::Result<Option<UndoOp>> {
+    if spec.background {
+        verify_hidden(spec)?;
+    }
     let pairs: Vec<(PathBuf, PathBuf)> = match &spec.pairs {
         Some(p) => p.clone(),
         None => spec.sources.iter().map(|s| (s.clone(), s.clone())).collect(),
@@ -208,7 +364,7 @@ pub(crate) fn run_delete(ctx: &Ctx, spec: &JobSpec) -> io::Result<Option<UndoOp>
         }
     }
     // Что не удалилось (отмена, ошибки) — вернуть под прежним именем.
-    for p in unhide_all(&pairs) {
+    for p in restore_spec(spec) {
         ctx.error(format!(
             "Не удалось вернуть прежнее имя: осталось как {} (видно при показе скрытых, Ctrl+H)",
             p.display()
@@ -384,12 +540,143 @@ mod tests {
     }
 
     #[test]
+    fn resume_never_rehides_recreated_original() {
+        let t = tempfile::tempdir().unwrap();
+        let orig = t.path().join("original");
+        fs::write(&orig, b"old").unwrap();
+        let mut spec = JobSpec::new(JobKind::Delete, vec![orig.clone()], None, CopyOptions::default());
+        spec.pairs = Some(plan_hide(&spec.sources));
+        spec.delete_identities = vec![delete_identity(&orig)];
+        hide_planned(spec.pairs.as_ref().unwrap()).unwrap();
+        let old = fs::File::open(&spec.pairs.as_ref().unwrap()[0].0).unwrap();
+        fs::remove_file(&spec.pairs.as_ref().unwrap()[0].0).unwrap();
+        fs::write(&orig, b"new").unwrap();
+        drop(old);
+        spec.resume = true;
+        verify_hidden(&spec).unwrap();
+        let ctx = Ctx::for_test(false);
+        run_delete(&ctx, &spec).unwrap();
+        assert_eq!(fs::read(&orig).unwrap(), b"new");
+    }
+
+    #[test]
+    fn resume_before_hide_reports_unresolved_and_preserves_original() {
+        let t = tempfile::tempdir().unwrap();
+        let orig = t.path().join("original");
+        fs::write(&orig, b"old").unwrap();
+        let mut spec = JobSpec::new(JobKind::Delete, vec![orig.clone()], None, CopyOptions::default());
+        spec.pairs = Some(plan_hide(&spec.sources));
+        spec.delete_identities = vec![delete_identity(&orig)];
+        spec.resume = true;
+        assert!(verify_hidden(&spec).is_err());
+        assert_eq!(fs::read(orig).unwrap(), b"old");
+    }
+
+    #[test]
+    fn recovery_rejects_foreign_hidden_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let orig = t.path().join("original");
+        fs::write(&orig, b"old").unwrap();
+        let mut spec = JobSpec::new(JobKind::Delete, vec![orig.clone()], None, CopyOptions::default());
+        spec.pairs = Some(plan_hide(&spec.sources));
+        spec.delete_identities = vec![delete_identity(&orig)];
+        fs::write(&spec.pairs.as_ref().unwrap()[0].0, b"foreign").unwrap();
+        assert!(verify_hidden(&spec).is_err());
+        assert_eq!(restore_spec(&spec).len(), 1);
+        assert_eq!(fs::read(&orig).unwrap(), b"old");
+    }
+
+    #[test]
+    fn discard_retains_record_when_restoration_fails() {
+        let t = tempfile::tempdir().unwrap();
+        let hidden = t.path().join("hidden");
+        let blocked = t.path().join("not-a-directory");
+        fs::write(&hidden, b"keep").unwrap();
+        fs::write(&blocked, b"block").unwrap();
+        let mut spec = JobSpec::new(
+            JobKind::Delete,
+            vec![blocked.join("original")],
+            None,
+            CopyOptions::default(),
+        );
+        spec.background = true;
+        spec.pairs = Some(vec![(hidden.clone(), blocked.join("original"))]);
+        spec.delete_identities = vec![delete_identity(&hidden)];
+        let store = crate::journal::Store::new(t.path().join("journal"));
+        store
+            .save(crate::journal::Pending {
+                key: 1,
+                title: "delete".into(),
+                spec,
+            })
+            .unwrap();
+        let m = JobManager::new(|| {}).with_store(store);
+        assert!(m.discard_pending(m.pending()).is_err());
+        assert_eq!(m.pending().len(), 1);
+        assert_eq!(fs::read(hidden).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn failed_resume_keeps_old_record_and_does_no_work() {
+        let t = tempfile::tempdir().unwrap();
+        let source = t.path().join("source");
+        fs::write(&source, b"keep").unwrap();
+        let store = crate::journal::Store::new(t.path().join("journal"));
+        let destination = t.path().join("dest");
+        fs::create_dir(&destination).unwrap();
+        let spec = JobSpec::new(
+            JobKind::Move,
+            vec![source.clone()],
+            Some(destination.clone()),
+            CopyOptions::default(),
+        );
+        store
+            .save(crate::journal::Pending {
+                key: 7,
+                title: "move".into(),
+                spec,
+            })
+            .unwrap();
+        let list = store.pending();
+        let path = store.pending_path();
+        let backup = t.path().join("saved-journal");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut m = JobManager::new(|| {}).with_store(store);
+        m.resume_pending(list);
+        wait(&m);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, path).unwrap();
+        assert_eq!(m.pending()[0].key, 7);
+        assert!(!destination.join("source").exists());
+        assert_eq!(fs::read(source).unwrap(), b"keep");
+        assert!(!m.jobs()[0].progress().errors.is_empty());
+    }
+
+    #[test]
+    fn unavailable_journal_does_not_hide_or_delete() {
+        let t = tempfile::tempdir().unwrap();
+        let victim = t.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let blocked = t.path().join("blocked");
+        fs::write(&blocked, b"file").unwrap();
+        let mut m = JobManager::new(|| {}).with_store(crate::journal::Store::new(blocked));
+        let mut spec = JobSpec::new(JobKind::Delete, vec![victim.clone()], None, CopyOptions::default());
+        spec.background = true;
+        m.start_spec(spec);
+        wait(&m);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(!m.jobs()[0].progress().errors.is_empty());
+    }
+
+    #[test]
     fn background_delete_hides_at_once_and_removes_everything() {
         let t = tempfile::tempdir().unwrap();
         let victim = t.path().join("огромная папка");
         big_tree(&victim);
         fs::write(t.path().join("keep.txt"), b"keep").unwrap();
-        let mut m = JobManager::new(|| {});
+        let journal = tempfile::tempdir().unwrap();
+        let mut m = JobManager::new(|| {}).with_store(crate::journal::Store::new(journal.path().into()));
         let mut spec = JobSpec::new(JobKind::Delete, vec![victim.clone()], None, CopyOptions::default());
         spec.background = true;
         m.start_spec(spec);
