@@ -107,9 +107,10 @@ pub fn stale_stages(destination: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(stages)
 }
 
-/// Find the latest fully verified snapshot belonging to this source.
-pub fn last_success(source: &Path, destination: &Path, cancel: &AtomicBool) -> io::Result<Option<PathBuf>> {
-    let source = fs::canonicalize(source)?;
+// Match the path returned by snapshot(), including Windows verbatim prefixes.
+fn history_candidates(destination: &Path, cancel: &AtomicBool) -> io::Result<Vec<(String, PathBuf)>> {
+    validate_root(destination)?;
+    let destination = fs::canonicalize(destination)?;
     let mut candidates = Vec::new();
     for entry in fs::read_dir(destination)? {
         check_cancel(cancel)?;
@@ -122,7 +123,13 @@ pub fn last_success(source: &Path, destination: &Path, cancel: &AtomicBool) -> i
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (day, path) in candidates {
+    Ok(candidates)
+}
+
+/// Find the latest fully verified snapshot belonging to this source.
+pub fn last_success(source: &Path, destination: &Path, cancel: &AtomicBool) -> io::Result<Option<PathBuf>> {
+    let source = fs::canonicalize(source)?;
+    for (day, path) in history_candidates(destination, cancel)? {
         match verify_snapshot(&source, &path, &day, cancel) {
             Ok(()) => return Ok(Some(path)),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
@@ -143,18 +150,7 @@ pub fn last_recorded_success(source: &Path, destination: &Path) -> io::Result<Op
         day: String,
     }
     let source = fs::canonicalize(source)?;
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(destination)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(day) = name.strip_prefix("Strela-") {
-            if validate_day(day).is_ok() {
-                candidates.push((day.to_owned(), entry.path()));
-            }
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (day, path) in candidates {
+    for (day, path) in history_candidates(destination, &AtomicBool::new(false))? {
         if validate_root(&path).is_err() {
             continue;
         }
@@ -399,6 +395,7 @@ fn snapshot_inner(source: &Path, destination: &Path, day: &str, cancel: &AtomicB
         .open(stage_path.join(MANIFEST))?;
     serde_json::to_writer(&mut file, &manifest)?;
     file.sync_all()?;
+    drop(file);
     check_cancel(cancel)?;
 
     // The lock serializes our own publishers. Rechecking immediately before the
@@ -825,6 +822,20 @@ fn already_exists(path: &Path) -> io::Error {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn history_uses_the_same_absolute_paths_as_snapshot() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("source");
+        let dst = t.path().join("backups");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let cancel = AtomicBool::new(false);
+        let path = snapshot(&src, &dst, "2026-12-13", &cancel).unwrap();
+        let alias = src.join("..").join("backups");
+        assert_eq!(last_recorded_success(&src, &alias).unwrap(), Some(path.clone()));
+        assert_eq!(last_success(&src, &alias, &cancel).unwrap(), Some(path));
+    }
 
     #[test]
     fn existing_snapshot_requires_valid_manifest_and_matching_source() {

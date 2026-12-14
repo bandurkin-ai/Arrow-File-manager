@@ -83,7 +83,7 @@ impl Store {
         self.dir.join("journal.log")
     }
 
-    fn pending_path(&self) -> PathBuf {
+    pub(crate) fn pending_path(&self) -> PathBuf {
         if self.slot == 0 {
             self.dir.join("pending.json")
         } else {
@@ -277,12 +277,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = Store::new(t.path().into());
         s.save(pending_item(1)).unwrap();
-        let backup = t.path().with_extension("saved");
-        fs::rename(t.path(), &backup).unwrap();
-        fs::write(t.path(), b"blocked").unwrap();
+        // Windows keeps the store directory locked while its instance file is open.
+        let path = s.pending_path();
+        let backup = t.path().join("saved");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
         assert!(s.replace(1, pending_item(2)).is_err());
-        fs::remove_file(t.path()).unwrap();
-        fs::rename(backup, t.path()).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, path).unwrap();
         assert_eq!(s.pending()[0].key, 1);
     }
 

@@ -622,25 +622,33 @@ mod tests {
         let source = t.path().join("source");
         fs::write(&source, b"keep").unwrap();
         let store = crate::journal::Store::new(t.path().join("journal"));
-        let spec = JobSpec::new(JobKind::Delete, vec![source.clone()], None, CopyOptions::default());
+        let destination = t.path().join("dest");
+        fs::create_dir(&destination).unwrap();
+        let spec = JobSpec::new(
+            JobKind::Move,
+            vec![source.clone()],
+            Some(destination.clone()),
+            CopyOptions::default(),
+        );
         store
             .save(crate::journal::Pending {
                 key: 7,
-                title: "delete".into(),
+                title: "move".into(),
                 spec,
             })
             .unwrap();
         let list = store.pending();
-        let dir = store.dir().to_owned();
+        let path = store.pending_path();
         let backup = t.path().join("saved-journal");
-        fs::rename(&dir, &backup).unwrap();
-        fs::write(&dir, b"blocked").unwrap();
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
         let mut m = JobManager::new(|| {}).with_store(store);
         m.resume_pending(list);
         wait(&m);
-        fs::remove_file(&dir).unwrap();
-        fs::rename(backup, dir).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, path).unwrap();
         assert_eq!(m.pending()[0].key, 7);
+        assert!(!destination.join("source").exists());
         assert_eq!(fs::read(source).unwrap(), b"keep");
         assert!(!m.jobs()[0].progress().errors.is_empty());
     }
