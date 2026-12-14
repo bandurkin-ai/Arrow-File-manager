@@ -75,7 +75,7 @@ pub struct Profile {
     pub start_dir: String,
     /// Принимать любой сертификат сервера (FTPS). Небезопасно: только для своих серверов.
     pub trust_any_cert: bool,
-    /// Отпечаток ключа сервера SFTP (`SHA256:…`). Пусто — запоминается при первом подключении.
+    /// Отпечаток ключа сервера SFTP (`SHA256:…`). Пусто — требуется подтверждение перед первым входом.
     pub host_key: String,
     /// Сколько секунд ждать ответа сервера.
     pub timeout_secs: u32,
@@ -202,6 +202,32 @@ pub fn connect(p: &Profile, password: &str) -> io::Result<Connected> {
 
 // ---------- пути на сервере ----------
 
+/// A single filename safe to materialize on Windows as well as Unix.
+pub(super) fn safe_name(n: &str) -> bool {
+    if n.is_empty()
+        || n.encode_utf16().count() > 255
+        || n == "."
+        || n == ".."
+        || n.ends_with(['.', ' '])
+        || n.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = n.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+        })
+}
+
+/// Obtain an SFTP host fingerprint without sending credentials.
+pub fn probe_host_key(p: &Profile) -> io::Result<String> {
+    p.validate()
+        .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+    sftp::probe_host_key(p)
+}
+
 /// Склеивает папку и имя: `join("/a", "b")` → `/a/b`.
 pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
@@ -243,6 +269,34 @@ pub(crate) fn other(msg: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn names_must_be_safe_windows_components() {
+        for n in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            "C:foo",
+            "x:stream",
+            "nul.txt",
+            "COM1",
+            "lpt².log",
+            "x.",
+            "x ",
+            "a\n",
+            "a?b",
+            "CONIN$",
+            "con .txt",
+        ] {
+            assert!(!safe_name(n), "{n:?}");
+        }
+        for n in ["file.txt", "normal directory", "комната", "COM10.txt"] {
+            assert!(safe_name(n));
+        }
+    }
 
     #[test]
     fn remote_paths() {

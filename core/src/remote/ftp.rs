@@ -158,18 +158,63 @@ impl FtpFs {
     }
 }
 
-fn to_entry(f: &suppaftp::list::File) -> Option<RemoteEntry> {
+fn to_entry(f: &suppaftp::list::File) -> RemoteEntry {
     let name = f.name().to_string();
-    if name == "." || name == ".." || name.is_empty() {
-        return None;
-    }
-    Some(RemoteEntry {
+    RemoteEntry {
         name,
         is_dir: f.is_directory(),
         is_symlink: f.is_symlink(),
         size: f.size() as u64,
         modified: Some(f.modified()).filter(|t| *t > SystemTime::UNIX_EPOCH),
-    })
+    }
+}
+
+fn parse_listing(lines: Vec<String>, mlsd: bool) -> io::Result<Vec<RemoteEntry>> {
+    let mut out = Vec::new();
+    for line in lines {
+        if mlsd {
+            let (facts, name) = line
+                .split_once(' ')
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Неверный формат MLSD"))?;
+            if name.is_empty()
+                || (!facts.is_empty()
+                    && (!facts.ends_with(';')
+                        || facts.trim_end_matches(';').split(';').any(|fact| !fact.contains('='))))
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Неверный формат MLSD"));
+            }
+            if facts
+                .split(';')
+                .any(|fact| fact.eq_ignore_ascii_case("type=cdir") || fact.eq_ignore_ascii_case("type=pdir"))
+            {
+                continue;
+            }
+        }
+        let parsed = if mlsd {
+            ListParser::parse_mlsd(&line)
+        } else {
+            ListParser::parse_posix(&line).or_else(|_| ListParser::parse_dos(&line))
+        }
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Не удалось разобрать список файлов сервера"))?;
+        if !mlsd && parsed.is_directory() && matches!(parsed.name(), "." | "..") {
+            continue;
+        }
+        out.push(to_entry(&parsed));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    #[test]
+    fn malformed_listings_fail_instead_of_hiding_entries() {
+        assert!(parse_listing(vec!["garbage".into()], false).is_err());
+        assert!(parse_listing(vec!["garbage".into()], true).is_err());
+        assert!(parse_listing(vec!["type=cdir; .".into(), "type=pdir; ..".into()], true)
+            .unwrap()
+            .is_empty());
+    }
 }
 
 impl RemoteFs for FtpFs {
@@ -178,25 +223,11 @@ impl RemoteFs for FtpFs {
     }
 
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
-        let mut out = Vec::new();
         if self.mlsd {
-            let lines = self.ftp.mlsd(Some(dir)).map_err(map_err)?;
-            for l in lines {
-                if let Ok(f) = ListParser::parse_mlsd(&l) {
-                    // «cdir» и «pdir» — это сама папка и родитель.
-                    out.extend(to_entry(&f));
-                }
-            }
-            return Ok(out);
+            parse_listing(self.ftp.mlsd(Some(dir)).map_err(map_err)?, true)
+        } else {
+            parse_listing(self.ftp.list(Some(dir)).map_err(map_err)?, false)
         }
-        let lines = self.ftp.list(Some(dir)).map_err(map_err)?;
-        for l in lines {
-            let parsed = ListParser::parse_posix(&l).or_else(|_| ListParser::parse_dos(&l));
-            if let Ok(f) = parsed {
-                out.extend(to_entry(&f));
-            }
-        }
-        Ok(out)
     }
 
     fn mkdir(&mut self, path: &str) -> io::Result<()> {
