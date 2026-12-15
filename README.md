@@ -146,7 +146,7 @@ cargo build --release -p strela
 
 Тесты интерфейса запускают egui без окна и проверяют щелчки, перетаскивание и подсчёт размеров.
 Готовый `Strela.exe` собирает GitHub Actions (`.github/workflows/build.yml`) и выкладывает в
-[Releases](https://github.com/bandurkin-ai/Arrow-File-manager/releases).
+[Releases](https://github.com/bandurkin-ai/Arrow-File-manager/releases). В Assets доступны только `Strela.exe` и два архива исходников от GitHub (ZIP и TAR.GZ). Скриншоты сохраняются в артефакте сборки GitHub Actions.
 
 ## Версии
 
