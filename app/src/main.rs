@@ -194,6 +194,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Стрела")
             .with_app_id("strela")
+            .with_drag_and_drop(true)
             .with_inner_size(if opts.compact { [800.0, 480.0] } else { [1280.0, 800.0] })
             .with_min_inner_size([720.0, 420.0])
             .with_icon(icon()),

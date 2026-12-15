@@ -341,16 +341,7 @@ impl Terminal {
                     None => out.push(0x03),
                 },
                 Event::Cut => out.push(0x18),
-                Event::Paste(s) => {
-                    let s = s.replace("\r\n", "\r").replace('\n', "\r");
-                    if bracketed {
-                        out.extend_from_slice(b"\x1b[200~");
-                        out.extend_from_slice(s.as_bytes());
-                        out.extend_from_slice(b"\x1b[201~");
-                    } else {
-                        out.extend_from_slice(s.as_bytes());
-                    }
-                }
+                Event::Paste(s) => append_paste(&mut out, &s, bracketed),
                 Event::Text(t) => out.extend_from_slice(t.as_bytes()),
                 Event::Key {
                     key,
@@ -600,12 +591,23 @@ impl Terminal {
     /// Вставить текст (правый щелчок без выделения).
     pub fn paste(&mut self, text: &str) {
         let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
-        let s = text.replace("\r\n", "\r").replace('\n', "\r");
-        if bracketed {
-            self.write(format!("\x1b[200~{s}\x1b[201~").as_bytes());
-        } else {
-            self.write(s.as_bytes());
-        }
+        let mut out = Vec::new();
+        // Правый щелчок не должен отправлять скопированную команду по завершающему Enter.
+        append_paste(&mut out, text.trim_end_matches(['\r', '\n']), bracketed);
+        self.write(&out);
+    }
+}
+
+fn append_paste(out: &mut Vec<u8>, text: &str, bracketed: bool) {
+    if text.is_empty() {
+        return;
+    }
+    if bracketed {
+        out.extend_from_slice(b"\x1b[200~");
+    }
+    out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+    if bracketed {
+        out.extend_from_slice(b"\x1b[201~");
     }
 }
 
@@ -763,6 +765,17 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_keeps_unicode_and_frames_multiline_text_once() {
+        let mut bytes = Vec::new();
+        append_paste(&mut bytes, "Привет 👋\r\nмир\n", true);
+        assert_eq!(bytes, "\x1b[200~Привет 👋\rмир\r\x1b[201~".as_bytes());
+        bytes.clear();
+        append_paste(&mut bytes, "", true);
+        append_paste(&mut bytes, "Ёж\nтест", false);
+        assert_eq!(bytes, "Ёж\rтест".as_bytes());
+    }
 
     #[test]
     fn keys_map_like_xterm() {

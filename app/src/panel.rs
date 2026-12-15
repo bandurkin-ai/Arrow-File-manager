@@ -116,7 +116,7 @@ pub struct Panel {
     sizes: HashMap<PathBuf, (DirSize, bool)>,
     size_queue: Option<SizeQueue>,
     /// Идёт перетаскивание файлов (выставляет приложение): панель подсвечивает цель.
-    pub dnd_active: bool,
+    pub drag_pos: Option<egui::Pos2>,
     /// Папка под указателем во время перетаскивания.
     pub drop_hover: Option<PathBuf>,
     /// Прямоугольник панели в последнем кадре.
@@ -209,7 +209,7 @@ impl Panel {
             term_open: false,
             sizes: HashMap::new(),
             size_queue: None,
-            dnd_active: false,
+            drag_pos: None,
             drop_hover: None,
             rect: Rect::NOTHING,
             footer_h: 30.0,
@@ -1789,7 +1789,7 @@ impl Panel {
 
         let scroll_to = std::mem::take(&mut self.scroll_to_cursor).then_some(self.cursor);
         let list_rect = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
-        let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|p| list_rect.contains(*p));
+        let pointer = self.drag_pos.filter(|p| list_rect.contains(*p));
         // Полоски размера показываем при сортировке по размеру: видно, кто занимает место.
         let max_size = if self.sort == SortKey::Size {
             *self
@@ -1845,7 +1845,7 @@ impl Panel {
                     let resp = ui.interact(rect, ui.scope_id().with(row), Sense::click_and_drag());
                     let e = &self.entries[self.view[row]];
                     let is_parent = e.name == "..";
-                    let drop_here = self.dnd_active && e.is_dir && pointer.is_some_and(|p| rect.contains(p));
+                    let drop_here = e.is_dir && pointer.is_some_and(|p| rect.contains(p));
                     if drop_here {
                         drop_hover = Some(e.path.clone());
                     }
@@ -1853,7 +1853,7 @@ impl Panel {
                         cursor: row == self.cursor,
                         active,
                         marked: self.marked.contains(&e.path),
-                        hovered: resp.hovered() && !self.dnd_active,
+                        hovered: resp.hovered() && self.drag_pos.is_none(),
                         drop_target: drop_here,
                         dir_size: if e.is_dir {
                             self.sizes.get(&e.path).copied()
@@ -2760,6 +2760,21 @@ mod tests {
         assert_eq!(p.dir_size(&sub).map(|(s, done)| (s.bytes, done)), Some((1234, true)));
         assert!(p.marked.contains(&sub));
         assert_eq!(p.stats().3, 1234, "размер отмеченного учитывает посчитанную папку");
+    }
+
+    #[test]
+    fn external_drop_highlight_uses_drag_position_not_stale_mouse_events() {
+        let (tmp, ctx, mut panels) = setup();
+        panels[1].drag_pos = Some(row_pos(1, 1));
+        frame(&ctx, &mut panels, vec![Event::PointerMoved(row_pos(0, 1))]);
+        assert_eq!(panels[1].drop_hover, Some(tmp.path().join("r/sub")));
+        assert!(panels[0].drop_hover.is_none());
+        panels[1].drag_pos = Some(row_pos(1, 2));
+        frame(&ctx, &mut panels, vec![]);
+        assert!(panels[1].drop_hover.is_none());
+        panels[1].drag_pos = None;
+        frame(&ctx, &mut panels, vec![Event::PointerMoved(row_pos(1, 1))]);
+        assert!(panels[1].drop_hover.is_none());
     }
 
     #[test]

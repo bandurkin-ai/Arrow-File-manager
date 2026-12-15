@@ -28,14 +28,14 @@ pub enum Target<'a> {
 }
 
 #[cfg(windows)]
-pub use imp::{dump, show};
+pub use imp::{drag_files, drag_pointer, dump, show};
 
 #[cfg(windows)]
 mod imp {
     use super::{Choice, OwnItem, Target};
     use std::cell::RefCell;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use windows::core::{Interface, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -83,6 +83,83 @@ mod imp {
                 unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
             }
         }
+    }
+
+    /// OLE не посылает обычные MouseMove во время перетаскивания из Проводника.
+    /// Координаты клиента переводим в точки egui с учётом DPI и масштаба окна.
+    pub fn drag_pointer(hwnd: isize, scale: f32) -> Option<(egui::Pos2, bool, bool)> {
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT};
+        let mut pt = POINT::default();
+        unsafe {
+            GetCursorPos(&mut pt).ok()?;
+            ScreenToClient(HWND(hwnd as _), &mut pt).ok().ok()?;
+            let down =
+                |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| GetAsyncKeyState(key.0.into()) < 0;
+            Some((
+                egui::pos2(pt.x as f32 / scale, pt.y as f32 / scale),
+                down(VK_SHIFT) && !down(VK_CONTROL),
+                down(VK_LBUTTON),
+            ))
+        }
+    }
+
+    fn drag_data(paths: &[PathBuf]) -> windows::core::Result<windows::Win32::System::Com::IDataObject> {
+        use windows::Win32::UI::Shell::{BHID_DataObject, SHCreateShellItemArrayFromIDLists};
+        let ids = paths.iter().map(|p| Pidl::parse(p)).collect::<Result<Vec<_>, _>>()?;
+        let ptrs: Vec<_> = ids.iter().map(|id| id.0.cast_const()).collect();
+        unsafe {
+            let items = SHCreateShellItemArrayFromIDLists(&ptrs)?;
+            items.BindToHandler(None, &BHID_DataObject)
+        }
+    }
+
+    #[test]
+    fn explorer_can_read_files_and_folders_from_shell_data() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_HDROP};
+        use windows::Win32::UI::Shell::{IShellItemArray, SHCreateShellItemArrayFromDataObject};
+        let root = tempfile::tempdir().unwrap();
+        let paths = [root.path().join("Тест 1.txt"), root.path().join("Папка")];
+        std::fs::write(&paths[0], b"test").unwrap();
+        std::fs::create_dir(&paths[1]).unwrap();
+        unsafe {
+            OleInitialize(None).unwrap();
+            let data = drag_data(&paths).unwrap();
+            data.QueryGetData(&FORMATETC {
+                cfFormat: CF_HDROP.0,
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+                ..Default::default()
+            })
+            .ok()
+            .unwrap();
+            let back: IShellItemArray = SHCreateShellItemArrayFromDataObject(&data).unwrap();
+            assert_eq!(back.GetCount().unwrap(), 2);
+            drop(back);
+            drop(data);
+            OleUninitialize();
+        }
+    }
+
+    /// winit уже инициализировал OLE для окна. Оболочка владеет операцией
+    /// после выхода за край окна, включая подтверждения и отмену по Escape.
+    pub fn drag_files(hwnd: isize, paths: &[PathBuf], move_files: bool) -> windows::core::Result<()> {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        use windows::Win32::UI::Shell::SHDoDragDrop;
+
+        let hwnd = HWND(hwnd as _);
+        let data = drag_data(paths)?;
+        let effect = if move_files { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        unsafe {
+            if GetCapture() == hwnd {
+                ReleaseCapture()?;
+            }
+            SHDoDragDrop(Some(hwnd), &data, None, effect)?;
+        }
+        Ok(())
     }
 
     struct Menu(HMENU);

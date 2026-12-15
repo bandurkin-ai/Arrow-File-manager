@@ -5229,6 +5229,7 @@ name = "strela"
 version = "1.0.0"
 dependencies = [
  "chrono",
+ "clipboard-win",
  "eframe",
  "egui",
  "egui-phosphor",
