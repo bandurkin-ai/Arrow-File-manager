@@ -248,6 +248,7 @@ pub struct Options {
 
 enum Dialog {
     Transfer {
+        source_panel: Option<usize>,
         kind: JobKind,
         sources: Arc<Vec<PathBuf>>,
         dest: String,
@@ -1035,16 +1036,7 @@ impl StrelaApp {
                 }
                 let kind = if cmd == Cmd::Copy { JobKind::Copy } else { JobKind::Move };
                 let dest = self.panels[self.other()].path.display().to_string();
-                let sources = Arc::new(sources);
-                let checks = transfer_checks::TransferChecks::new(ctx, sources.clone());
-                self.open_dialog(Dialog::Transfer {
-                    kind,
-                    sources,
-                    dest,
-                    opts: self.ops.options(),
-                    checked_dest: String::new(),
-                    checks,
-                });
+                self.open_transfer(ctx, sources, dest, kind, Some(a));
             }
             Cmd::DiskUsage => {
                 let root = self.panels[a].cur();
@@ -1811,6 +1803,7 @@ impl StrelaApp {
                             }
                             ui.add_space(6.);
                         }
+                        project_link(ui, true);
                     });
                 });
             return;
@@ -1840,13 +1833,23 @@ impl StrelaApp {
                     if logo.clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
                     }
-                    ui.label(
-                        RichText::new("Стрела")
-                            .family(theme::semibold())
-                            .size(theme::fs(20.))
-                            .color(theme::text()),
-                    );
-                    let w = (width * 0.32).min(theme::fs(450.));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Стрела").family(theme::semibold()).size(theme::fs(18.)));
+                            ui.label(
+                                RichText::new(crate::VERSION)
+                                    .size(theme::fs(12.))
+                                    .color(theme::text_dim()),
+                            );
+                        });
+                        project_link(ui, false);
+                    });
+                    // При увеличенном масштабе оставляем место для двух дисков.
+                    let search_limit = 2. * (ui.available_width() - 128.) - width;
+                    let w = (width * 0.32)
+                        .min(theme::fs(450.))
+                        .min(search_limit.max(theme::fs(204.)));
                     let space = ui.available_width() - (width + w) * 0.5 - ui.spacing().item_spacing.x;
                     ui.allocate_ui(egui::vec2(space, 38.), |ui| {
                         egui::ScrollArea::horizontal()
@@ -2593,7 +2596,34 @@ impl StrelaApp {
             }
             let w0 = total * self.split;
             let widths = [w0, total - w0];
-            let dragging = self.drag.is_some();
+            let ctx = ui.ctx();
+            let external = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+            let (mut drag_pos, mut move_files) = (None, false);
+            if (external || self.drag.is_some()) && self.dialog.is_none() && self.palette.is_none() {
+                // OLE не сообщает egui об очередном движении указателя.
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                #[cfg(windows)]
+                if let Some((pos, shift, held)) = self
+                    .hwnd
+                    .and_then(|h| crate::shell_menu::drag_pointer(h, ctx.pixels_per_point()))
+                {
+                    drag_pos = Some(pos);
+                    move_files = shift;
+                    if !external
+                        && held
+                        && !ctx.viewport_rect().contains(pos)
+                        && !ctx.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        self.export_drag(ctx, shift);
+                        drag_pos = None;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    (drag_pos, move_files) =
+                        ctx.input(|i| (i.pointer.latest_pos(), i.modifiers.shift && !i.modifiers.ctrl));
+                }
+            }
             let mut actions = Vec::new();
             let mut visible = Vec::new();
             let mut edit_requested = false;
@@ -2682,7 +2712,7 @@ impl StrelaApp {
                     self.active == k && self.palette.is_none() && self.dialog.is_none() && self.term_focus != Some(k);
                 self.panels[k].is_favorite = self.favorites.contains(&self.panels[k].path);
                 self.panels[k].term_open = self.terminals[k].is_some();
-                self.panels[k].dnd_active = dragging;
+                self.panels[k].drag_pos = drag_pos.filter(|_| !self.panels[k].is_virtual());
                 let acts = self.panels[k].show_in_rect(ui, r, active);
                 visible.push(k);
                 actions.push((k, acts));
@@ -2723,6 +2753,7 @@ impl StrelaApp {
                             let sources = self.panels[k].targets();
                             if !sources.is_empty() {
                                 self.drag = Some(Drag { sources });
+                                ui.ctx().request_repaint();
                             }
                         }
                         PanelAction::OpenInTab(_) if self.panels[k].is_virtual() => {}
@@ -2737,7 +2768,21 @@ impl StrelaApp {
                 self.terminals[k] = None;
                 self.term_focus = None;
             }
-            self.drag_ui(ui.ctx(), &visible);
+            if self.dialog.is_some() || self.palette.is_some() {
+                self.drag = None;
+            } else if external {
+                self.drag = None;
+                let files = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+                if !files.is_empty() {
+                    if let Some(sources) = external_sources(files.iter().map(|f| f.path())) {
+                        self.finish_drop(ui.ctx(), &visible, drag_pos, sources, move_files, None);
+                    } else {
+                        self.toast(ui.ctx(), "Перетащите файлы или папки с диска", true);
+                    }
+                }
+            } else {
+                self.drag_ui(ui.ctx(), &visible, drag_pos, move_files);
+            }
             if edit_requested {
                 self.run(ui.ctx(), Cmd::Edit);
                 self.editor_in_panel = self.editor.is_some();
@@ -2849,22 +2894,28 @@ impl StrelaApp {
         }
     }
 
-    /// Перетаскивание: подсказка у указателя, а при отпускании — диалог копирования/перемещения.
-    fn drag_ui(&mut self, ctx: &egui::Context, visible: &[usize]) {
-        let Some(drag) = &self.drag else { return };
-        let (pos, down, esc, shift) = ctx.input(|i| {
-            (
-                i.pointer.latest_pos(),
-                i.pointer.primary_down(),
-                i.key_pressed(Key::Escape),
-                i.modifiers.shift,
-            )
-        });
-        if esc {
-            self.drag = None;
+    /// Передаём управление оболочке только при выходе за границы окна.
+    #[cfg(windows)]
+    fn export_drag(&mut self, ctx: &egui::Context, move_files: bool) {
+        let (Some(hwnd), Some(drag)) = (self.hwnd, self.drag.take()) else {
             return;
+        };
+        ctx.stop_dragging();
+        let result = crate::shell_menu::drag_files(hwnd, &drag.sources, move_files);
+        // Отпускание кнопки мог получить Проводник, а не наше окно.
+        ctx.input_mut(|i| i.pointer = Default::default());
+        if let Err(e) = result {
+            self.toast(ctx, format!("Перетаскивание в Проводник: {e}"), true);
+        } else if move_files {
+            self.reload_all(ctx);
+            self.refresh_at = Some(ctx.input(|i| i.time) + 1.5);
+            ctx.request_repaint_after(std::time::Duration::from_millis(1600));
         }
-        let slots: Vec<DropSlot> = visible
+        ctx.request_repaint();
+    }
+
+    fn drop_slots(&self, visible: &[usize]) -> Vec<DropSlot> {
+        visible
             .iter()
             .map(|&k| {
                 let p = &self.panels[k];
@@ -2872,9 +2923,59 @@ impl StrelaApp {
                 let rect = if p.is_virtual() { egui::Rect::NOTHING } else { p.rect };
                 (rect, p.drop_hover.clone(), p.path.clone())
             })
-            .collect();
-        let target = pos.and_then(|p| drop_target(p, &slots, &drag.sources));
+            .collect()
+    }
+
+    fn finish_drop(
+        &mut self,
+        ctx: &egui::Context,
+        visible: &[usize],
+        pos: Option<egui::Pos2>,
+        sources: Vec<PathBuf>,
+        move_files: bool,
+        source_panel: Option<usize>,
+    ) {
+        let Some(dest) = pos.and_then(|p| drop_target(p, &self.drop_slots(visible), &sources)) else {
+            return;
+        };
+        let Some(dest) = dest.to_str() else {
+            self.toast(ctx, "Невозможно отобразить путь назначения без потери символов", true);
+            return;
+        };
+        let kind = if move_files { JobKind::Move } else { JobKind::Copy };
+        self.open_transfer(ctx, sources, dest.to_owned(), kind, source_panel);
+    }
+
+    fn open_transfer(
+        &mut self,
+        ctx: &egui::Context,
+        sources: Vec<PathBuf>,
+        dest: String,
+        kind: JobKind,
+        source_panel: Option<usize>,
+    ) {
+        let sources = Arc::new(sources);
+        let checks = transfer_checks::TransferChecks::new(ctx, sources.clone());
+        self.open_dialog(Dialog::Transfer {
+            source_panel,
+            kind,
+            sources,
+            dest,
+            opts: self.ops.options(),
+            checked_dest: String::new(),
+            checks,
+        });
+    }
+
+    fn drag_ui(&mut self, ctx: &egui::Context, visible: &[usize], pos: Option<egui::Pos2>, shift: bool) {
+        let Some(drag) = &self.drag else { return };
+        let (down, esc) = ctx.input(|i| (i.pointer.primary_down(), i.key_pressed(Key::Escape)));
+        if esc {
+            self.drag = None;
+            return;
+        }
         if down {
+            let target = pos.and_then(|p| drop_target(p, &self.drop_slots(visible), &drag.sources));
             let what = describe_sources(&drag.sources);
             let (icon, text) = match &target {
                 Some(d) => {
@@ -2927,18 +3028,7 @@ impl StrelaApp {
         }
         // Кнопку отпустили.
         let Some(drag) = self.drag.take() else { return };
-        if let Some(dest) = target {
-            let sources = Arc::new(drag.sources);
-            let checks = transfer_checks::TransferChecks::new(ctx, sources.clone());
-            self.open_dialog(Dialog::Transfer {
-                kind: if shift { JobKind::Move } else { JobKind::Copy },
-                sources,
-                dest: dest.display().to_string(),
-                opts: self.ops.options(),
-                checked_dest: String::new(),
-                checks,
-            });
-        }
+        self.finish_drop(ctx, visible, pos, drag.sources, shift, Some(self.active));
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -3281,6 +3371,7 @@ impl StrelaApp {
             ui.spacing_mut().item_spacing.y = 8.0;
             match &mut dialog {
                 Dialog::Transfer {
+                    source_panel,
                     kind,
                     sources,
                     dest,
@@ -3294,6 +3385,12 @@ impl StrelaApp {
                         (ic::ARROWS_LEFT_RIGHT, "Перемещение")
                     };
                     heading(ui, icon, title, theme::accent());
+                    if source_panel.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(kind, JobKind::Copy, "Копировать");
+                            ui.radio_value(kind, JobKind::Move, "Переместить");
+                        });
+                    }
                     ui.label(RichText::new(describe_sources(sources)).color(theme::text_dim()));
                     ui.label(RichText::new("Куда").size(theme::fs(12.0)).color(theme::text_dim()));
                     let r = ui.add(
@@ -4043,6 +4140,7 @@ impl StrelaApp {
         match dialog {
             Dialog::Connections(_) | Dialog::Tools(_) | Dialog::Sync(_) => true,
             Dialog::Transfer {
+                source_panel,
                 kind,
                 sources,
                 dest,
@@ -4066,7 +4164,9 @@ impl StrelaApp {
                 self.ops.copy.speed_limit = opts.speed_limit;
                 self.jobs
                     .start_spec(JobSpec::new(*kind, sources.as_ref().clone(), Some(d), opts.clone()));
-                self.panels[a].clear_marks();
+                if let Some(k) = *source_panel {
+                    self.panels[k].clear_marks();
+                }
                 true
             }
             Dialog::Remove {
@@ -4653,6 +4753,15 @@ impl eframe::App for StrelaApp {
 
 // ---------- мелкие виджеты ----------
 
+fn project_link(ui: &mut Ui, compact: bool) {
+    let text = if compact {
+        format!("{} · GitHub · © Mikhail Bandurkin", crate::VERSION)
+    } else {
+        "GitHub · © Mikhail Bandurkin".to_owned()
+    };
+    ui.hyperlink_to(RichText::new(text).size(theme::fs(11.)), REPO_URL);
+}
+
 fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
     ui.add(
         egui::Button::new(theme::icon(icon).size(theme::fs(16.0)).color(theme::text_dim()))
@@ -4756,6 +4865,24 @@ fn buttons(ui: &mut Ui, ok: &str, danger: bool, confirm: &mut bool, keep: &mut b
     });
 }
 
+/// Принимаем весь набор или отклоняем целиком. В очередь передаём только пути.
+fn external_sources<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<Vec<PathBuf>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut sources = Vec::new();
+    for path in paths {
+        if !path.is_absolute()
+            || path.file_name().is_none()
+            || path.components().any(|c| c == std::path::Component::ParentDir)
+        {
+            return None;
+        }
+        if seen.insert(path) {
+            sources.push(path.to_owned());
+        }
+    }
+    (!sources.is_empty()).then_some(sources)
+}
+
 /// Панель как цель перетаскивания: прямоугольник, папка под указателем, папка панели.
 type DropSlot = (egui::Rect, Option<PathBuf>, PathBuf);
 
@@ -4832,14 +4959,8 @@ fn open_in_explorer(dir: &Path, select: Option<&Path>) -> std::io::Result<()> {
 fn clipboard_text() -> Option<String> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-            .output()
-            .ok()?;
-        let t = String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        (!t.is_empty()).then_some(t)
+        // CF_UNICODETEXT напрямую, без отдельного процесса и консольного окна.
+        clipboard_win::get_clipboard_string().ok()
     }
     #[cfg(not(windows))]
     None
@@ -4968,6 +5089,18 @@ mod tests {
                 PathBuf::from("/b"),
             ),
         ]
+    }
+
+    #[test]
+    fn explorer_files_keep_order_and_reject_invalid_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("файл 1.txt");
+        let b = tmp.path().join("Папка");
+        let paths = [a.as_path(), b.as_path(), a.as_path()];
+        assert_eq!(external_sources(paths.into_iter()).unwrap(), vec![a.clone(), b]);
+        assert!(external_sources([a.as_path(), Path::new("относительный")].into_iter()).is_none());
+        assert!(external_sources([tmp.path().join("../other").as_path()].into_iter()).is_none());
+        assert!(external_sources(std::iter::empty()).is_none());
     }
 
     #[test]
