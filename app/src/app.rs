@@ -1907,6 +1907,7 @@ impl StrelaApp {
     fn top_bar(&mut self, ui: &mut Ui) {
         if self.compact_chrome(ui) {
             egui::Panel::top("compact_commands")
+                .resizable(false)
                 .frame(
                     egui::Frame::new()
                         .fill(theme::bg())
@@ -1938,11 +1939,12 @@ impl StrelaApp {
             return;
         }
         egui::Panel::top("top")
+            .resizable(false)
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 18,
                 right: 18,
-                top: 13,
-                bottom: 10,
+                top: 6,
+                bottom: 4,
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
@@ -2080,6 +2082,7 @@ impl StrelaApp {
         let mut act = None;
         let mut rects: Vec<egui::Rect> = Vec::new();
         egui::Panel::top("favs")
+            .resizable(false)
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
                 left: 14,
                 right: 14,
@@ -2088,6 +2091,9 @@ impl StrelaApp {
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
+                // Начинаем с одной строки. Высота прошлой раскладки с переносами
+                // не должна оставлять пустое место после расширения окна.
+                ui.set_max_height(38.);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (cmd, label) in [(Cmd::Copy, "Копировать"), (Cmd::MkDir, "Новая папка")] {
                         let primary = cmd == Cmd::Copy;
