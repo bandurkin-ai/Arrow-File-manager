@@ -64,21 +64,21 @@ const DARK: Palette = Palette {
 };
 
 const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xF1, 0xF3, 0xF6),
+    bg: Color32::from_rgb(0xF1, 0xF5, 0xFA),
     surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    surface_2: Color32::from_rgb(0xF0, 0xF2, 0xF6),
-    surface_3: Color32::from_rgb(0xE3, 0xE7, 0xEE),
-    border: Color32::from_rgb(0xD8, 0xDC, 0xE4),
-    text: Color32::from_rgb(0x1B, 0x1D, 0x22),
-    text_dim: Color32::from_rgb(0x5C, 0x63, 0x70),
-    text_faint: Color32::from_rgb(0x96, 0x9C, 0xA8),
-    accent: Color32::from_rgb(0x2B, 0x6B, 0xE8),
+    surface_2: Color32::from_rgb(0xF0, 0xF5, 0xFC),
+    surface_3: Color32::from_rgb(0xDF, 0xE9, 0xF8),
+    border: Color32::from_rgb(0xDC, 0xE3, 0xED),
+    text: Color32::from_rgb(0x1C, 0x2A, 0x40),
+    text_dim: Color32::from_rgb(0x56, 0x66, 0x7B),
+    text_faint: Color32::from_rgb(0x67, 0x77, 0x8D),
+    accent: Color32::from_rgb(0x28, 0x5B, 0xDB),
     mark: Color32::from_rgb(0xB0, 0x6A, 0x00),
     danger: Color32::from_rgb(0xD6, 0x33, 0x33),
     success: Color32::from_rgb(0x1C, 0x96, 0x55),
-    folder: Color32::from_rgb(0xEE, 0xAE, 0x1C),
-    cursor_bg: Color32::from_rgb(0xD5, 0xE4, 0xFF),
-    cursor_idle: Color32::from_rgb(0xC3, 0xC9, 0xD4),
+    folder: Color32::from_rgb(0x59, 0x96, 0xF7),
+    cursor_bg: Color32::from_rgb(0xE5, 0xEF, 0xFF),
+    cursor_idle: Color32::from_rgb(0xB3, 0xC6, 0xE6),
     mark_bg: Color32::from_rgb(0xFD, 0xF1, 0xD8),
     input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     select_bg: Color32::from_rgb(0xB7, 0xD0, 0xFF),
@@ -266,6 +266,30 @@ pub struct View {
     pub font: f32,
     pub density: Density,
     pub compact: bool,
+}
+
+/// Настройки, которые можно примерить и отменить в окне «Внешний вид».
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Appearance {
+    pub zoom: f32,
+    pub view: View,
+    pub mode: ThemeMode,
+    pub show_type: bool,
+}
+
+impl Appearance {
+    pub fn balance(zoom: f32, font: f32) -> Self {
+        Self {
+            zoom,
+            view: View {
+                font,
+                density: Density::Roomy,
+                compact: false,
+            },
+            mode: ThemeMode::Light,
+            show_type: false,
+        }
+    }
 }
 
 impl Default for View {
@@ -632,6 +656,15 @@ mod view_tests {
         let back: View = serde_json::from_str(r#"{"font":1.25,"density":"Compact"}"#).unwrap();
         assert!(!back.compact);
         assert_eq!((back.font, back.density), (1.25, Density::Compact));
+    }
+
+    #[test]
+    fn balance_preserves_zoom_and_font_size() {
+        let look = Appearance::balance(1.25, 1.15);
+        assert_eq!((look.zoom, look.view.font), (1.25, 1.15));
+        assert_eq!(look.mode, ThemeMode::Light);
+        assert_eq!(look.view.density, Density::Roomy);
+        assert!(!look.show_type && !look.view.compact);
     }
 
     #[test]

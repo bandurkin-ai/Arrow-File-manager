@@ -73,6 +73,7 @@ struct Saved {
 
 impl Default for Saved {
     fn default() -> Self {
+        let look = theme::Appearance::balance(1., 1.);
         Self {
             left: None,
             right: None,
@@ -80,15 +81,18 @@ impl Default for Saved {
             show_hidden: false,
             favorites: Vec::new(),
             split: 0.5,
-            zoom: 1.0,
-            view: Default::default(),
+            zoom: look.zoom,
+            view: look.view,
             left_tabs: Vec::new(),
             right_tabs: Vec::new(),
-            theme: ThemeMode::Dark,
+            theme: look.mode,
             robocopy: None,
             ops: OpsSettings::default(),
             sync_presets: Default::default(),
-            columns: Default::default(),
+            columns: crate::columns::Columns {
+                show_type: look.show_type,
+                ..Default::default()
+            },
             hotkeys: Default::default(),
             workspaces: Default::default(),
             rename_rule: Default::default(),
@@ -261,11 +265,9 @@ enum Dialog {
         show_paths: bool,
     },
     Settings(Box<OpsSettings>),
-    /// Масштаб и шрифт применяются сразу; `orig` — к чему вернуться при отмене.
     Appearance {
-        zoom: f32,
-        view: theme::View,
-        orig: (f32, theme::View),
+        look: theme::Appearance,
+        orig: theme::Appearance,
     },
     /// Задание `job` спрашивает про конфликт имён.
     Conflict {
@@ -326,6 +328,12 @@ struct Drag {
     sources: Vec<PathBuf>,
 }
 
+const QUICK_DIRS: [(&str, &str, &str); 3] = [
+    ("Домой", "", ic::HOUSE),
+    ("Рабочий стол", "Desktop", ic::DESKTOP),
+    ("Загрузки", "Downloads", ic::DOWNLOAD_SIMPLE),
+];
+
 /// Диски и доступность избранного: опрашиваются в фоне, чтобы спящий диск не подвешивал окно.
 #[derive(Default)]
 struct Volumes {
@@ -347,8 +355,10 @@ impl Volumes {
         std::thread::spawn(move || {
             let list = list_drives();
             *drives.lock().unwrap() = list;
+            let home = home_dir();
             let checked: HashMap<PathBuf, bool> = favorites
                 .into_iter()
+                .chain(QUICK_DIRS.iter().map(|(_, sub, _)| home.join(sub)))
                 .map(|p| (p.is_dir(), p))
                 .map(|(ok, p)| (p, ok))
                 .collect();
@@ -362,9 +372,9 @@ impl Volumes {
         self.drives.lock().unwrap().clone()
     }
 
-    /// Пока не проверено, считаем папку доступной.
-    fn favorite_alive(&self, p: &Path) -> bool {
-        self.favorites_alive.lock().unwrap().get(p).copied().unwrap_or(true)
+    /// До первой проверки показываем только пользовательские закладки.
+    fn favorite_alive(&self, p: &Path) -> Option<bool> {
+        self.favorites_alive.lock().unwrap().get(p).copied()
     }
 }
 
@@ -1245,11 +1255,8 @@ impl StrelaApp {
                 self.open_dialog(Dialog::Settings(s));
             }
             Cmd::Appearance => {
-                self.open_dialog(Dialog::Appearance {
-                    zoom: self.zoom,
-                    view: self.view,
-                    orig: (self.zoom, self.view),
-                });
+                let orig = self.appearance();
+                self.open_dialog(Dialog::Appearance { look: orig, orig });
             }
             Cmd::Connections => {
                 let cur = self.panels[a]
@@ -1523,6 +1530,33 @@ impl StrelaApp {
     }
 
     /// Масштаб без подсказки — для окна «Внешний вид», где он и так виден.
+    fn appearance(&self) -> theme::Appearance {
+        theme::Appearance {
+            zoom: self.zoom,
+            view: self.view,
+            mode: self.theme_mode,
+            show_type: self.columns.show_type,
+        }
+    }
+
+    fn apply_appearance(&mut self, ctx: &egui::Context, look: theme::Appearance) {
+        if (look.zoom - self.zoom).abs() > 0.001 {
+            self.apply_zoom_quiet(ctx, look.zoom);
+        }
+        if look.view != self.view {
+            self.view = look.view.sane();
+            theme::set_view(ctx, self.view);
+        }
+        if look.mode != self.theme_mode {
+            self.theme_mode = look.mode;
+            theme::set_mode(ctx, look.mode);
+        }
+        if look.show_type != self.columns.show_type {
+            self.columns.show_type = look.show_type;
+            self.columns.apply(ctx);
+        }
+    }
+
     fn apply_zoom_quiet(&mut self, ctx: &egui::Context, z: f32) {
         self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
         ctx.set_zoom_factor(self.zoom);
@@ -1711,8 +1745,46 @@ impl StrelaApp {
 
     // ---------- отрисовка ----------
 
+    fn drive_buttons(&mut self, ui: &mut Ui) {
+        // Диски.
+        for d in self.volumes.drives() {
+            let a = self.active;
+            let current = !self.panels[a].is_remote() && self.panels[a].path.starts_with(&d.root);
+            let tc = if current { theme::text() } else { theme::text_dim() };
+            let text = theme::icon_job(ic::HARD_DRIVE, &d.label, 12.5, theme::text_dim(), tc);
+            let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0));
+            b = if current {
+                b.fill(theme::surface_3())
+            } else {
+                b.fill(theme::surface())
+            };
+            let mut r = ui.add(b);
+            if let (Some(f), Some(t)) = (d.free, d.total) {
+                // Заполненность диска — тонкой полоской по нижнему краю кнопки.
+                let used = (1.0 - f as f32 / t.max(1) as f32).clamp(0.0, 1.0);
+                let track = egui::Rect::from_min_max(
+                    egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 4.0),
+                    egui::pos2(r.rect.right() - 8.0, r.rect.bottom() - 2.0),
+                );
+                let mut fill = track;
+                fill.set_width(track.width() * used);
+                ui.painter().rect_filled(track, 1.0, theme::surface_3());
+                let color = if used > 0.9 { theme::danger() } else { theme::accent() };
+                ui.painter().rect_filled(fill, 1.0, color);
+                r = r.on_hover_text(format!("Свободно {} из {}", format_size(f), format_size(t)));
+            }
+            if r.clicked() {
+                self.panels[a].go_local(ui.ctx(), d.root.clone(), None);
+            }
+        }
+    }
+
+    fn compact_chrome(&self, ui: &Ui) -> bool {
+        self.view.compact || ui.ctx().content_rect().width() < theme::fs(880.0).max(880.)
+    }
+
     fn top_bar(&mut self, ui: &mut Ui) {
-        if self.view.compact {
+        if self.compact_chrome(ui) {
             egui::Panel::top("compact_commands")
                 .frame(
                     egui::Frame::new()
@@ -1745,150 +1817,77 @@ impl StrelaApp {
         }
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
-                left: 14,
-                right: 14,
-                top: 2,
-                bottom: 6,
+                left: 18,
+                right: 18,
+                top: 13,
+                bottom: 10,
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
-                // Подпись автора и ссылка на репозиторий — тонкая строка над панелью.
                 ui.horizontal(|ui| {
-                    ui.set_height(16.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let link = ui
-                            .add(
-                                egui::Label::new(theme::icon_job(
-                                    ic::GITHUB_LOGO,
-                                    "GitHub",
-                                    11.0,
-                                    theme::text_faint(),
-                                    theme::text_dim(),
-                                ))
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(REPO_URL);
-                        if link.clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
-                        }
-                        ui.label(RichText::new("·").size(theme::fs(11.0)).color(theme::text_faint()));
-                        ui.label(
-                            RichText::new("© Mikhail Bandurkin")
-                                .size(theme::fs(11.0))
-                                .color(theme::text_faint()),
-                        );
-                    });
-                });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    // Логотип.
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 7.0, theme::accent());
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        ic::ARROW_RIGHT,
-                        FontId::new(theme::fs(15.0), theme::fill_family()),
-                        Color32::WHITE,
-                    );
+                    let width = ui.available_width();
+                    let logo = ui
+                        .add(
+                            egui::Button::new(theme::icon(ic::ARROW_RIGHT).size(22.).color(Color32::WHITE))
+                                .corner_radius(9.)
+                                .fill(theme::accent())
+                                .min_size(egui::vec2(32., 32.)),
+                        )
+                        .on_hover_text(format!(
+                            "Стрела {} · © Mikhail Bandurkin · GitHub\n{REPO_URL}",
+                            crate::VERSION
+                        ));
+                    if logo.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
+                    }
                     ui.label(
                         RichText::new("Стрела")
                             .family(theme::semibold())
-                            .size(theme::fs(15.0))
+                            .size(theme::fs(20.))
                             .color(theme::text()),
-                    )
-                    .on_hover_text(format!("Стрела {}", crate::VERSION));
-                    ui.label(
-                        RichText::new(crate::VERSION)
-                            .size(theme::fs(11.0))
-                            .color(theme::text_faint()),
                     );
-                    ui.add_space(12.0);
-
-                    // Диски.
-                    for d in self.volumes.drives() {
-                        let a = self.active;
-                        let current = !self.panels[a].is_remote() && self.panels[a].path.starts_with(&d.root);
-                        let tc = if current { theme::text() } else { theme::text_dim() };
-                        let text = theme::icon_job(ic::HARD_DRIVE, &d.label, 12.5, theme::text_dim(), tc);
-                        let mut b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0));
-                        b = if current {
-                            b.fill(theme::surface_3())
-                        } else {
-                            b.fill(theme::surface())
-                        };
-                        let mut r = ui.add(b);
-                        if let (Some(f), Some(t)) = (d.free, d.total) {
-                            // Заполненность диска — тонкой полоской по нижнему краю кнопки.
-                            let used = (1.0 - f as f32 / t.max(1) as f32).clamp(0.0, 1.0);
-                            let track = egui::Rect::from_min_max(
-                                egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 4.0),
-                                egui::pos2(r.rect.right() - 8.0, r.rect.bottom() - 2.0),
-                            );
-                            let mut fill = track;
-                            fill.set_width(track.width() * used);
-                            ui.painter().rect_filled(track, 1.0, theme::surface_3());
-                            let color = if used > 0.9 { theme::danger() } else { theme::accent() };
-                            ui.painter().rect_filled(fill, 1.0, color);
-                            r = r.on_hover_text(format!("Свободно {} из {}", format_size(f), format_size(t)));
-                        }
-                        if r.clicked() {
-                            self.panels[a].go_local(ui.ctx(), d.root.clone(), None);
-                        }
-                    }
-
-                    // Серверы.
-                    {
-                        let a = self.active;
-                        let on = self.panels[a].is_remote();
-                        let label = match &self.panels[a].remote {
-                            Some(r) => r.title.clone(),
-                            None => "Серверы".to_string(),
-                        };
-                        let tc = if on { theme::text() } else { theme::text_dim() };
-                        let text = theme::icon_job(ic::CLOUD, &label, 12.5, theme::accent(), tc);
-                        let b = egui::Button::new(text).min_size(egui::vec2(0.0, 26.0)).fill(if on {
-                            theme::surface_3()
-                        } else {
-                            theme::surface()
-                        });
-                        if ui
-                            .add(b)
-                            .on_hover_text("Подключения: FTP, FTPS, SFTP (Ctrl+N)")
-                            .clicked()
-                        {
-                            self.run(ui.ctx(), Cmd::Connections);
-                        }
-                    }
-
+                    let w = (width * 0.32).min(theme::fs(450.));
+                    let space = ui.available_width() - (width + w) * 0.5 - ui.spacing().item_spacing.x;
+                    ui.allocate_ui(egui::vec2(space, 38.), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("drives")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.drive_buttons(ui);
+                                });
+                            });
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let eye = if self.show_hidden { ic::EYE } else { ic::EYE_SLASH };
-                        if icon_button(ui, eye, "Скрытые файлы (Ctrl+H)").clicked() {
-                            self.run(ui.ctx(), Cmd::ToggleHidden);
-                        }
-                        if icon_button(ui, ic::KEYBOARD, "Горячие клавиши (F1)").clicked() {
-                            self.run(ui.ctx(), Cmd::Shortcuts);
-                        }
-                        let (icon, tip) = match self.theme_mode {
-                            ThemeMode::Dark => (ic::MOON, "Тема: тёмная (F9)"),
-                            ThemeMode::Light => (ic::SUN, "Тема: светлая (F9)"),
-                            ThemeMode::System => (ic::CIRCLE_HALF, "Тема: как в Windows (F9)"),
+                        let mode = match self.theme_mode {
+                            ThemeMode::Dark => ic::MOON,
+                            ThemeMode::Light => ic::SUN,
+                            ThemeMode::System => ic::CIRCLE_HALF,
                         };
-                        if icon_button(ui, icon, tip).clicked() {
-                            self.run(ui.ctx(), Cmd::Theme);
+                        for (cmd, icon) in [
+                            (Cmd::Appearance, ic::GEAR),
+                            (Cmd::Terminal, ic::TERMINAL_WINDOW),
+                            (Cmd::Theme, mode),
+                            (Cmd::QuickView, ic::SIDEBAR_SIMPLE),
+                            (Cmd::Search, ic::BINOCULARS),
+                            (Cmd::ToggleHidden, eye),
+                            (Cmd::Shortcuts, ic::KEYBOARD),
+                        ] {
+                            if ui.available_width() < w + 42. {
+                                break;
+                            }
+                            let title = if cmd == Cmd::Theme {
+                                self.theme_mode.title()
+                            } else {
+                                info(cmd).title
+                            };
+                            if icon_button(ui, icon, &format!("{}  {}", title, self.hotkeys.label(cmd))).clicked() {
+                                self.run(ui.ctx(), cmd);
+                            }
                         }
-                        if icon_button(ui, ic::SIDEBAR_SIMPLE, "Быстрый просмотр (Ctrl+Q)").clicked() {
-                            self.run(ui.ctx(), Cmd::QuickView);
-                        }
-                        if icon_button(ui, ic::BINOCULARS, "Поиск файлов (Alt+F7)").clicked() {
-                            self.run(ui.ctx(), Cmd::Search);
-                        }
-                        ui.add_space(6.0);
-                        // Кнопка-поиск палитры в стиле VS Code.
-                        let w = (ui.available_width() * 0.6).clamp(180.0, 420.0);
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+                        ui.add_space((ui.available_width() - w - ui.spacing().item_spacing.x).max(0.));
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), egui::Sense::click());
                         let hovered = resp.hovered();
                         ui.painter().rect(
                             rect,
@@ -1907,7 +1906,11 @@ impl StrelaApp {
                         ui.painter().text(
                             rect.left_center() + egui::vec2(34.0, 0.0),
                             Align2::LEFT_CENTER,
-                            "Команды и переходы…",
+                            if w < theme::fs(320.) {
+                                "Команды"
+                            } else {
+                                "Команды и переходы"
+                            },
                             FontId::proportional(theme::fs(13.0)),
                             theme::text_dim(),
                         );
@@ -1930,7 +1933,7 @@ impl StrelaApp {
     }
 
     fn favorites_bar(&mut self, ui: &mut Ui) {
-        if self.view.compact {
+        if self.compact_chrome(ui) {
             return;
         }
         if self.favorites.is_empty() {
@@ -1953,150 +1956,198 @@ impl StrelaApp {
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    let star = RichText::new(ic::STAR)
-                        .family(theme::fill_family())
-                        .size(theme::fs(13.0))
-                        .color(theme::mark());
-                    ui.label(star)
-                        .on_hover_text("Избранное: Ctrl+B — добавить текущую папку, Ctrl+1…9 — перейти");
-                    if self.favorites.is_empty() {
-                        ui.label(
-                            RichText::new("Избранное пусто · Ctrl+B или звёздочка в строке пути добавляет папку")
-                                .size(theme::fs(12.0))
-                                .color(theme::text_faint()),
-                        );
-                        return;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (cmd, label) in [(Cmd::Copy, "Копировать"), (Cmd::MkDir, "Новая папка")] {
+                        let primary = cmd == Cmd::Copy;
+                        let color = if primary { Color32::WHITE } else { theme::text() };
+                        let job = theme::icon_job(info(cmd).icon, label, theme::fs(14.), color, color);
+                        let b = egui::Button::new(job)
+                            .corner_radius(9.)
+                            .min_size(egui::vec2(theme::fs(150.), 38.))
+                            .fill(if primary { theme::accent() } else { theme::surface() });
+                        if ui.add(b).on_hover_text(self.hotkeys.label(cmd)).clicked() {
+                            self.run(ui.ctx(), cmd);
+                        }
                     }
-                    let a = self.active;
-                    let n = self.favorites.len();
-                    let dragging = self.fav_drag.filter(|d| *d < n);
-                    for (k, p) in self.favorites.iter().enumerate() {
-                        let exists = self.volumes.favorite_alive(p);
-                        let current = self.panels[a].path == *p;
-                        let tc = if !exists {
-                            theme::text_faint()
-                        } else if current {
-                            theme::text()
-                        } else {
-                            theme::text_dim()
-                        };
-                        let icon_c = if exists { theme::folder() } else { theme::text_faint() };
-                        let text = theme::icon_job(ic::FOLDER_SIMPLE, &folder_name(p), 12.5, icon_c, tc);
-                        let mut b = egui::Button::new(text)
-                            .min_size(egui::vec2(0.0, 24.0))
-                            .sense(egui::Sense::click_and_drag());
-                        b = if dragging == Some(k) {
-                            b.fill(theme::surface_3())
-                                .stroke(egui::Stroke::new(1.0, theme::accent()))
-                        } else if current {
-                            b.fill(theme::surface_3())
-                        } else {
-                            b.fill(theme::surface())
-                        };
-                        let mut tip = p.display().to_string();
-                        if k < 9 {
-                            tip.push_str(&format!("\nCtrl+{} · средняя кнопка — в другой панели", k + 1));
-                        }
-                        tip.push_str("\nПеретащите, чтобы поменять порядок");
-                        if !exists {
-                            tip.push_str("\nПапка недоступна");
-                        }
-                        let r = ui.add(b);
-                        rects.push(r.rect);
-                        if r.drag_started_by(egui::PointerButton::Primary) {
-                            self.fav_drag = Some(k);
-                        }
-                        let r = if dragging.is_some() { r } else { r.on_hover_text(tip) };
-                        if r.clicked() {
-                            act = Some(Act::Go(a, p.clone()));
-                        }
-                        if r.middle_clicked() {
-                            act = Some(Act::Go(1 - a, p.clone()));
-                        }
-                        r.context_menu(|ui| {
-                            if ui
-                                .button(theme::icon_job(
-                                    ic::SQUARE_SPLIT_HORIZONTAL,
-                                    "Открыть в другой панели",
-                                    13.0,
-                                    theme::text_dim(),
-                                    theme::text(),
-                                ))
-                                .clicked()
-                            {
-                                act = Some(Act::Go(1 - a, p.clone()));
-                                ui.close();
-                            }
-                            if k > 0
-                                && ui
-                                    .button(theme::icon_job(
-                                        ic::ARROW_LEFT,
-                                        "Сдвинуть влево",
-                                        13.0,
-                                        theme::text_dim(),
-                                        theme::text(),
-                                    ))
-                                    .clicked()
-                            {
-                                act = Some(Act::Shift(k, -1));
-                                ui.close();
-                            }
-                            if k + 1 < n
-                                && ui
-                                    .button(theme::icon_job(
-                                        ic::ARROW_RIGHT,
-                                        "Сдвинуть вправо",
-                                        13.0,
-                                        theme::text_dim(),
-                                        theme::text(),
-                                    ))
-                                    .clicked()
-                            {
-                                act = Some(Act::Shift(k, 1));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .button(theme::icon_job(
-                                    ic::X,
-                                    "Убрать из избранного",
-                                    13.0,
-                                    theme::text_dim(),
-                                    theme::danger(),
-                                ))
-                                .clicked()
-                            {
-                                act = Some(Act::Remove(k));
-                                ui.close();
-                            }
-                        });
-                    }
-                    if let Some(from) = dragging {
-                        // Куда встанет закладка: перед ближайшей кнопкой или после неё.
-                        let pos = ui.input(|i| i.pointer.interact_pos());
-                        let target = pos.and_then(|pos| fav_drop_slot(&rects, pos));
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        if let Some(slot) = target.filter(|s| *s != from && *s != from + 1) {
-                            let x = if slot < rects.len() {
-                                rects[slot].left() - 3.0
-                            } else {
-                                rects[slot - 1].right() + 3.0
-                            };
-                            let r = rects[slot.min(rects.len() - 1)];
-                            ui.painter().line_segment(
-                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                                egui::Stroke::new(2.0, theme::accent()),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 38.),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(
+                                if ui.available_width() >= theme::fs(620.) {
+                                    24.
+                                } else {
+                                    10.
+                                },
+                                6.,
                             );
-                        }
-                        if ui.input(|i| !i.pointer.primary_down()) {
-                            self.fav_drag = None;
-                            if let Some(slot) = target {
-                                act = Some(Act::Move(from, slot));
+                            let a = self.active;
+                            let star =
+                                theme::icon_job(ic::STAR, "Избранное", theme::fs(14.), theme::accent(), theme::text());
+                            if ui
+                                .add(egui::Button::new(star).frame(false))
+                                .on_hover_text(format!(
+                                    "Добавить или убрать текущую папку ({}) · Ctrl+1…9 — перейти",
+                                    self.hotkeys.label(Cmd::Favorite)
+                                ))
+                                .clicked()
+                            {
+                                self.run(ui.ctx(), Cmd::Favorite);
                             }
-                        }
-                    }
+                            let home = home_dir();
+                            for (name, sub, icon) in QUICK_DIRS {
+                                let p = home.join(sub);
+                                if self.favorites.contains(&p) || self.volumes.favorite_alive(&p) != Some(true) {
+                                    continue;
+                                }
+                                let text = theme::icon_job(icon, name, theme::fs(14.), theme::accent(), theme::text());
+                                let r = ui
+                                    .add(egui::Button::new(text).frame(false))
+                                    .on_hover_text(p.display().to_string());
+                                if r.clicked() || r.middle_clicked() {
+                                    act = Some(Act::Go(if r.middle_clicked() { 1 - a } else { a }, p));
+                                }
+                            }
+                            let server = self.panels[a].remote.as_ref().map_or("Серверы", |r| r.title.as_str());
+                            let job =
+                                theme::icon_job(ic::CLOUD, server, theme::fs(14.), theme::accent(), theme::text());
+                            if ui
+                                .add(egui::Button::new(job).frame(false))
+                                .on_hover_text(format!("FTP, FTPS, SFTP  {}", self.hotkeys.label(Cmd::Connections)))
+                                .clicked()
+                            {
+                                self.run(ui.ctx(), Cmd::Connections);
+                            }
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            let n = self.favorites.len();
+                            let dragging = self.fav_drag.filter(|d| *d < n);
+                            for (k, p) in self.favorites.iter().enumerate() {
+                                let exists = self.volumes.favorite_alive(p).unwrap_or(true);
+                                let current = self.panels[a].path == *p;
+                                let tc = if !exists {
+                                    theme::text_faint()
+                                } else if current {
+                                    theme::text()
+                                } else {
+                                    theme::text_dim()
+                                };
+                                let icon_c = if exists { theme::folder() } else { theme::text_faint() };
+                                let text = theme::icon_job(ic::FOLDER_SIMPLE, &folder_name(p), 12.5, icon_c, tc);
+                                let mut b = egui::Button::new(text)
+                                    .min_size(egui::vec2(0.0, 24.0))
+                                    .sense(egui::Sense::click_and_drag());
+                                b = if dragging == Some(k) {
+                                    b.fill(theme::surface_3())
+                                        .stroke(egui::Stroke::new(1.0, theme::accent()))
+                                } else if current {
+                                    b.fill(theme::surface_3())
+                                } else {
+                                    b.fill(theme::surface())
+                                };
+                                let mut tip = p.display().to_string();
+                                if k < 9 {
+                                    tip.push_str(&format!("\nCtrl+{} · средняя кнопка — в другой панели", k + 1));
+                                }
+                                tip.push_str("\nПеретащите, чтобы поменять порядок");
+                                if !exists {
+                                    tip.push_str("\nПапка недоступна");
+                                }
+                                let r = ui.add(b);
+                                rects.push(r.rect);
+                                if r.drag_started_by(egui::PointerButton::Primary) {
+                                    self.fav_drag = Some(k);
+                                }
+                                let r = if dragging.is_some() { r } else { r.on_hover_text(tip) };
+                                if r.clicked() {
+                                    act = Some(Act::Go(a, p.clone()));
+                                }
+                                if r.middle_clicked() {
+                                    act = Some(Act::Go(1 - a, p.clone()));
+                                }
+                                r.context_menu(|ui| {
+                                    if ui
+                                        .button(theme::icon_job(
+                                            ic::SQUARE_SPLIT_HORIZONTAL,
+                                            "Открыть в другой панели",
+                                            13.0,
+                                            theme::text_dim(),
+                                            theme::text(),
+                                        ))
+                                        .clicked()
+                                    {
+                                        act = Some(Act::Go(1 - a, p.clone()));
+                                        ui.close();
+                                    }
+                                    if k > 0
+                                        && ui
+                                            .button(theme::icon_job(
+                                                ic::ARROW_LEFT,
+                                                "Сдвинуть влево",
+                                                13.0,
+                                                theme::text_dim(),
+                                                theme::text(),
+                                            ))
+                                            .clicked()
+                                    {
+                                        act = Some(Act::Shift(k, -1));
+                                        ui.close();
+                                    }
+                                    if k + 1 < n
+                                        && ui
+                                            .button(theme::icon_job(
+                                                ic::ARROW_RIGHT,
+                                                "Сдвинуть вправо",
+                                                13.0,
+                                                theme::text_dim(),
+                                                theme::text(),
+                                            ))
+                                            .clicked()
+                                    {
+                                        act = Some(Act::Shift(k, 1));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button(theme::icon_job(
+                                            ic::X,
+                                            "Убрать из избранного",
+                                            13.0,
+                                            theme::text_dim(),
+                                            theme::danger(),
+                                        ))
+                                        .clicked()
+                                    {
+                                        act = Some(Act::Remove(k));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if let Some(from) = dragging {
+                                // Куда встанет закладка: перед ближайшей кнопкой или после неё.
+                                let pos = ui.input(|i| i.pointer.interact_pos());
+                                let target = pos.and_then(|pos| fav_drop_slot(&rects, pos));
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                if let Some(slot) = target.filter(|s| *s != from && *s != from + 1) {
+                                    let x = if slot < rects.len() {
+                                        rects[slot].left() - 3.0
+                                    } else {
+                                        rects[slot - 1].right() + 3.0
+                                    };
+                                    let r = rects[slot.min(rects.len() - 1)];
+                                    ui.painter().line_segment(
+                                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                                        egui::Stroke::new(2.0, theme::accent()),
+                                    );
+                                }
+                                if ui.input(|i| !i.pointer.primary_down()) {
+                                    self.fav_drag = None;
+                                    if let Some(slot) = target {
+                                        act = Some(Act::Move(from, slot));
+                                    }
+                                }
+                            }
+                        },
+                    );
                 });
             });
         let ctx = ui.ctx().clone();
@@ -2122,22 +2173,22 @@ impl StrelaApp {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
-        if self.view.compact {
+        if self.compact_chrome(ui) {
             return;
         }
         egui::Panel::bottom("fkeys")
-            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
-                left: 12,
-                right: 12,
-                top: 4,
-                bottom: 8,
-            }))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::surface())
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
             .show_separator_line(false)
             .show(ui, |ui| {
-                // При узком окне кнопки переносятся на вторую строку, а не обрезаются.
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let narrow = ui.available_width() < theme::fs(1070.);
+                    let expected = if narrow { 620. } else { 1030. };
+                    ui.spacing_mut().item_spacing.x =
+                        ((ui.available_width() - theme::fs(expected)) / 8.).clamp(6., 56.);
                     for (key, cmd, label) in [
                         ("F2", Cmd::Rename, "Имя"),
                         ("F3", Cmd::QuickView, "Просмотр"),
@@ -2146,73 +2197,45 @@ impl StrelaApp {
                         ("F6", Cmd::Move, "Переместить"),
                         ("F7", Cmd::MkDir, "Папка"),
                         ("F8", Cmd::Trash, "В корзину"),
-                        ("Space", Cmd::MarkMeasure, "Размер папки"),
-                        ("Alt+F7", Cmd::Search, "Поиск"),
-                        ("Ctrl+F", Cmd::Filter, "Фильтр"),
-                        ("Ctrl+P", Cmd::Palette, "Команды"),
+                        ("F9", Cmd::Theme, "Тема"),
+                        ("F10", Cmd::Tools, "Инструменты"),
                     ] {
                         let shortcuts = self.hotkeys.label(cmd);
                         let shown = shortcuts
                             .split(" / ")
                             .find(|s| *s == key)
                             .unwrap_or_else(|| shortcuts.split(" / ").next().unwrap_or_default());
-                        let job = {
-                            let mut j = egui::text::LayoutJob::default();
-                            j.append(
-                                shown,
-                                0.0,
+                        let mut job = egui::text::LayoutJob::default();
+                        if !shown.is_empty() {
+                            job.append(
+                                &format!("  {shown}  "),
+                                0.,
                                 egui::TextFormat {
-                                    font_id: FontId::new(theme::fs(12.0), theme::semibold()),
+                                    font_id: FontId::new(theme::fs(13.), theme::semibold()),
                                     color: theme::accent(),
+                                    background: theme::cursor_bg(),
                                     ..Default::default()
                                 },
                             );
-                            j.append(
-                                label,
-                                7.0,
-                                egui::TextFormat {
-                                    font_id: FontId::proportional(theme::fs(12.5)),
-                                    color: theme::text_dim(),
-                                    ..Default::default()
+                        }
+                        job.append(
+                            if narrow { info(cmd).icon } else { label },
+                            7.,
+                            egui::TextFormat {
+                                font_id: if narrow {
+                                    FontId::new(theme::fs(17.), theme::icons())
+                                } else {
+                                    FontId::proportional(theme::fs(14.))
                                 },
-                            );
-                            j
-                        };
-                        let b = egui::Button::new(job)
-                            .fill(theme::surface())
-                            .min_size(egui::vec2(0.0, 26.0));
+                                color: theme::text(),
+                                ..Default::default()
+                            },
+                        );
+                        let b = egui::Button::new(job).frame(false).min_size(egui::vec2(0., 34.));
                         if ui.add(b).on_hover_text(info(cmd).title).clicked() {
                             self.run(ui.ctx(), cmd);
                         }
                     }
-                    // «Инструменты» — отдельная группа: разделитель и заметная кнопка.
-                    ui.add_space(6.0);
-                    let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 22.0), egui::Sense::hover());
-                    ui.painter().rect_filled(sep, 0.0, theme::border());
-                    ui.add_space(6.0);
-                    let job = theme::icon_job(
-                        ic::WRENCH,
-                        "Инструменты",
-                        theme::fs(13.0),
-                        Color32::WHITE,
-                        Color32::WHITE,
-                    );
-                    let b = egui::Button::new(job)
-                        .fill(theme::accent())
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(egui::vec2(0.0, 28.0));
-                    if ui
-                        .add(b)
-                        .on_hover_text("Инструменты: ссылки, суммы, упрямое удаление, диски, Robocopy (F10)")
-                        .clicked()
-                    {
-                        self.run(ui.ctx(), Cmd::Tools);
-                    }
-                    ui.label(
-                        RichText::new(self.hotkeys.label(Cmd::Tools))
-                            .size(theme::fs(11.5))
-                            .color(theme::text_faint()),
-                    );
                 });
             });
     }
@@ -2536,8 +2559,14 @@ impl StrelaApp {
     fn panels_ui(&mut self, ui: &mut Ui) {
         let frame = egui::Frame::new().fill(theme::bg());
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            let rect = ui.available_rect_before_wrap().shrink2(egui::vec2(12.0, 4.0));
-            let gap = 10.0;
+            let compact = self.compact_chrome(ui);
+            let inset = if compact {
+                egui::vec2(6., 3.)
+            } else {
+                egui::vec2(18., 10.)
+            };
+            let rect = ui.available_rect_before_wrap().shrink2(inset);
+            let gap = if compact { 8. } else { 14. };
             let total = (rect.width() - gap).max(2.0);
 
             // Разделитель: тянуть мышью, двойной щелчок — пополам.
@@ -3706,7 +3735,7 @@ impl StrelaApp {
                     ops_ui::Outcome::Close => keep = false,
                     ops_ui::Outcome::Stay => {}
                 },
-                Dialog::Appearance { zoom, view, .. } => match ops_ui::appearance_ui(ui, zoom, view) {
+                Dialog::Appearance { look, .. } => match ops_ui::appearance_ui(ui, look) {
                     ops_ui::Outcome::Run => confirm = true,
                     ops_ui::Outcome::Close => keep = false,
                     ops_ui::Outcome::Stay => {}
@@ -3903,22 +3932,8 @@ impl StrelaApp {
         }
 
         // «Внешний вид» меняет окно на глазах; отмена возвращает прежнее.
-        if let Dialog::Appearance { zoom, view, orig } = &dialog {
-            if confirm {
-                // Сохраняется то, что на экране.
-            } else if keep {
-                if (*zoom - self.zoom).abs() > 0.001 {
-                    self.apply_zoom_quiet(ctx, *zoom);
-                }
-                if *view != self.view {
-                    self.view = view.sane();
-                    theme::set_view(ctx, self.view);
-                }
-            } else {
-                self.apply_zoom_quiet(ctx, orig.0);
-                self.view = orig.1;
-                theme::set_view(ctx, self.view);
-            }
+        if let Dialog::Appearance { look, orig } = &dialog {
+            self.apply_appearance(ctx, if keep || confirm { *look } else { *orig });
         }
         if confirm {
             keep = !self.apply_dialog(ctx, &mut dialog);
@@ -4261,10 +4276,7 @@ impl StrelaApp {
                 self.toast(ctx, "Настройки операций сохранены", false);
                 true
             }
-            Dialog::Appearance { zoom, view, .. } => {
-                self.apply_zoom_quiet(ctx, *zoom);
-                self.view = view.sane();
-                theme::set_view(ctx, self.view);
+            Dialog::Appearance { .. } => {
                 self.toast(ctx, "Внешний вид сохранён", false);
                 true
             }
@@ -4601,6 +4613,13 @@ impl eframe::App for StrelaApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Автосохранение не должно закреплять предварительный просмотр.
+        let look = match &self.dialog {
+            Some(Dialog::Appearance { orig, .. }) => *orig,
+            _ => self.appearance(),
+        };
+        let mut columns = self.columns.clone();
+        columns.show_type = look.show_type;
         eframe::set_value(
             storage,
             "strela",
@@ -4611,15 +4630,15 @@ impl eframe::App for StrelaApp {
                 show_hidden: self.show_hidden,
                 favorites: self.favorites.clone(),
                 split: self.split,
-                zoom: self.zoom,
-                view: self.view,
+                zoom: look.zoom,
+                view: look.view,
                 left_tabs: self.panels.tab_paths(0),
                 right_tabs: self.panels.tab_paths(1),
-                theme: self.theme_mode,
+                theme: look.mode,
                 robocopy: Some(self.robo_opts.clone()),
                 ops: self.ops.clone(),
                 sync_presets: self.sync_presets.clone(),
-                columns: self.columns.clone(),
+                columns,
                 hotkeys: self.hotkeys.clone(),
                 workspaces: self.workspaces.clone(),
                 rename_rule: self.rename_rule.clone(),
@@ -4896,6 +4915,24 @@ mod tests {
         let dest = root.path().join("out");
         assert!(copy_affects(&dest.join("nested"), &dest));
         assert!(!copy_affects(&root.path().join("other"), &dest));
+    }
+
+    #[test]
+    fn balance_defaults_preserve_explicit_appearance_settings() {
+        let fresh = Saved::default();
+        assert_eq!(fresh.theme, ThemeMode::Light);
+        assert_eq!(fresh.view.density, theme::Density::Roomy);
+        assert!(!fresh.columns.show_type);
+        let saved: Saved = serde_json::from_str(
+            r#"{
+            "theme":"Dark", "view":{"compact":true,"density":"Compact"},
+            "columns":{"show_type":true,"show_size":false}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(saved.theme, ThemeMode::Dark);
+        assert_eq!(saved.view.density, theme::Density::Compact);
+        assert!(saved.view.compact && saved.columns.show_type && !saved.columns.show_size);
     }
 
     #[test]
