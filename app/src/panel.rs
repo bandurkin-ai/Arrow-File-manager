@@ -33,11 +33,15 @@ pub struct RemoteLoc {
     pub title: String,
 }
 
-/// Панель показывает папку внутри архива ZIP/7z (только чтение).
+/// Панель показывает папку внутри архива (только чтение).
 #[derive(Clone)]
 pub struct ArchiveLoc {
-    /// Файл архива на диске.
+    /// Путь архива в панели.
     pub file: PathBuf,
+    disk_file: PathBuf,
+    scratch: Option<Arc<tempfile::TempDir>>,
+    password: Option<Arc<str>>,
+    parent: Option<Box<ArchiveLoc>>,
     /// Папка внутри архива: `a/b`, корень — `""`.
     pub inner: String,
     /// Оглавление: читается в фоне при входе и перечитывается, если архив изменился.
@@ -49,6 +53,20 @@ impl ArchiveLoc {
     pub fn archive(&self) -> Option<Arc<Archive>> {
         self.index.lock().unwrap().clone()
     }
+}
+
+const MAX_ARCHIVE_DEPTH: usize = 4;
+
+type PendingOpen = (egui::Context, PathBuf, Receiver<Result<OpenFile, String>>);
+enum OpenFile {
+    Archive {
+        disk_file: PathBuf,
+        scratch: Option<tempfile::TempDir>,
+    },
+    External {
+        path: PathBuf,
+        scratch: Option<tempfile::TempDir>,
+    },
 }
 
 /// Путь внутри архива по пути вида `C:\x\a.zip\b\c`; `None`, если путь не в архиве.
@@ -128,8 +146,8 @@ pub struct Panel {
     max_size_cache: Option<u64>,
     /// Сколько отметок снято из-за фильтра; показываем это в подвале.
     filtered_marks_notice: Option<usize>,
-    /// Файл из архива распаковывается во временную папку, чтобы открыть его программой.
-    opening: Option<Receiver<Result<PathBuf, String>>>,
+    opening: Option<PendingOpen>,
+    archive_password_needed: bool,
     /// Уникальный номер панели: состояние egui (прокрутка, поля ввода) у каждой вкладки своё.
     uid: u64,
     /// Приложение выставляет этот флаг после файловых операций.
@@ -217,6 +235,7 @@ impl Panel {
             max_size_cache: None,
             filtered_marks_notice: None,
             opening: None,
+            archive_password_needed: false,
             uid: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -229,11 +248,12 @@ impl Panel {
     // ---------- данные ----------
 
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some() || self.sorting.is_some()
+        self.loading.is_some() || self.sorting.is_some() || self.opening.is_some()
     }
 
     pub fn reload(&mut self, ctx: &egui::Context) {
         self.needs_reload = false;
+        self.archive_password_needed = false;
         if self.pending_select.is_none() {
             self.pending_select = self.cursor_entry().map(|e| e.name.clone());
         }
@@ -280,8 +300,13 @@ impl Panel {
             self.loading_since = Some(std::time::Instant::now());
             return;
         }
-        if let Some(a) = &self.archive {
-            let (file, inner, index) = (a.file.clone(), a.inner.clone(), a.index.clone());
+        if let Some(a) = &mut self.archive {
+            let file = a.file.clone();
+            let disk_file = a.disk_file.clone();
+            let inner = a.inner.clone();
+            let index = a.index.clone();
+            let password = a.password.take();
+            let scratch = a.scratch.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let res = (|| {
@@ -289,7 +314,11 @@ impl Panel {
                     let arc = match cached {
                         Some(a) if !a.is_stale() => a,
                         _ => {
-                            let a = Arc::new(Archive::open(&file)?);
+                            let mut a = Archive::open_with_password(&disk_file, password.as_deref())?;
+                            if let Some(scratch) = scratch {
+                                a.keep_scratch(scratch);
+                            }
+                            let a = Arc::new(a);
                             *index.lock().unwrap() = Some(a.clone());
                             a
                         }
@@ -381,7 +410,7 @@ impl Panel {
     }
 
     /// Отменить долгую загрузку и вернуться к показанной папке; путь помечается не отвечающим.
-    pub fn cancel_load(&mut self) {
+    pub fn cancel_load(&mut self, ctx: &egui::Context) {
         if self.loading.take().is_none() {
             return;
         }
@@ -396,7 +425,11 @@ impl Panel {
         }
         if self.archive.is_some() {
             self.pending_select = None;
-            self.leave_archive_to_disk();
+            if self.archive.as_ref().is_some_and(|loc| loc.parent.is_some()) {
+                self.leave_archive(ctx);
+            } else {
+                self.leave_archive_to_disk();
+            }
             self.error = Some("Чтение архива отменено".into());
             return;
         }
@@ -414,15 +447,28 @@ impl Panel {
         if self.sorting.is_none() {
             self.poll_sizes();
         }
-        if let Some(rx) = &self.opening {
-            if let Ok(r) = rx.try_recv() {
+        if let Some((ctx, file, rx)) = &self.opening {
+            let result = rx.try_recv();
+            if let Ok(result) = result {
+                let (ctx, file) = (ctx.clone(), file.clone());
                 self.opening = None;
-                match r.and_then(|p| {
-                    open::that_detached(&p).map_err(|e| format!("Не удалось открыть «{}»: {e}", p.display()))
-                }) {
-                    Ok(()) => {}
+                match result {
+                    Ok(OpenFile::Archive { disk_file, scratch }) => {
+                        let parent = self.archive.take().map(Box::new);
+                        self.set_archive(&ctx, file, disk_file, scratch.map(Arc::new), parent);
+                    }
+                    Ok(OpenFile::External { path, scratch }) => match open::that_detached(&path) {
+                        Ok(()) => {
+                            if let Some(scratch) = scratch {
+                                let _ = scratch.keep();
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Не удалось открыть «{}»: {e}", path.display())),
+                    },
                     Err(e) => self.error = Some(e),
                 }
+            } else if matches!(result, Err(mpsc::TryRecvError::Disconnected)) {
+                self.opening = None;
             }
         }
         let Some(rx) = &self.loading else { return };
@@ -469,6 +515,9 @@ impl Panel {
                 self.invalidate_stats();
             }
             Err(e) => {
+                self.archive_password_needed = self.archive.is_some()
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && e.to_string().to_lowercase().contains("парол");
                 self.error = Some(e.to_string());
                 self.replace_entries(self.parent_of_cur().map(|p| vec![parent_entry(&p)]).unwrap_or_default());
                 self.marked.clear();
@@ -757,7 +806,20 @@ impl Panel {
         if let Some(a) = &self.archive {
             match inner_of(&a.file, &path) {
                 Some(inner) => self.navigate_archive(ctx, inner, select),
-                None => self.go_local(ctx, path, select),
+                None => {
+                    let mut parent = a.parent.as_deref();
+                    while let Some(loc) = parent {
+                        if let Some(inner) = inner_of(&loc.file, &path) {
+                            self.archive = Some(loc.clone());
+                            self.reset_view();
+                            self.loaded_path = PathBuf::new();
+                            self.navigate_archive(ctx, inner, select);
+                            return;
+                        }
+                        parent = loc.parent.as_deref();
+                    }
+                    self.go_local(ctx, path, select);
+                }
             }
             return;
         }
@@ -775,7 +837,8 @@ impl Panel {
 
     /// Перейти в папку на диске. Если открыт сервер — сначала отключиться от него.
     pub fn go_local(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>) {
-        if self.remote.take().is_some() || self.archive.take().is_some() {
+        let was_remote = self.remote.take().is_some();
+        if self.archive.take().is_some() || was_remote {
             // Идущая загрузка списка с сервера больше не нужна: поток доработает сам.
             self.loading = None;
             self.loading_since = None;
@@ -828,6 +891,7 @@ impl Panel {
 
     /// Открыть сервер в этой панели.
     pub fn connect_remote(&mut self, ctx: &egui::Context, pool: Pool, start: String, title: String) {
+        self.archive = None;
         self.remote = Some(RemoteLoc {
             pool,
             rpath: start,
@@ -874,8 +938,23 @@ impl Panel {
             }
         }
         self.remote = None;
+        self.set_archive(ctx, file.clone(), file, None, None);
+    }
+
+    fn set_archive(
+        &mut self,
+        ctx: &egui::Context,
+        file: PathBuf,
+        disk_file: PathBuf,
+        scratch: Option<Arc<tempfile::TempDir>>,
+        parent: Option<Box<ArchiveLoc>>,
+    ) {
         self.archive = Some(ArchiveLoc {
             file,
+            disk_file,
+            scratch,
+            parent,
+            password: None,
             inner: String::new(),
             index: Arc::default(),
         });
@@ -885,6 +964,22 @@ impl Panel {
         self.pending_select = None;
         self.error = None;
         self.reload(ctx);
+    }
+
+    pub fn needs_archive_password(&self) -> bool {
+        self.archive.is_some() && self.archive_password_needed
+    }
+
+    pub fn retry_archive_password(&mut self, ctx: &egui::Context, password: String) {
+        if !self.needs_archive_password() {
+            return;
+        }
+        if let Some(a) = &mut self.archive {
+            a.password = Some(Arc::from(password));
+            a.index = Arc::default();
+            self.error = None;
+            self.reload(ctx);
+        }
     }
 
     pub fn navigate_archive(&mut self, ctx: &egui::Context, inner: String, select: Option<String>) {
@@ -900,8 +995,18 @@ impl Panel {
 
     /// Закрыть архив и вернуться в папку, где он лежит, с курсором на нём.
     pub fn leave_archive(&mut self, ctx: &egui::Context) {
-        let Some(a) = self.archive.clone() else { return };
+        let Some(a) = &mut self.archive else { return };
         let name = a.file.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(parent) = a.parent.take() {
+            self.archive = Some(*parent);
+            self.reset_view();
+            self.loaded_path = PathBuf::new();
+            self.path_edit = None;
+            self.pending_select = name;
+            self.error = None;
+            self.reload(ctx);
+            return;
+        }
         let dir = a
             .file
             .parent()
@@ -922,6 +1027,16 @@ impl Panel {
         }
     }
 
+    /// Файл под курсором для быстрого просмотра.
+    pub fn archive_preview(&self) -> Option<(Arc<Archive>, String)> {
+        let a = self.archive.as_ref()?;
+        let entry = self.cursor_entry()?;
+        if entry.is_dir {
+            return None;
+        }
+        Some((a.archive()?, inner_of(&a.file, &entry.path)?))
+    }
+
     /// Выделенное в архиве (или под курсором): (оглавление, показанная папка, пути внутри архива).
     pub fn archive_selection(&self) -> Option<(Arc<Archive>, String, Vec<String>)> {
         let a = self.archive.as_ref()?;
@@ -936,6 +1051,7 @@ impl Panel {
     }
 
     fn reset_view(&mut self) {
+        self.opening = None;
         self.sizes.clear();
         self.size_queue = None;
         self.clear_marks();
@@ -987,6 +1103,7 @@ impl Panel {
     }
 
     fn go(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<String>, record: bool) {
+        self.opening = None;
         if record {
             self.history.truncate(self.hist_pos + 1);
             if self.history.last() != Some(&path) {
@@ -1065,26 +1182,53 @@ impl Panel {
             self.navigate(ctx, e.path, None);
         } else if self.remote.is_some() {
             return Err(format!("«{}» лежит на сервере: F5 — скачать в другую панель", e.name));
-        } else if let Some(a) = &self.archive {
-            // Файл из архива: распаковать во временную папку и открыть программой по умолчанию.
-            let Some(arc) = a.archive() else { return Ok(()) };
-            let Some(inner) = inner_of(&a.file, &e.path) else {
-                return Ok(());
-            };
-            let (tx, rx) = mpsc::channel();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(
-                    archive::extract_to_temp(&arc, &inner)
-                        .map_err(|err| format!("Не удалось распаковать «{inner}»: {err}")),
-                );
-                ctx.request_repaint();
-            });
-            self.opening = Some(rx);
-        } else if archive::format_of(&e.path).is_some() {
+        } else if self.archive.is_none() && archive::format_of(&e.path).is_some() {
             self.enter_archive(ctx, e.path);
         } else {
-            open::that_detached(&e.path).map_err(|err| format!("Не удалось открыть «{}»: {err}", e.name))?;
+            let source = if let Some(a) = &self.archive {
+                let Some(arc) = a.archive() else { return Ok(()) };
+                let Some(inner) = inner_of(&a.file, &e.path) else {
+                    return Ok(());
+                };
+                let mut depth = 1;
+                let mut parent = a.parent.as_deref();
+                while let Some(loc) = parent {
+                    depth += 1;
+                    parent = loc.parent.as_deref();
+                }
+                Some((arc, inner, depth))
+            } else {
+                None
+            };
+            let (tx, rx) = mpsc::channel();
+            let file = e.path;
+            let path = file.clone();
+            let worker_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = (|| {
+                    let (disk_file, scratch) = if let Some((arc, inner, _)) = &source {
+                        let (scratch, path) = archive::extract_to_scratch(arc, inner)
+                            .map_err(|err| format!("Не удалось распаковать «{inner}»: {err}"))?;
+                        (path, Some(scratch))
+                    } else {
+                        (path, None)
+                    };
+                    if archive::format_of(&disk_file).is_some() || archive::detect(&disk_file).is_some() {
+                        if source.as_ref().is_some_and(|(_, _, depth)| *depth >= MAX_ARCHIVE_DEPTH) {
+                            return Err(format!("Допустимая глубина вложенности архивов: {MAX_ARCHIVE_DEPTH}"));
+                        }
+                        Ok(OpenFile::Archive { disk_file, scratch })
+                    } else {
+                        Ok(OpenFile::External {
+                            path: disk_file,
+                            scratch,
+                        })
+                    }
+                })();
+                let _ = tx.send(result);
+                worker_ctx.request_repaint();
+            });
+            self.opening = Some((ctx.clone(), file, rx));
         }
         Ok(())
     }
@@ -1352,7 +1496,7 @@ impl Panel {
             }
         });
         if cancel {
-            self.cancel_load();
+            self.cancel_load(ctx);
         }
         cmd
     }
@@ -2519,6 +2663,52 @@ mod tests {
         settle(&mut panels);
         assert!(!panels[0].is_archive());
         frame(&ctx, &mut panels, vec![]);
+    }
+
+    #[test]
+    fn nested_archive_uses_virtual_path_and_releases_scratch() {
+        use strela_core::archive::{pack_blocking, Level};
+
+        let (_t, ctx, mut panels) = setup();
+        let local = panels[0].path.clone();
+        let src = local.join("container");
+        std::fs::create_dir(&src).unwrap();
+        let item = local.join("payload.txt");
+        std::fs::write(&item, b"hello").unwrap();
+        let inner = src.join("inside.zip");
+        pack_blocking(&[item], &inner, Level::Fast).unwrap();
+        std::fs::rename(&inner, src.join("inside.data")).unwrap();
+
+        let outer = local.join("outside.zip");
+        pack_blocking(&[src], &outer, Level::Fast).unwrap();
+        let renamed = local.join("outside.data");
+        std::fs::rename(outer, &renamed).unwrap();
+        panels[0].reload(&ctx);
+        settle(&mut panels);
+        panels[0].select_name("outside.data");
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        assert!(panels[0].is_archive());
+        panels[0].select_name("container");
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+        panels[0].select_name("inside.data");
+        panels[0].open_cursor(&ctx).unwrap();
+        settle(&mut panels);
+
+        assert_eq!(panels[0].cur(), renamed.join("container/inside.data"));
+        assert_eq!(names(&panels[0]), vec!["..", "payload.txt"]);
+        let arc = panels[0].archive.as_ref().unwrap().archive().unwrap();
+        let scratch_file = arc.path.clone();
+        assert!(scratch_file.is_file());
+
+        panels[0].up(&ctx);
+        settle(&mut panels);
+        assert_eq!(panels[0].cur(), renamed.join("container"));
+        assert_eq!(panels[0].cursor_entry().unwrap().name, "inside.data");
+        assert!(scratch_file.is_file());
+        drop(arc);
+        assert!(!scratch_file.exists());
     }
 
     /// Сервер открывается в панели как обычная папка: вход, выход, «..», выход на диск.

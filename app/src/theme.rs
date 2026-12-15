@@ -579,7 +579,8 @@ pub fn file_icon(ext: &str) -> (&'static str, Color32) {
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "wma" | "opus" => {
             (i::FILE_AUDIO, Color32::from_rgb(0xFF, 0x7A, 0xB6))
         }
-        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "iso" => {
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "iso" | "lz4" | "wim" | "esd" | "jar"
+        | "apk" | "epub" | "ace" | "lzh" | "lha" | "arj" | "tgz" | "txz" | "tbz" | "tbz2" | "tzst" => {
             (i::FILE_ZIP, Color32::from_rgb(0xF4, 0xA2, 0x61))
         }
         "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "c" | "cpp" | "h" | "hpp" | "cs" | "go" | "java" | "kt"

@@ -127,7 +127,7 @@ fn hostile_names_are_dropped_and_cp866_decoded() {
     assert_eq!(clean("../evil.txt"), None);
     assert_eq!(clean("a/../../b"), None);
     assert_eq!(clean("C:/Windows/x"), None);
-    assert_eq!(clean("/abs/x").as_deref(), Some("abs/x"));
+    assert_eq!(clean("/abs/x"), None);
     assert_eq!(clean("a\\b\\c.txt").as_deref(), Some("a/b/c.txt"));
     // «Отчёт» в cp866.
     let raw = [0x8E, 0xE2, 0xE7, 0xF1, 0xE2];
@@ -176,4 +176,134 @@ fn unpack_dir_avoids_double_nesting() {
         unpack_dir(&Archive::open(&many).unwrap(), t.path()),
         t.path().join("many")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_refuses_linked_directories() {
+    use std::os::unix::fs::symlink;
+    use zip::write::SimpleFileOptions;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let archive_path = root.join("test.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+    writer
+        .start_file("linked/folder/file.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.finish().unwrap();
+
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let output = root.join("output");
+    fs::create_dir(&output).unwrap();
+    symlink(&outside, output.join("linked")).unwrap();
+
+    let archive = Archive::open(&archive_path).unwrap();
+    let ctx = Ctx::detached();
+    let written = extract(&ctx, &archive, "", &["linked".into()], &output).unwrap();
+    assert!(written.is_empty());
+    assert!(!ctx.progress.lock().unwrap().errors.is_empty());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(extract(
+        &Ctx::detached(),
+        &archive,
+        "",
+        &["linked".into()],
+        &output.join("linked")
+    )
+    .is_err());
+}
+
+#[test]
+fn extraction_rejects_an_oversized_stream_and_removes_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().canonicalize().unwrap();
+    let item = Item {
+        path: "file.txt".into(),
+        is_dir: false,
+        size: 2,
+        modified: None,
+        encrypted: false,
+        index: None,
+    };
+    let mut source = &b"abcdef"[..];
+    let error = write_one(
+        &Ctx::detached(),
+        &output,
+        &item.path,
+        &item,
+        &mut source,
+        Conflict::Rename,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(source, b"def");
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+}
+
+#[test]
+fn archive_password_and_verification() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("locked.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&p).unwrap());
+    zip.start_file(
+        "test.txt",
+        zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "good-password"),
+    )
+    .unwrap();
+    zip.write_all(b"hello world").unwrap();
+    drop(zip.finish().unwrap());
+    assert_eq!(Archive::open(&p).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let wrong = Archive::open_with_password(&p, Some("other")).unwrap();
+    assert!(verify(&Ctx::detached(), &wrong).is_err());
+    let a = Archive::open_with_password(&p, Some("good-password")).unwrap();
+    assert!(!format!("{a:?}").contains("good-password"));
+    verify(&Ctx::detached(), &a).unwrap();
+    let (_scratch, file) = extract_to_scratch(&a, "test.txt").unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"hello world");
+}
+
+#[cfg(unix)]
+#[test]
+fn packing_rejects_directory_links() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("folder");
+    fs::create_dir(&d).unwrap();
+    std::os::unix::fs::symlink(t.path(), d.join("loop")).unwrap();
+    let target = t.path().join("loop.tar");
+    assert!(pack_blocking(&[d], &target, Level::Fast).is_err());
+    assert!(!target.exists());
+}
+
+#[test]
+fn tar_fails_if_source_changes_after_scan() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("input");
+    let ctx = Ctx::detached();
+    let target = t.path().join("archive.tar");
+    fs::write(&p, b"abc").unwrap();
+    let items = scan_sources(&ctx, std::slice::from_ref(&p), &target).unwrap();
+    for data in [b"larger".as_slice(), b"a"] {
+        fs::write(&p, data).unwrap();
+        assert!(streams::pack(&ctx, &items, File::create(&target).unwrap(), Format::Tar, Level::Normal).is_err());
+    }
+}
+#[test]
+fn format_aliases_and_document_exclusions() {
+    for f in Format::WRITABLE {
+        assert_eq!(
+            format_of(Path::new(&format!("NAME.{}", f.ext().to_uppercase()))),
+            Some(f)
+        );
+    }
+    for ext in ["jar", "apk", "epub"] {
+        assert_eq!(format_of(Path::new(&format!("package.{ext}"))), Some(Format::Zip));
+    }
+    let t = tempfile::tempdir().unwrap();
+    let doc = t.path().join("document.docx");
+    fs::write(&doc, b"PK\x03\x04").unwrap();
+    assert_eq!(detect(&doc), None);
+    assert_eq!(format_of(&doc), None);
 }
