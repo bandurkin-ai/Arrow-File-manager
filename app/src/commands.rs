@@ -109,17 +109,17 @@ pub const COMMANDS: &[CmdInfo] = &[
     ),
     cmd!(
         Pack,
-        "Упаковать в архив ZIP или 7z",
+        "Упаковать в архив",
         FILE_ZIP,
         "Alt+F5",
-        "pack zip 7z архив архивировать упаковать сжать compress archive"
+        "pack zip 7z rar tar gz zst архив архивировать упаковать сжать compress archive"
     ),
     cmd!(
         Unpack,
         "Распаковать архив в другую панель",
         PACKAGE,
         "Alt+F9",
-        "unpack unzip extract распаковать разархивировать архив zip 7z"
+        "unpack unzip extract распаковать разархивировать архив zip 7z rar tar gz zst"
     ),
     cmd!(Rename, "Переименовать", PENCIL_SIMPLE, "F2", "rename ren имя"),
     cmd!(

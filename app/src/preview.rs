@@ -5,10 +5,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use egui::{Align2, CornerRadius, FontId, Rect, RichText, Stroke, Ui};
+use strela_core::archive::{self, Archive};
 use strela_core::{dir_size, format_size, format_time, DirSize, Entry};
 
 use crate::theme;
@@ -62,18 +63,28 @@ type Stamp = (PathBuf, u64, Option<SystemTime>);
 
 pub struct Preview {
     shown: Option<Stamp>,
+    shown_archive: Option<Weak<Archive>>,
     content: Content,
     rx: Option<Receiver<Loaded>>,
     cancel: Arc<AtomicBool>,
     /// Файл выбран, но чтение ещё не начато: ждём, пока курсор остановится.
     pending: Option<(Entry, f64)>,
     selected: Option<Entry>,
-    image_tx: Sender<ImageRequest>,
+    worker_tx: Sender<PreviewRequest>,
     economy: bool,
 }
 
-struct ImageRequest {
-    path: PathBuf,
+enum QueuedPreview {
+    Image(PathBuf),
+    Archive {
+        archive: Arc<Archive>,
+        inner: String,
+        ext: String,
+    },
+}
+
+struct PreviewRequest {
+    source: QueuedPreview,
     cancel: Arc<AtomicBool>,
     side: u32,
     memory_limit: u64,
@@ -100,16 +111,31 @@ fn image_policy(economy: bool) -> (u32, u64) {
 
 impl Default for Preview {
     fn default() -> Self {
-        let (image_tx, image_rx) = mpsc::channel::<ImageRequest>();
+        let (worker_tx, worker_rx) = mpsc::channel::<PreviewRequest>();
         std::thread::spawn(move || {
-            while let Ok(request) = image_rx.recv() {
-                // During a decode, selections can queue up. Skip all obsolete jobs and
-                // decode only the newest image once this worker becomes available.
-                let request = newest_queued(&image_rx, request);
+            while let Ok(request) = worker_rx.recv() {
+                // Keep only the latest selection while an extraction or decode finishes.
+                let request = newest_queued(&worker_rx, request);
                 let loaded = if request.cancel.load(Ordering::Relaxed) {
                     Loaded::Error("отменено".into())
                 } else {
-                    load_image(&request.path, request.side, request.memory_limit, &request.cancel)
+                    match request.source {
+                        QueuedPreview::Image(path) => {
+                            load_image(&path, request.side, request.memory_limit, &request.cancel)
+                        }
+                        QueuedPreview::Archive { archive, inner, ext } => {
+                            match archive::extract_preview(&archive, &inner, request.cancel.clone()) {
+                                Ok((_scratch, _)) if request.cancel.load(Ordering::Relaxed) => {
+                                    Loaded::Error("отменено".into())
+                                }
+                                Ok((_scratch, path)) if is_image(&ext) => {
+                                    load_image(&path, request.side, request.memory_limit, &request.cancel)
+                                }
+                                Ok((_scratch, path)) => load(&path, false, &ext, &request.cancel),
+                                Err(e) => Loaded::Error(e.to_string()),
+                            }
+                        }
+                    }
                 };
                 let _ = request.result_tx.send(loaded);
                 request.ctx.request_repaint();
@@ -117,12 +143,13 @@ impl Default for Preview {
         });
         Self {
             shown: None,
+            shown_archive: None,
             content: Content::Empty,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             pending: None,
             selected: None,
-            image_tx,
+            worker_tx,
             economy: false,
         }
     }
@@ -133,7 +160,7 @@ impl Drop for Preview {
         self.cancel.store(true, Ordering::Relaxed);
         self.pending = None;
         self.rx = None;
-        // Dropping image_tx closes the queue. The worker drains it to the newest job,
+        // Dropping worker_tx closes the queue. The worker drains it to the newest job,
         // observes the cancellation flag, and exits without starting more decodes.
     }
 }
@@ -263,7 +290,7 @@ fn load_image(path: &Path, side: u32, memory_limit: u64, cancel: &AtomicBool) ->
 }
 
 impl Preview {
-    fn start(&mut self, ctx: &egui::Context, e: &Entry) {
+    fn start(&mut self, ctx: &egui::Context, e: &Entry, member: Option<(Arc<Archive>, String)>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.content = Content::Loading;
@@ -271,11 +298,14 @@ impl Preview {
         self.rx = Some(rx);
         let (path, is_dir, ext) = (e.path.clone(), e.is_dir, e.ext.clone());
         let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
-        if !is_dir && is_image(&ext) {
+        if member.is_some() || (!is_dir && is_image(&ext)) {
             let (side, memory_limit) = image_policy(self.economy);
-            // The worker serializes image decodes and discards queued obsolete requests.
-            let _ = self.image_tx.send(ImageRequest {
-                path,
+            let source = match member {
+                Some((archive, inner)) => QueuedPreview::Archive { archive, inner, ext },
+                None => QueuedPreview::Image(path),
+            };
+            let _ = self.worker_tx.send(PreviewRequest {
+                source,
                 cancel,
                 side,
                 memory_limit,
@@ -298,6 +328,7 @@ impl Preview {
         self.rx = None;
         self.selected = None;
         self.shown = None;
+        self.shown_archive = None;
         self.content = Content::Empty;
     }
 
@@ -341,14 +372,28 @@ impl Preview {
 
     /// Рисует просмотр файла `entry` в прямоугольнике `rect`.
     /// Возвращает `true`, если нажата кнопка «Редактировать».
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, entry: Option<&Entry>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        entry: Option<&Entry>,
+        member: Option<(Arc<Archive>, String)>,
+    ) -> bool {
         let entry = entry.filter(|e| e.name != "..");
+        let allow_edit = member.is_none();
+        let archive = member.as_ref().map(|(archive, _)| Arc::downgrade(archive));
         // Размер папки в отпечаток не входит: панель обновляет его, пока считает.
         let stamp = entry.map(|e| (e.path.clone(), if e.is_dir { 0 } else { e.size }, e.modified));
         let now = ui.input(|i| i.time);
-        if stamp != self.shown {
+        let same_archive = match (&archive, &self.shown_archive) {
+            (Some(new), Some(old)) => Weak::ptr_eq(new, old),
+            (None, None) => true,
+            _ => false,
+        };
+        if stamp != self.shown || !same_archive {
             self.selected = entry.cloned();
             self.shown = stamp;
+            self.shown_archive = archive;
             self.cancel.store(true, Ordering::Relaxed);
             self.rx = None;
             self.content = if entry.is_some() {
@@ -363,7 +408,7 @@ impl Preview {
             if now - since >= DEBOUNCE {
                 let e = e.clone();
                 self.pending = None;
-                self.start(ui.ctx(), &e);
+                self.start(ui.ctx(), &e, member);
             } else {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
             }
@@ -389,7 +434,7 @@ impl Preview {
                     );
                     return;
                 };
-                edit = self.header(ui, e);
+                edit = self.header(ui, e, allow_edit);
                 ui.separator();
                 self.body(ui);
             });
@@ -415,7 +460,7 @@ impl Preview {
     }
 
     /// Шапка просмотра; `true`, если нажата «Редактировать».
-    fn header(&self, ui: &mut Ui, e: &Entry) -> bool {
+    fn header(&self, ui: &mut Ui, e: &Entry, allow_edit: bool) -> bool {
         let mut edit = false;
         ui.horizontal(|ui| {
             let (icon, color) = if e.is_dir {
@@ -457,7 +502,7 @@ impl Preview {
                         .color(theme::text_dim()),
                 );
             });
-            if matches!(self.content, Content::Text { .. }) {
+            if allow_edit && matches!(self.content, Content::Text { .. }) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let job = theme::icon_job(
                         egui_phosphor::regular::PENCIL_LINE,
@@ -614,6 +659,34 @@ mod tests {
         tx.send("second").unwrap();
         tx.send("latest").unwrap();
         assert_eq!(newest_queued(&rx, "active"), "latest");
+    }
+
+    #[test]
+    fn archive_member_is_read_on_the_preview_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.txt");
+        std::fs::write(&path, "inside the archive").unwrap();
+        let zip = dir.path().join("test.zip");
+        archive::pack_blocking(&[path], &zip, archive::Level::Fast).unwrap();
+        let archive = Arc::new(Archive::open(&zip).unwrap());
+        let entry = Entry {
+            path: zip.join("message.txt"),
+            name: "message.txt".into(),
+            ext: "txt".into(),
+            is_dir: false,
+            size: 18,
+            modified: None,
+            hidden: false,
+        };
+        let mut preview = Preview::default();
+        preview.start(&egui::Context::default(), &entry, Some((archive, entry.name.clone())));
+        let loaded = preview
+            .rx
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(loaded, Loaded::Text { text, .. } if text == "inside the archive"));
     }
 
     #[test]

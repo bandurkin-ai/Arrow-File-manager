@@ -268,7 +268,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
     out
 }
 
-/// «Внешний вид»: масштаб, размер шрифта, плотность. Изменения видны сразу.
+/// «Внешний вид»: масштаб, размер шрифта, плотность. Изменения применяются по кнопке «Сохранить».
 pub fn appearance_ui(ui: &mut Ui, look: &mut theme::Appearance) -> Outcome {
     let mut out = Outcome::Stay;
     crate::app::heading_pub(ui, ic::TEXT_AA, "Внешний вид", theme::accent());
@@ -280,6 +280,8 @@ pub fn appearance_ui(ui: &mut Ui, look: &mut theme::Appearance) -> Outcome {
         *look = theme::Appearance::balance(look.zoom, look.view.font);
     }
     let (zoom, view) = (&mut look.zoom, &mut look.view);
+    // Keep the longer sliders local to this dialog.
+    ui.spacing_mut().slider_width *= 1.5;
     egui::Grid::new("look-grid")
         .num_columns(2)
         .spacing([16.0, 12.0])

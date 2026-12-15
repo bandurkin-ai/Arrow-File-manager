@@ -1,4 +1,4 @@
-//! Архивы ZIP и 7z как папки: оглавление читается один раз, содержимое распаковывается заданием
+//! Архивы как папки: оглавление читается один раз, содержимое распаковывается заданием
 //! общей очереди (пауза, отмена, журнал — как у копирования).
 //!
 //! Пути внутри архива — строки с «/» без начальной косой черты: `папка/файл.txt`. Корень — `""`.
@@ -9,30 +9,25 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::jobs::{Conflict, Ctx, JobKind, JobManager};
 use crate::CopyOptions;
 
-/// Формат архива.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Zip,
-    SevenZ,
-}
-
-/// Формат по расширению файла; `None` — не архив, который умеем открывать.
-pub fn format_of(path: &Path) -> Option<Format> {
-    let ext = path.extension()?.to_string_lossy().to_lowercase();
-    match ext.as_str() {
-        "zip" | "jar" | "apk" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "epub" | "nupkg" | "vsix" => {
-            // Документы Office тоже ZIP, но по Enter их ждут в Word, а не в панели.
-            (ext == "zip" || ext == "jar").then_some(Format::Zip)
-        }
-        "7z" => Some(Format::SevenZ),
-        _ => None,
-    }
+mod external;
+mod formats;
+mod rar;
+mod streams;
+mod winrar;
+pub use formats::{detect, format_of, Format};
+const MAX_BYTES: u64 = 64 << 30;
+const MAX_ITEMS: usize = 200_000;
+fn limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Превышен лимит архива (64 ГиБ или 200 000 элементов)",
+    )
 }
 
 /// Один элемент оглавления.
@@ -64,14 +59,25 @@ pub struct DirEntry {
 }
 
 /// Оглавление архива.
-#[derive(Debug)]
 pub struct Archive {
+    password: Option<zeroize::Zeroizing<String>>,
+    scratch: Option<Arc<tempfile::TempDir>>,
+    duplicate_files: bool,
     pub path: PathBuf,
     pub format: Format,
     /// Отсортировано по пути; папки, которые в архиве только подразумеваются, добавлены.
     items: Vec<Item>,
     /// Размер и время файла архива, когда читали оглавление: чтобы заметить, что его заменили.
     stamp: (u64, Option<SystemTime>),
+}
+
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Archive")
+            .field("path", &self.path)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
 }
 
 fn stamp_of(path: &Path) -> io::Result<(u64, Option<SystemTime>)> {
@@ -101,13 +107,19 @@ pub fn join(dir: &str, name: &str) -> String {
 /// Безопасный путь внутри архива или `None`, если имя пытается выйти наружу.
 fn clean(raw: &str) -> Option<String> {
     let raw = raw.replace('\\', "/");
+    if raw.starts_with('/')
+        || raw.contains(':')
+        || raw.len() > 4096
+        || raw.contains('\0')
+        || raw.matches('/').count() > 128
+    {
+        return None;
+    }
     let mut parts = Vec::new();
     for c in raw.split('/') {
         match c {
             "" | "." => {}
             ".." => return None,
-            // «C:» в начале — абсолютный путь Windows.
-            _ if parts.is_empty() && c.len() == 2 && c.ends_with(':') => return None,
             _ => parts.push(c),
         }
     }
@@ -151,7 +163,7 @@ fn zip_err(e: zip::result::ZipError) -> io::Error {
         ZipError::InvalidPassword => io::Error::new(io::ErrorKind::PermissionDenied, "Неверный пароль архива"),
         ZipError::UnsupportedArchive(m) if m == ZipError::PASSWORD_REQUIRED => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Файл в архиве зашифрован: пароли пока не поддерживаются",
+            "Файл в архиве зашифрован: требуется правильный пароль",
         ),
         ZipError::CompressionMethodNotSupported(m) => io::Error::new(
             io::ErrorKind::Unsupported,
@@ -167,46 +179,83 @@ fn sz_err(e: sevenz_rust2::Error) -> io::Error {
         E::Io(e, _) | E::FileOpen(e, _) => e,
         E::PasswordRequired | E::MaybeBadPassword(_) => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Архив зашифрован: пароли пока не поддерживаются",
+            "Архив зашифрован: требуется правильный пароль",
         ),
         e => io::Error::new(io::ErrorKind::InvalidData, format!("Архив 7z: {e}")),
     }
 }
 
 impl Archive {
-    /// Читает оглавление. Содержимое файлов не распаковывается.
-    pub fn open(path: &Path) -> io::Result<Archive> {
-        let format = format_of(path).unwrap_or(Format::Zip);
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_password(path, None)
+    }
+    pub fn keep_scratch(&mut self, dir: Arc<tempfile::TempDir>) {
+        self.scratch = Some(dir)
+    }
+    fn password(&self) -> Option<&str> {
+        self.password.as_ref().map(|p| p.as_str())
+    }
+    pub fn open_with_password(path: &Path, password: Option<&str>) -> io::Result<Self> {
         let stamp = stamp_of(path)?;
+        let format = detect(path)
+            .or_else(|| format_of(path))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "Неизвестный формат архива"))?;
         let raw = match format {
             Format::Zip => read_zip(path)?,
-            Format::SevenZ => read_7z(path)?,
+            Format::SevenZ => read_7z(path, password)?,
+            Format::Rar => rar::list(path, password)?,
+            f if Format::WRITABLE.contains(&f) => streams::list(path, format)?,
+            _ => external::list(path, format)?,
         };
-        // Последняя запись с тем же путём побеждает (так ведут себя распаковщики).
-        let mut map: BTreeMap<String, Item> = BTreeMap::new();
-        for it in raw {
-            map.insert(it.path.clone(), it);
+        let mut map = BTreeMap::new();
+        let mut total = 0u64;
+        let mut duplicate_files = false;
+        if raw.len() > MAX_ITEMS {
+            return Err(limit_error());
         }
-        // Папки, которые есть только в путях файлов.
-        let mut implied = Vec::new();
-        for p in map.keys() {
-            let mut d = parent(p);
+        for it in raw {
+            if it.encrypted && !matches!(format, Format::Zip | Format::SevenZ | Format::Rar) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Шифрование этого формата не поддерживается",
+                ));
+            }
+            if it.encrypted && password.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Требуется пароль архива",
+                ));
+            }
+            total = total.checked_add(it.size).ok_or_else(limit_error)?;
+            if total > MAX_BYTES {
+                return Err(limit_error());
+            }
+            let mut d = parent(&it.path);
             while !d.is_empty() && !map.contains_key(d) {
-                implied.push(d.to_string());
+                map.insert(
+                    d.to_owned(),
+                    Item {
+                        path: d.to_owned(),
+                        is_dir: true,
+                        size: 0,
+                        modified: None,
+                        encrypted: false,
+                        index: None,
+                    },
+                );
                 d = parent(d);
             }
-        }
-        for d in implied {
-            map.entry(d.clone()).or_insert(Item {
-                path: d,
-                is_dir: true,
-                size: 0,
-                modified: None,
-                encrypted: false,
-                index: None,
-            });
+            if let Some(previous) = map.insert(it.path.clone(), it) {
+                duplicate_files |= !previous.is_dir;
+            }
+            if map.len() > MAX_ITEMS {
+                return Err(limit_error());
+            }
         }
         Ok(Archive {
+            password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
+            scratch: None,
+            duplicate_files,
             path: path.to_path_buf(),
             format,
             items: map.into_values().collect(),
@@ -252,31 +301,39 @@ impl Archive {
     /// Элементы для распаковки `selected` (пути внутри архива, папки — со всем содержимым).
     /// Возвращает пары (элемент, путь относительно `base`).
     fn plan(&self, base: &str, selected: &[String]) -> Vec<(&Item, String)> {
-        let base_len = if base.is_empty() { 0 } else { base.len() + 1 };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for s in selected {
-            let prefix = format!("{s}/");
-            for it in &self.items {
-                if (it.path == *s || it.path.starts_with(&prefix)) && seen.insert(it.path.as_str()) {
-                    let rel = if it.path.len() > base_len && it.path.starts_with(base) {
-                        it.path[base_len..].to_string()
-                    } else {
-                        it.name().to_string()
-                    };
-                    out.push((it, rel));
+        let roots: HashSet<_> = selected.iter().map(String::as_str).collect();
+        self.items
+            .iter()
+            .filter_map(|it| {
+                let mut ancestor = it.path.as_str();
+                while !roots.contains(ancestor) {
+                    if ancestor.is_empty() {
+                        return None;
+                    }
+                    ancestor = parent(ancestor);
                 }
-            }
-        }
-        out
+                let rel = if base.is_empty() {
+                    it.path.as_str()
+                } else {
+                    it.path.strip_prefix(base)?.strip_prefix('/')?
+                };
+                Some((it, rel.to_owned()))
+            })
+            .collect()
     }
 }
 
 fn read_zip(path: &Path) -> io::Result<Vec<Item>> {
     let mut z = zip::ZipArchive::new(File::open(path)?).map_err(zip_err)?;
+    if z.len() > MAX_ITEMS {
+        return Err(limit_error());
+    }
     let mut out = Vec::with_capacity(z.len());
     for i in 0..z.len() {
         let f = z.by_index_raw(i).map_err(zip_err)?;
+        if f.is_symlink() {
+            continue;
+        }
         let Some(p) = clean(&zip_name(f.name_raw())) else {
             continue;
         };
@@ -292,8 +349,13 @@ fn read_zip(path: &Path) -> io::Result<Vec<Item>> {
     Ok(out)
 }
 
-fn read_7z(path: &Path) -> io::Result<Vec<Item>> {
-    let a = sevenz_rust2::Archive::open(path).map_err(sz_err)?;
+fn read_7z(path: &Path, password: Option<&str>) -> io::Result<Vec<Item>> {
+    let a =
+        sevenz_rust2::Archive::open_with_password(path, &sevenz_rust2::Password::from(password.unwrap_or_default()))
+            .map_err(sz_err)?;
+    if a.files.len() > MAX_ITEMS {
+        return Err(limit_error());
+    }
     let mut out = Vec::with_capacity(a.files.len());
     for (i, f) in a.files.iter().enumerate() {
         if f.is_anti_item {
@@ -314,15 +376,13 @@ fn read_7z(path: &Path) -> io::Result<Vec<Item>> {
 
 // ---------- распаковка ----------
 
-static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
-
 /// Имя, которое Windows примет: запрещённые знаки заменяются на «_», хвостовые точки и пробелы
 /// убираются.
 fn win_safe(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            if c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\') {
                 '_'
             } else {
                 c
@@ -331,7 +391,26 @@ fn win_safe(name: &str) -> String {
         .collect();
     let t = s.trim_end_matches(['.', ' ']);
     if t.is_empty() {
-        "_".into()
+        return "_".into();
+    }
+    let stem = t
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+    if device {
+        format!("_{t}")
     } else {
         t.to_string()
     }
@@ -345,6 +424,43 @@ fn local_path(dest: &Path, rel: &str) -> PathBuf {
     p
 }
 
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn checked_dir(path: &Path, create: bool) -> io::Result<()> {
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for dir in ancestors.into_iter().rev().filter(|p| !p.as_os_str().is_empty()) {
+        let metadata = match fs::symlink_metadata(dir) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                fs::symlink_metadata(dir)?
+            }
+            result => result?,
+        };
+        if !metadata.is_dir() || is_link_or_reparse(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Недопустимый каталог: {}", dir.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Куда писать файл, или `None` — пропустить.
 fn target_for(path: &Path, conflict: Conflict, src_time: Option<SystemTime>) -> Option<(PathBuf, bool)> {
     let Ok(md) = fs::symlink_metadata(path) else {
@@ -353,7 +469,10 @@ fn target_for(path: &Path, conflict: Conflict, src_time: Option<SystemTime>) -> 
     if md.is_dir() {
         // Файл не может заменить папку: кладём рядом под новым именем.
         let name = path.file_name()?.to_string_lossy().into_owned();
-        return Some((crate::util::unique_name(path.parent()?, &name), false));
+        return Some((
+            crate::util::unique_name_with(path.parent()?, &name, |p| fs::symlink_metadata(p).is_ok()),
+            false,
+        ));
     }
     match conflict {
         Conflict::Skip => None,
@@ -365,7 +484,10 @@ fn target_for(path: &Path, conflict: Conflict, src_time: Option<SystemTime>) -> 
         // «Спросить» в распаковке пока не задаётся: безопасный вариант — сохранить оба файла.
         _ => {
             let name = path.file_name()?.to_string_lossy().into_owned();
-            Some((crate::util::unique_name(path.parent()?, &name), false))
+            Some((
+                crate::util::unique_name_with(path.parent()?, &name, |p| fs::symlink_metadata(p).is_ok()),
+                false,
+            ))
         }
     }
 }
@@ -381,9 +503,11 @@ fn write_one(
     conflict: Conflict,
 ) -> io::Result<Option<PathBuf>> {
     let want = local_path(dest, rel);
-    if let Some(dir) = want.parent() {
-        fs::create_dir_all(dir)?;
-    }
+    let dir = want
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    checked_dir(dir, true)?;
     let Some((target, replace)) = target_for(&want, conflict, it.modified) else {
         ctx.update(|p| {
             p.skipped += 1;
@@ -392,49 +516,41 @@ fn write_one(
         });
         return Ok(None);
     };
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_file_name(format!(".strela-{}-{n}.tmp", std::process::id()));
-    let res = (|| -> io::Result<()> {
-        let mut out = File::create(&tmp)?;
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut got = 0u64;
-        loop {
-            ctx.checkpoint()?;
-            let k = src.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            out.write_all(&buf[..k])?;
-            got += k as u64;
-            ctx.update(|p| p.done_bytes += k as u64);
-            ctx.throttle(k as u64);
+    let mut out = tempfile::Builder::new().prefix(".strela-").tempfile_in(dir)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
+    loop {
+        ctx.checkpoint()?;
+        let n = (buf.len() as u64).min((it.size - got).saturating_add(1)) as usize;
+        let k = src.read(&mut buf[..n])?;
+        if k == 0 {
+            break;
         }
-        if got != it.size {
+        if k as u64 > it.size - got {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("распаковано {got} из {} байт", it.size),
+                "Размер распакованных данных превышает заявленный размер",
             ));
         }
-        if let Some(t) = it.modified {
-            let _ = out.set_modified(t);
-        }
-        drop(out);
-        if replace {
-            // Только для чтения — не повод не заменить: пользователь выбрал «заменять».
-            if let Ok(md) = fs::metadata(&target) {
-                let mut perm = md.permissions();
-                if perm.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perm.set_readonly(false);
-                    let _ = fs::set_permissions(&target, perm);
-                }
-            }
-        }
-        fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        out.write_all(&buf[..k])?;
+        got += k as u64;
+        ctx.update(|p| p.done_bytes += k as u64);
+        ctx.throttle(k as u64);
+    }
+    if got != it.size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("распаковано {got} из {} байт", it.size),
+        ));
+    }
+    if let Some(t) = it.modified {
+        let _ = out.as_file().set_modified(t);
+    }
+    checked_dir(dir, false)?;
+    if replace {
+        out.persist(&target).map_err(|e| e.error)?;
+    } else {
+        out.persist_noclobber(&target).map_err(|e| e.error)?;
     }
     ctx.update(|p| p.done_items += 1);
     Ok(Some(target))
@@ -455,10 +571,10 @@ pub(crate) fn extract(
         p.total_bytes = files.iter().map(|(i, _)| i.size).sum();
         p.total_items = files.len() as u64;
     });
-    fs::create_dir_all(dest)?;
+    checked_dir(dest, true)?;
     for (it, rel) in plan.iter().filter(|(i, _)| i.is_dir) {
         let d = local_path(dest, rel);
-        if let Err(e) = fs::create_dir_all(&d) {
+        if let Err(e) = checked_dir(&d, true) {
             ctx.error(format!("{}: {e}", it.path));
         }
     }
@@ -467,7 +583,7 @@ pub(crate) fn extract(
         c => c,
     };
     let mut written = Vec::new();
-    let mut put = |it: &Item, rel: &str, src: &mut dyn Read| -> io::Result<()> {
+    let put = |it: &Item, rel: &str, src: &mut dyn Read| -> io::Result<()> {
         ctx.update(|p| p.current = it.name().to_string());
         match write_one(ctx, dest, rel, it, src, conflict) {
             Ok(Some(p)) => written.push(p),
@@ -477,15 +593,33 @@ pub(crate) fn extract(
         }
         Ok(())
     };
+    decode(ctx, arc, &files, put)?;
+    Ok(written)
+}
+
+fn decode(
+    ctx: &Ctx,
+    arc: &Archive,
+    files: &[&(&Item, String)],
+    mut put: impl FnMut(&Item, &str, &mut dyn Read) -> io::Result<()>,
+) -> io::Result<()> {
+    if arc.is_stale() {
+        return Err(io::Error::other("Архив изменился. Откройте его заново"));
+    }
     match arc.format {
+        Format::Rar => rar::extract(ctx, arc, files, &mut put)?,
         Format::Zip => {
             let mut z = zip::ZipArchive::new(File::open(&arc.path)?).map_err(zip_err)?;
-            for (it, rel) in &files {
+            for (it, rel) in files {
                 ctx.checkpoint()?;
                 let Some(i) = it.index else { continue };
-                match z.by_index(i) {
+                match if let Some(pass) = arc.password() {
+                    z.by_index_decrypt(i, pass.as_bytes())
+                } else {
+                    z.by_index(i)
+                } {
                     Ok(mut f) => put(it, rel, &mut f)?,
-                    Err(e) => ctx.error(format!("{}: {}", it.path, zip_err(e))),
+                    Err(e) => return Err(zip_err(e)),
                 }
             }
         }
@@ -498,7 +632,8 @@ pub(crate) fn extract(
                 .filter_map(|(it, rel)| Some((it.index?, (*it, rel.as_str()))))
                 .collect();
             if !want.is_empty() {
-                let mut r = ArchiveReader::open(&arc.path, Password::empty()).map_err(sz_err)?;
+                let mut r = ArchiveReader::open(&arc.path, Password::from(arc.password().unwrap_or_default()))
+                    .map_err(sz_err)?;
                 let mut index = std::collections::HashMap::new();
                 for (i, f) in r.archive().files.iter().enumerate() {
                     index.insert(f as *const _ as usize, i);
@@ -528,11 +663,54 @@ pub(crate) fn extract(
                 }
                 ctx.checkpoint()?;
                 res.map_err(sz_err)?;
+                if !want.is_empty() {
+                    return Err(io::Error::other("Не все записи найдены в 7z"));
+                }
             }
         }
+        f if Format::WRITABLE.contains(&f) => streams::extract(ctx, arc, files, &mut put)?,
+        _ => external::extract(ctx, arc, files, &mut put)?,
     }
-    ctx.checkpoint()?;
-    Ok(written)
+    ctx.checkpoint()
+}
+
+fn verify(ctx: &Ctx, arc: &Archive) -> io::Result<()> {
+    if arc.duplicate_files {
+        return Err(io::Error::other("Невозможно проверить все файлы с одинаковыми путями"));
+    }
+    let plan: Vec<_> = arc
+        .items
+        .iter()
+        .filter(|it| !it.is_dir)
+        .map(|it| (it, it.path.clone()))
+        .collect();
+    let files: Vec<_> = plan.iter().collect();
+    ctx.update(|p| {
+        p.total_items = files.len() as u64;
+        p.total_bytes = plan.iter().map(|(it, _)| it.size).sum();
+    });
+    let mut buf = vec![0; 131072];
+    decode(ctx, arc, &files, |it, _, src| {
+        ctx.update(|p| p.current = it.path.clone());
+        let mut n = 0;
+        loop {
+            ctx.checkpoint()?;
+            let got = src.read(&mut buf)?;
+            if got == 0 {
+                break;
+            }
+            n += got as u64;
+            if n > it.size {
+                return Err(limit_error());
+            }
+            ctx.update(|p| p.done_bytes += got as u64);
+        }
+        if n != it.size {
+            return Err(io::Error::other(format!("Ошибка размера {}", it.path)));
+        }
+        ctx.update(|p| p.done_items += 1);
+        Ok(())
+    })
 }
 
 /// Задание «распаковать»: `selected` — пути внутри архива, `base` — папка архива, которая
@@ -580,41 +758,96 @@ pub fn unpack_dir(arc: &Archive, dest: &Path) -> PathBuf {
 
 /// Задание «распаковать архив целиком» (Alt+F9): оглавление читается уже в задании.
 pub fn start_unpack(jobs: &mut JobManager, file: PathBuf, dest: PathBuf, opts: CopyOptions) -> u64 {
+    start_read(jobs, file, dest, opts, None, false)
+}
+pub fn start_read(
+    jobs: &mut JobManager,
+    file: PathBuf,
+    dest: PathBuf,
+    opts: CopyOptions,
+    password: Option<String>,
+    test: bool,
+) -> u64 {
+    let password = password.map(zeroize::Zeroizing::new);
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let title = format!("Распаковка «{name}» → {}", dest.display());
-    jobs.start_custom(JobKind::Extract, title, Some(dest.clone()), opts, move |ctx| {
-        let arc = Archive::open(&file)?;
-        let roots: Vec<String> = arc
-            .items
-            .iter()
-            .filter(|i| !i.path.contains('/'))
-            .map(|i| i.path.clone())
-            .collect();
-        let target = unpack_dir(&arc, &dest);
-        extract(ctx, &arc, "", &roots, &target).map(|_| ())
-    })
+    let title = if test {
+        format!("Проверка «{name}»")
+    } else {
+        format!("Распаковка «{name}» → {}", dest.display())
+    };
+    jobs.start_custom(
+        JobKind::Extract,
+        title,
+        (!test).then(|| dest.clone()),
+        opts,
+        move |ctx| {
+            let arc = Archive::open_with_password(&file, password.as_ref().map(|s| s.as_str()))?;
+            if test {
+                return verify(ctx, &arc);
+            }
+            let roots: Vec<String> = arc
+                .items
+                .iter()
+                .filter(|i| !i.path.contains('/'))
+                .map(|i| i.path.clone())
+                .collect();
+            let target = unpack_dir(&arc, &dest);
+            extract(ctx, &arc, "", &roots, &target).map(|_| ())
+        },
+    )
 }
 
 /// Распаковывает один файл во временную папку (чтобы открыть его программой). Блокирующий вызов:
 /// зовите из фонового потока.
 pub fn extract_to_temp(arc: &Archive, inner: &str) -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir()
-        .join("strela-archive")
-        .join(format!("{}-{n}", std::process::id()));
-    let ctx = Ctx::detached();
-    let written = extract(&ctx, arc, parent(inner), &[inner.to_string()], &dir)?;
-    if let Some(e) = ctx.progress.lock().unwrap().errors.first() {
-        return Err(io::Error::other(e.clone()));
+    let (dir, path) = extract_to_scratch(arc, inner)?;
+    let _ = dir.keep();
+    Ok(path)
+}
+fn private_temp() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".strela-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
+    builder
+}
+
+pub fn extract_to_scratch(arc: &Archive, inner: &str) -> io::Result<(tempfile::TempDir, PathBuf)> {
+    extract_preview(arc, inner, Arc::default())
+}
+
+pub fn extract_preview(
+    arc: &Archive,
+    inner: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<(tempfile::TempDir, PathBuf)> {
+    let mut ctx = Ctx::detached();
+    ctx.cancel = cancel;
+    ctx.checkpoint()?;
+    let index = arc
+        .items
+        .binary_search_by(|it| it.path.as_str().cmp(inner))
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, format!("В архиве нет файла «{inner}»")))?;
+    let item = &arc.items[index];
+    if item.is_dir || item.size > 1 << 30 {
+        return Err(io::Error::other("Для просмотра нужен файл до 1 ГиБ"));
+    }
+    let dir = private_temp().tempdir()?;
+    let mut written = None;
+    // Выбираем одну запись по индексу, даже если есть другие пути с таким же префиксом.
+    decode(&ctx, arc, &[&(item, item.name().to_owned())], |it, rel, src| {
+        written = write_one(&ctx, dir.path(), rel, it, src, Conflict::Rename)?;
+        Ok(())
+    })?;
     written
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("В архиве нет файла «{inner}»")))
+        .map(|p| (dir, p))
+        .ok_or_else(|| io::Error::other("Не удалось извлечь файл для просмотра"))
 }
 
 // ---------- упаковка ----------
@@ -639,15 +872,6 @@ impl Level {
             Level::Fast => "Быстрое",
             Level::Normal => "Обычное",
             Level::Max => "Максимальное",
-        }
-    }
-}
-
-impl Format {
-    pub fn ext(self) -> &'static str {
-        match self {
-            Format::Zip => "zip",
-            Format::SevenZ => "7z",
         }
     }
 }
@@ -677,25 +901,20 @@ fn scan_sources(ctx: &Ctx, sources: &[PathBuf], skip: &Path) -> io::Result<Vec<S
         if p == skip {
             continue;
         }
-        let md = match fs::metadata(&p) {
-            Ok(m) => m,
-            Err(e) => {
-                ctx.error(format!("{}: {e}", p.display()));
-                continue;
-            }
-        };
+        let md = fs::symlink_metadata(&p)?;
+        if is_link_or_reparse(&md) || !(md.is_file() || md.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Нельзя упаковать ссылку или специальный файл «{}»", p.display()),
+            ));
+        }
         if md.is_dir() {
-            match fs::read_dir(&p) {
-                Ok(rd) => {
-                    for e in rd.flatten() {
-                        let n = e.file_name().to_string_lossy().into_owned();
-                        if crate::util::is_service_name(&n) {
-                            continue;
-                        }
-                        stack.push((e.path(), format!("{name}/{n}")));
-                    }
+            for entry in fs::read_dir(&p)? {
+                let e = entry?;
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !crate::util::is_service_name(&n) {
+                    stack.push((e.path(), format!("{name}/{n}")));
                 }
-                Err(e) => ctx.error(format!("{}: {e}", p.display())),
             }
         }
         out.push(Source {
@@ -718,32 +937,51 @@ struct Feed<'a> {
     path: PathBuf,
     name: String,
     file: Option<File>,
-    failed: bool,
+    finished: bool,
+    remaining: u64,
 }
 
+impl<'a> Feed<'a> {
+    fn new(ctx: &'a Ctx, it: &Source) -> Self {
+        Self {
+            ctx,
+            path: it.local.clone(),
+            name: it.name.clone(),
+            file: None,
+            remaining: it.size,
+            finished: false,
+        }
+    }
+}
 impl Read for Feed<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.failed {
+        if self.finished || buf.is_empty() {
             return Ok(0);
         }
-        self.ctx.checkpoint()?;
+        // io::copy повторяет Interrupted. Отмена должна завершить чтение.
+        self.ctx.checkpoint().map_err(io::Error::other)?;
         if self.file.is_none() {
             self.ctx.update(|p| p.current = self.name.clone());
-            match File::open(&self.path) {
-                Ok(f) => self.file = Some(f),
-                Err(e) => {
-                    // Нечитаемый файл не должен ронять весь архив: он попадёт пустым, а в журнале
-                    // будет ошибка.
-                    self.ctx.error(format!("{}: {e}", self.path.display()));
-                    self.failed = true;
-                    return Ok(0);
-                }
+            let md = fs::symlink_metadata(&self.path)?;
+            if is_link_or_reparse(&md) || !md.is_file() || md.len() != self.remaining {
+                return Err(io::Error::other(format!(
+                    "Исходный файл изменился: {}",
+                    self.path.display()
+                )));
             }
+            self.file = Some(File::open(&self.path)?);
         }
-        let n = self.file.as_mut().map_or(Ok(0), |f| f.read(buf))?;
+        let n = self.file.as_mut().unwrap().read(buf)?;
+        if (n == 0 && self.remaining != 0) || n as u64 > self.remaining {
+            return Err(io::Error::other(format!(
+                "Размер файла изменился: {}",
+                self.path.display()
+            )));
+        }
+        self.remaining -= n as u64;
         if n == 0 {
             self.file = None;
-            self.failed = true;
+            self.finished = true;
             self.ctx.update(|p| p.done_items += 1);
         } else {
             self.ctx.update(|p| p.done_bytes += n as u64);
@@ -795,13 +1033,7 @@ fn write_zip(ctx: &Ctx, items: &[Source], out: File, level: Level) -> io::Result
             continue;
         }
         w.start_file(it.name.as_str(), o).map_err(zip_err)?;
-        let mut feed = Feed {
-            ctx,
-            path: it.local.clone(),
-            name: it.name.clone(),
-            file: None,
-            failed: false,
-        };
+        let mut feed = Feed::new(ctx, it);
         io::copy(&mut feed, &mut w)?;
     }
     w.finish()
@@ -848,13 +1080,7 @@ fn write_7z(ctx: &Ctx, items: &[Source], out: File, level: Level) -> io::Result<
             ctx.update(|p| p.done_items += 1);
         } else {
             entries.push(e);
-            readers.push(SourceReader::new(Feed {
-                ctx,
-                path: it.local.clone(),
-                name: it.name.clone(),
-                file: None,
-                failed: false,
-            }));
+            readers.push(SourceReader::new(Feed::new(ctx, it)));
         }
     }
     if !entries.is_empty() {
@@ -868,32 +1094,42 @@ fn write_7z(ctx: &Ctx, items: &[Source], out: File, level: Level) -> io::Result<
 /// временный файл и получает имя только целиком: прерванная упаковка не оставляет битых архивов.
 pub(crate) fn pack(ctx: &Ctx, sources: &[PathBuf], target: &Path, level: Level) -> io::Result<()> {
     let format = format_of(target).unwrap_or(Format::Zip);
+    if target.try_exists()? {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Архив уже существует"));
+    }
+    if format == Format::Rar {
+        return winrar::pack(ctx, sources, target, level, false);
+    }
     let items = scan_sources(ctx, sources, target)?;
     ctx.update(|p| {
         p.total_bytes = items.iter().map(|i| i.size).sum();
         p.total_items = items.iter().filter(|i| !i.is_dir).count() as u64;
     });
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_file_name(format!(".strela-{}-{n}.tmp", std::process::id()));
-    let res = (|| {
-        let out = File::create(&tmp)?;
-        match format {
-            Format::Zip => write_zip(ctx, &items, out, level)?,
-            Format::SevenZ => write_7z(ctx, &items, out, level)?,
-        }
-        ctx.checkpoint()?;
-        if target.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("«{}» уже существует", target.display()),
-            ));
-        }
-        fs::rename(&tmp, target)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+    let out = tmp.reopen()?;
+    match format {
+        Format::Zip => write_zip(ctx, &items, out, level)?,
+        Format::SevenZ => write_7z(ctx, &items, out, level)?,
+        _ => streams::pack(ctx, &items, out, format, level)?,
     }
-    res
+    ctx.checkpoint()?;
+    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    Ok(())
+}
+pub fn start_update_rar(
+    jobs: &mut JobManager,
+    sources: Vec<PathBuf>,
+    target: PathBuf,
+    level: Level,
+    opts: CopyOptions,
+) -> u64 {
+    jobs.start_custom(
+        JobKind::Pack,
+        format!("Обновление {}", target.display()),
+        target.parent().map(Path::to_path_buf),
+        opts,
+        move |ctx| winrar::pack(ctx, &sources, &target, level, true),
+    )
 }
 
 /// Упаковать без очереди заданий (для тестов и командной строки).

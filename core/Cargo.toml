@@ -5,6 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = "3"
+zeroize = "1"
+rars = { version = "0.13.4", default-features = false, features = ["encryption", "cjk-names"] }
+tar = "0.4"
+flate2 = "1"
+bzip2 = "0.6"
+xz2 = { package = "liblzma", version = "0.4", features = ["static"] }
+zstd = "0.13"
+lz4_flex = { version = "0.13", features = ["frame"] }
 trash = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,7 +39,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [features]
 # Настоящие FTP/FTPS/SFTP серверы для тестов (в том числе тестов окна).
-testserver = ["dep:libunftp", "dep:unftp-sbe-fs", "dep:unftp-core", "dep:rcgen", "dep:rand", "dep:async-trait", "dep:tempfile", "tokio/full"]
+testserver = ["dep:libunftp", "dep:unftp-sbe-fs", "dep:unftp-core", "dep:rcgen", "dep:rand", "dep:async-trait", "tokio/full"]
 
 [dependencies.libunftp]
 version = "0.26"
@@ -50,12 +59,10 @@ optional = true
 [dependencies.async-trait]
 version = "0.1"
 optional = true
-[dependencies.tempfile]
-version = "3"
-optional = true
+
 
 [dev-dependencies]
-tempfile = "3"
+rars = { version = "0.13.4", default-features = false, features = ["write"] }
 libunftp = "0.26"
 unftp-sbe-fs = "0.4"
 rcgen = "0.14"
