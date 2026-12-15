@@ -297,6 +297,7 @@ impl Editor {
     pub fn demo_find(&mut self, query: &str, replace: &str) {
         self.find.open = true;
         self.find.replace = true;
+        self.find.focus = true;
         self.find.opts.query = query.into();
         self.find.opts.replace = replace.into();
     }
@@ -570,6 +571,7 @@ impl Editor {
             .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
         st.store(ctx, id);
         t.cursor = (b, a);
+        t.init_cursor = false;
         t.scroll_to = Some(a);
         t.pos_cache = None;
         let new_cur = is_match.then_some(range);
@@ -804,9 +806,9 @@ impl Editor {
             .show_separator_line(false)
             .show(ui, |ui| {
                 // В узком окне (редактор на месте одной панели) — только значки, подписи во всплывающих подсказках.
-                let narrow = ui.available_width() < 1000.0;
+                let narrow = ui.available_width() < theme::fs(1000.0);
                 let l = |t: &'static str| if narrow { "" } else { t };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if tool_button(ui, ic::ARROW_LEFT, l("К файлам"), "Вернуться к панелям (Esc)", true).clicked()
                     {
@@ -845,43 +847,63 @@ impl Editor {
                             focus: true,
                         });
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let tab_text = if self.prefs.tab_char {
-                            "Tab: табуляция"
-                        } else {
-                            "Tab: 4 пробела"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(tab_text)
-                                    .fill(theme::surface())
-                                    .min_size(egui::vec2(0.0, 26.0)),
-                            )
-                            .on_hover_text("Что вставляет клавиша Tab")
-                            .clicked()
-                        {
-                            self.prefs.tab_char = !self.prefs.tab_char;
-                        }
-                        let wrap = if self.prefs.wrap {
-                            "Перенос: вкл"
-                        } else {
-                            "Перенос: выкл"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(wrap)
-                                    .fill(theme::surface())
-                                    .min_size(egui::vec2(0.0, 26.0)),
-                            )
-                            .on_hover_text("Перенос длинных строк")
-                            .clicked()
-                        {
-                            self.prefs.wrap = !self.prefs.wrap;
-                            for t in &mut self.tabs {
-                                t.hl_ver += 1;
+                    let remaining = ui.available_size_before_wrap().x;
+                    let compact = remaining < theme::fs(280.0);
+                    if remaining < theme::fs(180.) {
+                        ui.end_row();
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            let tab_text = if compact {
+                                if self.prefs.tab_char {
+                                    "Tab: ⇥"
+                                } else {
+                                    "Tab: 4"
+                                }
+                            } else if self.prefs.tab_char {
+                                "Tab: табуляция"
+                            } else {
+                                "Tab: 4 пробела"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(tab_text)
+                                        .fill(theme::surface())
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                )
+                                .on_hover_text(if self.prefs.tab_char {
+                                    "Tab вставляет символ табуляции"
+                                } else {
+                                    "Tab вставляет 4 пробела"
+                                })
+                                .clicked()
+                            {
+                                self.prefs.tab_char = !self.prefs.tab_char;
                             }
-                        }
-                    });
+                            let wrap = if compact {
+                                "Перенос"
+                            } else if self.prefs.wrap {
+                                "Перенос: вкл"
+                            } else {
+                                "Перенос: выкл"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(wrap)
+                                        .selected(compact && self.prefs.wrap)
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                )
+                                .on_hover_text("Перенос длинных строк")
+                                .clicked()
+                            {
+                                self.prefs.wrap = !self.prefs.wrap;
+                                for t in &mut self.tabs {
+                                    t.hl_ver += 1;
+                                }
+                            }
+                        },
+                    );
                 });
             });
     }
@@ -1003,7 +1025,7 @@ impl Editor {
         if !self.find.open {
             return;
         }
-        let mut changed = false;
+        let mut changed = self.find.focus && !self.find.opts.query.is_empty();
         let mut action: Option<&str> = None;
         let (count, cur_idx, err) = {
             let t = self.tab();
@@ -1024,12 +1046,14 @@ impl Editor {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                ui.horizontal(|ui| {
+                let width = ui.available_width();
+                let field_width = (width - theme::fs(310.)).clamp(100., 260.);
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Найти").size(theme::fs(12.5)).color(theme::text_dim()));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.find.opts.query)
                             .id(egui::Id::unique("ed-find-query"))
-                            .desired_width(260.0)
+                            .desired_width(field_width)
                             .hint_text("Что искать"),
                     );
                     if self.find.focus {
@@ -1058,12 +1082,19 @@ impl Editor {
                     } else {
                         RichText::new(format!("Совпадений: {count}")).color(theme::text_dim())
                     };
-                    ui.add_sized([150.0, 20.0], egui::Label::new(status.size(theme::fs(12.0))).truncate());
+                    let status_width = (ui.available_size_before_wrap().x - theme::fs(78.)).clamp(60., 150.);
+                    ui.add_sized(
+                        [status_width, 20.0],
+                        egui::Label::new(status.size(theme::fs(12.0))).truncate(),
+                    );
                     if ui.button("↑").on_hover_text("Назад (Shift+F3)").clicked() {
                         action = Some("prev");
                     }
                     if ui.button("↓").on_hover_text("Дальше (F3)").clicked() {
                         action = Some("next");
+                    }
+                    if ui.available_size_before_wrap().x < theme::fs(450.) {
+                        ui.end_row();
                     }
                     changed |= ui.toggle_value(&mut self.find.opts.case_sensitive, "Регистр").changed();
                     changed |= ui
@@ -1072,14 +1103,12 @@ impl Editor {
                     changed |= ui
                         .toggle_value(&mut self.find.opts.regex, "Регулярное выражение")
                         .changed();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(theme::icon(ic::X)).on_hover_text("Закрыть (Esc)").clicked() {
-                            action = Some("close");
-                        }
-                    });
+                    if ui.button(theme::icon(ic::X)).on_hover_text("Закрыть (Esc)").clicked() {
+                        action = Some("close");
+                    }
                 });
                 if self.find.replace {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("Заменить на")
                                 .size(theme::fs(12.5))
@@ -1088,7 +1117,7 @@ impl Editor {
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.find.opts.replace)
                                 .id(egui::Id::unique("ed-find-replace"))
-                                .desired_width(260.0)
+                                .desired_width((width - theme::fs(350.)).clamp(100., 260.))
                                 .hint_text("Чем заменить ($1 — группа в режиме регэкспа)"),
                         );
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1227,13 +1256,8 @@ impl Editor {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(left).size(theme::fs(12.0)).color(theme::text_dim()));
+                    // Сначала отводим место кнопкам, затем выводим сведения о документе.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{ext} · {lang}"))
-                                .size(theme::fs(12.0))
-                                .color(theme::text_dim()),
-                        );
                         ui.menu_button(
                             RichText::new(format!("{}{}", eol.title(), if mixed { " (были разные)" } else { "" }))
                                 .size(theme::fs(12.0))
@@ -1268,6 +1292,11 @@ impl Editor {
                                 }
                             },
                         );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let detail = format!("{left} · {ext} · {lang}");
+                            let label = RichText::new(&detail).size(theme::fs(12.0)).color(theme::text_dim());
+                            ui.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+                        });
                     });
                 });
             });
@@ -1747,15 +1776,25 @@ fn draw_text(ui: &mut Ui, t: &mut Tab, prefs: Prefs, dialog_open: bool) {
                     .font(font.clone())
                     .lock_focus(true)
                     .desired_width(width)
-                    .min_size(egui::vec2(0.0, viewport.height()))
+                    .min_size(egui::vec2(if wrap { 0. } else { width }, viewport.height()))
                     .layouter(&mut layouter);
                 let o = te.show(ui);
                 out = Some(o);
             });
             let o = out.expect("поле показано");
-            (slot, o, viewport)
+            if !wrap {
+                // Оставляем место для каретки и полосы прокрутки в конце длинной строки.
+                ui.set_min_width(gw + o.galley.size().x + 24.);
+            }
+            // ScrollArea считывает цель прокрутки при выходе из show_viewport.
+            if let Some(ci) = scroll_to {
+                let origin = o.galley_pos - egui::vec2(o.galley.rect.left(), 0.0);
+                let r = o.galley.pos_from_cursor(CCursor::new(ci)).translate(origin.to_vec2());
+                ui.scroll_to_rect_animation(r, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+            }
+            (slot, o)
         });
-    let (slot, o, _viewport) = out.inner;
+    let (slot, o) = out.inner;
     if want_focus {
         ctx.memory_mut(|m| m.request_focus(id));
     }
@@ -1768,11 +1807,6 @@ fn draw_text(ui: &mut Ui, t: &mut Tab, prefs: Prefs, dialog_open: bool) {
     }
     let galley = o.galley.clone();
     let origin = o.galley_pos - egui::vec2(galley.rect.left(), 0.0);
-    // Прокрутка к найденному / к строке.
-    if let Some(ci) = scroll_to {
-        let r = galley.pos_from_cursor(CCursor::new(ci)).translate(origin.to_vec2());
-        ui.scroll_to_rect(r.expand2(egui::vec2(0.0, 24.0)), Some(egui::Align::Center));
-    }
     let clip = ui.clip_rect();
     // Текущая строка.
     let cur_rect = galley
@@ -1843,6 +1877,9 @@ mod tests {
         ed: Editor,
         events: Vec<Event2>,
         time: f64,
+        width: f32,
+        caret: Option<(Rect, Pos2)>,
+        labels: Vec<(String, Rect)>,
     }
 
     impl Harness {
@@ -1855,13 +1892,16 @@ mod tests {
                 ed: Editor::new(Prefs::default()),
                 events: Vec::new(),
                 time: 0.0,
+                width: W,
+                caret: None,
+                labels: vec![],
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.05;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(W, H))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(self.width, H))),
                 events,
                 time: Some(self.time),
                 ..Default::default()
@@ -1872,6 +1912,21 @@ mod tests {
                 evs.extend(ed.show(ui));
             });
             full.textures_delta.clear();
+            self.caret = None;
+            self.labels.clear();
+            for shape in &full.shapes {
+                if let Shape::Text(txt) = &shape.shape {
+                    if let Some(t) = ed.tabs.get(ed.active).filter(|t| t.text == txt.galley.job.text) {
+                        let cursor = txt.galley.pos_from_cursor(CCursor::new(t.cursor.0));
+                        self.caret = Some((shape.clip_rect, cursor.center() + txt.pos.to_vec2()));
+                    } else if txt.galley.job.text.len() < 80 {
+                        self.labels.push((
+                            txt.galley.job.text.clone(),
+                            Rect::from_min_size(txt.pos, txt.galley.size()),
+                        ));
+                    }
+                }
+            }
         }
 
         fn settle(&mut self) {
@@ -1969,6 +2024,77 @@ mod tests {
             "{:?}",
             h.toasts()
         );
+    }
+
+    #[test]
+    fn search_reveals_offscreen_matches_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        for wrap in [false, true] {
+            let text = format!(
+                "ключ\n{}{}ключ\n{}",
+                "строка\n".repeat(180),
+                "abc ".repeat(140),
+                "конец\n".repeat(80)
+            );
+            let mut h = Harness::new();
+            h.width = 540.;
+            h.ed.prefs.wrap = wrap;
+            h.open(&file(dir.path(), "search.txt", text.as_bytes()));
+            h.key(Key::F, Modifiers::COMMAND);
+            h.type_text("ключ");
+            for (key, modifiers, hit) in [
+                (Key::Enter, Modifiers::NONE, 1),
+                (Key::F3, Modifiers::SHIFT, 0),
+                (Key::F3, Modifiers::NONE, 1),
+            ] {
+                h.key(key, modifiers);
+                h.settle();
+                let t = &h.ed.tabs[0];
+                assert_eq!(t.current.as_ref(), Some(&t.matches[hit]));
+                let (clip, pos) = h.caret.unwrap();
+                assert!(
+                    clip.contains(pos),
+                    "wrap={wrap} match={hit} cursor={pos:?} clip={clip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typing_search_reveals_the_only_hit_without_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{}gui_log_window: true", "комментарий\n".repeat(150));
+        let mut h = Harness::new();
+        h.open(&file(dir.path(), "example.yml", text.as_bytes()));
+        h.key(Key::F, Modifiers::COMMAND);
+        h.type_text("gui_log_window");
+        h.settle();
+        let t = &h.ed.tabs[0];
+        assert_eq!(&t.text[t.current.clone().unwrap()], "gui_log_window");
+        let (clip, pos) = h.caret.unwrap();
+        assert!(clip.contains(pos));
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("ed-find-query"))));
+    }
+
+    #[test]
+    fn narrow_search_and_replace_controls_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new();
+        h.open(&file(dir.path(), "example.txt", b"hello"));
+        h.key(Key::H, Modifiers::COMMAND);
+        for w in [540., 380., 740., 1100.] {
+            h.width = w;
+            h.settle();
+            for label in ["Слово целиком", "Регулярное выражение", "Заменить всё"]
+            {
+                let (_, r) = h
+                    .labels
+                    .iter()
+                    .find(|(s, _)| s == label)
+                    .unwrap_or_else(|| panic!("missing {label} at {w}"));
+                assert!(r.right() <= w && r.left() >= 0., "{label} at {w}: {r:?}");
+            }
+        }
     }
 
     #[test]
