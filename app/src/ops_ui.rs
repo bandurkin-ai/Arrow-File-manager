@@ -269,9 +269,17 @@ pub fn settings_ui(ui: &mut Ui, s: &mut OpsSettings) -> Outcome {
 }
 
 /// «Внешний вид»: масштаб, размер шрифта, плотность. Изменения видны сразу.
-pub fn appearance_ui(ui: &mut Ui, zoom: &mut f32, view: &mut theme::View) -> Outcome {
+pub fn appearance_ui(ui: &mut Ui, look: &mut theme::Appearance) -> Outcome {
     let mut out = Outcome::Stay;
     crate::app::heading_pub(ui, ic::TEXT_AA, "Внешний вид", theme::accent());
+    if ui
+        .button("Применить «Баланс»")
+        .on_hover_text("Светлая тема, просторные строки и расширения в именах. Масштаб и размер шрифта сохранятся.")
+        .clicked()
+    {
+        *look = theme::Appearance::balance(look.zoom, look.view.font);
+    }
+    let (zoom, view) = (&mut look.zoom, &mut look.view);
     egui::Grid::new("look-grid")
         .num_columns(2)
         .spacing([16.0, 12.0])
@@ -315,8 +323,7 @@ pub fn appearance_ui(ui: &mut Ui, zoom: &mut f32, view: &mut theme::View) -> Out
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.button("По умолчанию").clicked() {
-            *zoom = 1.0;
-            *view = theme::View::default();
+            *look = theme::Appearance::balance(1., 1.);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui

@@ -1394,7 +1394,7 @@ impl Panel {
         let frame = egui::Frame::new()
             .fill(theme::surface())
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(14))
             .inner_margin(egui::Margin::same(0));
         let resp = frame
             .show(ui, |ui| {
@@ -1569,7 +1569,7 @@ impl Panel {
                         0.0
                     };
                     // Справа: фильтр, назад/вперёд, копировать путь, звезда, новая вкладка.
-                    let filter_w = ((ui.available_width() - 200.0) * 0.35).clamp(80.0, 200.0);
+                    let filter_w = ((ui.available_width() - 200.0) * 0.35).clamp(theme::fs(104.), 200.0);
                     let right_w = 84.0 + 56.0 + filter_w + 8.0 + copied_w;
 
                     // Хлебные крошки.
@@ -2120,8 +2120,16 @@ impl ColumnRects {
     fn new(r: Rect, settings: &crate::columns::Columns) -> Self {
         let name_min = 170.0;
         let avail = (r.width() - name_min).max(0.0);
-        let mut date_w = if settings.show_modified { 132.0 } else { 0.0 };
-        let mut size_w = if settings.show_size && avail >= 92.0 { 92.0 } else { 0.0 };
+        let mut date_w = if settings.show_modified {
+            theme::fs(144.).max(132.)
+        } else {
+            0.0
+        };
+        let mut size_w = if settings.show_size {
+            theme::fs(92.).max(92.)
+        } else {
+            0.0
+        };
         let mut ext_w = if settings.show_type { 62.0 } else { 0.0 };
         if size_w + date_w + ext_w > avail {
             ext_w = 0.0;
@@ -2206,10 +2214,19 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook, settings: &crate::c
         theme::text_dim()
     } else if let Some(color) = ext_color {
         color
+    } else if cursor && active && !theme::is_dark() {
+        theme::accent()
     } else {
         theme::text()
     };
-    let font = FontId::proportional(theme::fs(13.5));
+    let font = FontId::new(
+        theme::fs(14.),
+        if cursor && active {
+            theme::semibold()
+        } else {
+            egui::FontFamily::Proportional
+        },
+    );
     let y = rect.center().y;
 
     // Иконка.
@@ -2289,7 +2306,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, look: &RowLook, settings: &crate::c
             Some((s, true)) => (format_size(s.bytes), dim),
             // Ещё считается: показываем растущий промежуточный итог.
             Some((s, false)) => (format!("{}…", format_size(s.bytes)), theme::accent()),
-            None => ("Папка".to_string(), theme::text_faint()),
+            None => ("—".to_string(), theme::text_faint()),
         }
     };
     if look.max_size > 0 && e.size > 0 && cols.size.width() >= 1.0 {
